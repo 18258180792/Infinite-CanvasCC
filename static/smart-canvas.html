@@ -16,15 +16,15 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/lucide.js?v=2026.11.23.1.1794902611"></script>
-    <script src="/static/js/theme.js?v=2026.11.23.1.1795234217"></script>
-    <script src="/static/js/touch-mouse.js?v=2026.11.23.1.1794902574"></script>
-    <script src="/static/js/i18n.js?v=2026.11.23.1.1794902556"></script>
-    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.11.23.1.1795426027">
-    <link rel="stylesheet" href="/static/css/llm-skills.css?v=2026.11.23.1.1794902531">
-    <link rel="stylesheet" href="/static/css/smart-canvas-agent.css?v=2026.11.23.1.1795280723">
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.11.23.1.1795276495">
-    <script src="/static/js/llm-skills.js?v=2026.11.23.1.1794902565"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.12.01.1.1794902611"></script>
+    <script src="/static/js/theme.js?v=2026.12.01.1.1795234217"></script>
+    <script src="/static/js/touch-mouse.js?v=2026.12.01.1.1794902574"></script>
+    <script src="/static/js/i18n.js?v=2026.12.01.1.1794902556"></script>
+    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.12.01.1.1796102846">
+    <link rel="stylesheet" href="/static/css/llm-skills.css?v=2026.12.01.1.1794902531">
+    <link rel="stylesheet" href="/static/css/smart-canvas-agent.css?v=2026.12.01.1.1796106315">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.01.1.1795276495">
+    <script src="/static/js/llm-skills.js?v=2026.12.01.1.1794902565"></script>
 </head>
 <body>
     <div id="shell" class="shell">
@@ -72,6 +72,23 @@
                     <div id="composerResize" class="composer-resize" title="拖拽调整卡片宽高" data-i18n-title="smart.composerResize"></div>
                 </div>
             </div>
+            <div id="smartIterationLanes" class="smart-iteration-lanes" aria-hidden="true"></div>
+            <div id="smartSnapGuides" class="smart-snap-guides" aria-hidden="true"></div>
+        </div>
+        <div id="smartAlignToolbar" class="smart-align-toolbar" aria-label="对齐与分布工具栏">
+            <button type="button" data-align-mode="align-left" title="左对齐"><i data-lucide="align-horizontal-justify-start"></i></button>
+            <button type="button" data-align-mode="align-center-x" title="水平居中对齐"><i data-lucide="align-horizontal-justify-center"></i></button>
+            <button type="button" data-align-mode="align-right" title="右对齐"><i data-lucide="align-horizontal-justify-end"></i></button>
+            <span class="smart-align-sep"></span>
+            <button type="button" data-align-mode="align-top" title="顶对齐"><i data-lucide="align-vertical-justify-start"></i></button>
+            <button type="button" data-align-mode="align-center-y" title="垂直居中对齐"><i data-lucide="align-vertical-justify-center"></i></button>
+            <button type="button" data-align-mode="align-bottom" title="底对齐"><i data-lucide="align-vertical-justify-end"></i></button>
+            <span class="smart-align-sep"></span>
+            <button type="button" data-align-mode="distribute-h" title="水平等距分布"><i data-lucide="align-horizontal-space-around"></i></button>
+            <button type="button" data-align-mode="distribute-v" title="垂直等距分布"><i data-lucide="align-vertical-space-around"></i></button>
+            <button type="button" data-align-mode="pack-grid" title="网格整齐排列"><i data-lucide="grid-2x2"></i></button>
+            <span class="smart-align-sep"></span>
+            <button type="button" data-align-mode="arrange-topo" title="按迭代故事板整理 (Shift+A)"><i data-lucide="workflow"></i><span>整理排布</span></button>
         </div>
         <button class="smart-back" type="button" onclick="backToCanvasList()"><i data-lucide="arrow-left"></i><span data-i18n="canvas.backToList">返回画布列表</span></button>
         <div id="smartTitle" class="smart-title" data-i18n="smart.title">智能画布</div>
@@ -150,7 +167,7 @@
             <div id="promptTemplateCats" class="prompt-template-cats"></div>
             <div id="promptTemplateBody" class="prompt-template-body"></div>
         </div>
-        <button id="smartArrangeBtn" class="minimap-arrange-btn" type="button" title="整理选中节点" aria-label="整理选中节点"><i data-lucide="layout-grid"></i><span>整理选中</span></button>
+        <button id="smartArrangeBtn" class="minimap-arrange-btn" type="button" title="按迭代故事板整理 (Shift+A)" aria-label="按迭代故事板整理"><i data-lucide="layout-grid"></i><span>整理选中</span></button>
         <div id="minimap" class="smart-minimap" aria-hidden="true">
             <div id="minimapContent" class="smart-minimap-content">
                 <div id="minimapViewport" class="smart-minimap-viewport"></div>
@@ -455,7 +472,8 @@
         <div id="toast" class="toast"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
     </div>
-    <script src="/static/js/smart-canvas.js?v=2026.11.23.1.1795426022"></script>
-    <script src="/static/js/smart-canvas-agent.js?v=2026.11.23.1.1795280721"></script>
+    <script src="/static/js/smart-canvas-engine.js?v=2026.12.01.1.1796102913"></script>
+    <script src="/static/js/smart-canvas.js?v=2026.12.01.1.1796106119"></script>
+    <script src="/static/js/smart-canvas-agent.js?v=2026.12.01.1.1796106316"></script>
 </body>
 </html>

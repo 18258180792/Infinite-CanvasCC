@@ -33,6 +33,8 @@ test('legacy media retain URL names and extension inference when explicit names 
     load(ctx, ['safeExportFileName', 'fileNameFromUrl', 'extensionForMediaItem', 'downloadNameForMediaItem']);
     assert.equal(ctx.downloadNameForMediaItem({url:'https://cdn.example.test/original.webp?signature=1'}), 'original.webp');
     assert.equal(ctx.downloadNameForMediaItem({url:'https://cdn.example.test/result.jpg', name:'Project:cover'}), 'Project_cover.jpg');
+    assert.equal(ctx.fileNameFromUrl('/assets/input/100%纯黑/cat.png'), 'cat.png');
+    assert.equal(ctx.fileNameFromUrl('/assets/input/100%纯黑_cat.png'), '100%纯黑_cat.png');
 });
 
 test('API generation submits the captured canvas ID for every image task', async () => {

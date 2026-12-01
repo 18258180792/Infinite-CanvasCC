@@ -36,18 +36,20 @@
     ];
 
     const CLIENT_AGENT_PROTOCOL = [
-        '\n\n# 当前运行环境：智能无限画布（Smart Infinite Canvas）创作 Agent',
-        '当前环境已内置并获用户授权使用「画布节点自动连线与新建生图节点」能力。用户在句子中内嵌引用的节点（如 `@[图1：节点名 (node_id=...)]`）及画布关联节点均带有唯一 `node_id`。',
+        '\n\n# 当前运行环境：智能无限画布（Smart Infinite Canvas）创作导演 Agent',
+        '当前环境已内置并获用户授权使用「画布节点自动连线、多步拓扑管线级联、新建生图/提示词节点、以及全画布整理/对齐/多分组/重命名/定稿标记/定位选中」能力。用户在句子中内嵌引用的节点（如 `@[图1：节点名 (node_id=...)]`）及画布关联节点均带有唯一 `node_id`。',
         '\n## 决策与执行规则',
-        '1. **何时创建生图节点（`action: "create_generation_node"`）**：',
-        '   - 当用户提出生图、改图、换背景、替换产品/人物/服装/材质、多图融合、风格迁移、扩图、调光调色、基于生成结果继续微调，或批量衍生画面等明确目标时，必须规划生图任务。',
-        '   - 当用户只是打招呼、询问角色、要求「仅反推提示词不要生图」、尚未给出修改方向，或关键信息严重缺失必须先提问澄清时，使用 `action: "chat"`（`tasks` 为 `[]`）。',
-        '2. **自动挑选所需节点与行内「图片 1 / 图片 2」胶囊对齐（极其重要）**：',
-        '   - 从候选节点中精准挑选**真正需要连接**的 `node_id` 放入 `source_node_ids`（纯文生图填 `[]`）。',
-        '   - **迭代改图防失真规则**：当用户引用某张「画布已生成结果节点」微调细节/颜色/文字，且候选列表中附带了它的「上游原始参考源节点」（最初的高清产品图、原场景图）时，请按需将**当前生成节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，防止多轮改图偏色或文字模糊！',
+        '1. **选择合适的 `action`**：',
+        '   - 当用户提出生图、改图、换背景、替换产品/人物/服装/材质、多图融合、风格迁移、扩图、调光调色、基于生成结果继续微调或批量衍生画面时，使用 `action: "create_generation_node"`（可配合 `step_id` 串联多步任务）。',
+        '   - 当用户明确要求整理画布、理线、对齐、归组打包（支持 `groups` 多分组）、批量重命名、标记定稿或找出并选中定位节点（无需生图）时，使用 `action: "organize_canvas"` 并填写 `organize`。',
+        '   - 当用户只是打招呼、询问角色、要求「仅反推提示词不要生图」、或关键信息严重缺失必须先提问澄清时，使用 `action: "chat"`（`tasks` 为 `[]`）。',
+        '2. **多步 `step_id` 拓扑级联与行内「图片 1 / 图片 2」胶囊对齐（极其重要）**：',
+        '   - 从候选节点或【全画布全局语义索引】中精准挑选真正需要连接的 `node_id` 放入 `source_node_ids`（纯文生图填 `[]`；下游步骤可引用前序任务的 `step_id` 如 `"step_1"`，系统会自动排队等待上游生图完成并自动注入其结果图）。',
+        '   - **多轮追问焦点 & 迭代防失真规则**：若候选节点标注为 `本对话上一轮焦点节点` 或附带了 `上游原始参考源节点`，请按需将**当前生成节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，防止多轮改图丢细节或偏色。',
         '   - 下游生图节点严格按 `source_node_ids` 顺序映射为 `图片 1`、`图片 2`、`图片 3`……并自动渲染为行内缩略图胶囊。因此当 `source_node_ids` 非空时，必须在 `prompt` 正文中显式用 `图片 1`、`图片 2` 指代对应参考图！',
-        '3. **简洁回复风格与末尾 `<agent_plan>` 输出格式**：',
-        '   - 对话框正文保持像专业导演助手一样简洁自然（1～4 句话讲清修改方案即可；勿声称“已生成完成”）。',
+        '3. **全画布语义地图与末尾 `<agent_plan>` 输出格式**：',
+        '   - 若消息开头附带【全画布全局语义索引】，可在 `source_node_ids` 或 `organize`（`groups` / `renames` / `stars` / `select_node_ids` / `focus_node_id` / `arrange` / `align`）中直接使用任意 `node_id`。',
+        '   - 对话框正文保持像专业导演助手一样简洁自然（1～4 句话讲清方案即可；勿声称“已生成完成”）。',
         '   - 为每个新建节点起一个有辨识度的中文短标题 `title`（6～16 字）。',
         '   - 在回复**最末尾**输出且仅输出一个 `<agent_plan>...</agent_plan>` 标签包裹的合法 JSON：',
         '<agent_plan>',
@@ -56,6 +58,7 @@
         '  "reply": "一句话说明方案",',
         '  "tasks": [',
         '    {',
+        '      "step_id": "可选，如 step_1",',
         '      "title": "有辨识度的短标题",',
         '      "source_node_ids": ["实际node_id_1", "实际node_id_2"],',
         '      "prompt": "包含 图片 1、图片 2 明确指代、完整独立可用的最终生图提示词（不含代码块标记）",',
@@ -64,7 +67,7 @@
         '  ]',
         '}',
         '</agent_plan>',
-        '   - 若本次不创建生图节点，末尾输出：<agent_plan>{"action":"chat","reply":"","tasks":[]}</agent_plan>'
+        '   - 若本次不创建生图节点且不整理画布，末尾输出：<agent_plan>{"action":"chat","reply":"","tasks":[]}</agent_plan>'
     ].join('\n');
 
     function readJsonStorage(key, fallback) {
@@ -259,6 +262,222 @@
         }
         el.innerHTML = htmlParts.join('');
     }
+
+    function computeAgentGridSlotPosition(anchorX, anchorY, boxSize, obstacleRects, startSlot = 0, options = {}) {
+        const boxW = Math.max(120, Math.round(Number(boxSize?.width ?? boxSize?.w) || 280));
+        const boxH = Math.max(100, Math.round(Number(boxSize?.height ?? boxSize?.h) || 240));
+        const maxCols = Math.max(2, Math.min(4, Math.round(Number(options.maxCols) || 4)));
+        const colGap = Math.max(16, Number(options.colGap) || 32);
+        const rowGap = Math.max(16, Number(options.rowGap) || 36);
+        const margin = Math.max(6, Number(options.margin) || 14);
+        const baseX = Math.round(Number(anchorX) || 0);
+        const baseY = Math.round(Number(anchorY) || 0);
+        const slotOffset = Math.max(0, Math.round(Number(startSlot) || 0));
+
+        const obstacles = (obstacleRects || [])
+            .filter(Boolean)
+            .map(r => ({
+                x: Number(r.x) || 0,
+                y: Number(r.y) || 0,
+                width: Math.max(60, Number(r.width ?? r.w) || 260),
+                height: Math.max(60, Number(r.height ?? r.h) || 220)
+            }));
+
+        const cellW = Math.max(boxW, 240);
+        const cellH = Math.max(boxH, 200);
+        const collides = cand => obstacles.some(obs => (
+            cand.x < obs.x + obs.width + margin &&
+            cand.x + cand.width + margin > obs.x &&
+            cand.y < obs.y + obs.height + margin &&
+            cand.y + cand.height + margin > obs.y
+        ));
+
+        const maxScan = slotOffset + Math.max(48, obstacles.length + maxCols * 6);
+        for (let slot = slotOffset; slot < maxScan; slot++) {
+            const col = slot % maxCols;
+            const row = Math.floor(slot / maxCols);
+            const x = Math.round(baseX + col * (cellW + colGap));
+            const y = Math.round(baseY + row * (cellH + rowGap));
+            if (!collides({ x, y, width: boxW, height: boxH })) {
+                return { x, y, col, row, slot };
+            }
+        }
+        const col = slotOffset % maxCols;
+        const row = Math.floor(slotOffset / maxCols);
+        return {
+            x: Math.round(baseX + col * (cellW + colGap)),
+            y: Math.round(baseY + row * (cellH + rowGap)),
+            col,
+            row,
+            slot: slotOffset
+        };
+    }
+
+    function formatCompactCanvasSemanticMap(sortedNodes, swimlaneResult, getTitle, getKindLabel, options = {}) {
+        const list = (Array.isArray(sortedNodes) ? sortedNodes : []).filter(n => n && n.id);
+        const allNodeIds = list.map(n => n.id);
+        if (!list.length) return { mapText: '', allNodeIds: [] };
+
+        const maxNodes = Math.max(20, Math.round(Number(options.maxNodes) || 320));
+        const maxChars = Math.max(1200, Math.round(Number(options.maxChars) || 10500));
+        const numById = new Map(list.map((n, idx) => [n.id, idx + 1]));
+        const nodeStageInfo = swimlaneResult?.nodeStageInfo instanceof Map ? swimlaneResult.nodeStageInfo : new Map();
+        const lanesMeta = Array.isArray(swimlaneResult?.lanes) ? swimlaneResult.lanes : [];
+        const laneTitleByCompIdx = new Map(lanesMeta.map(l => [l.compIdx, String(l.title || '').trim()]));
+
+        const cleanOneLine = (val, limit = 18) => String(val || '')
+            .replace(/[\r\n\t]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, limit);
+
+        const formatNodeEntry = (node, stageInfo = null) => {
+            const num = numById.get(node.id) || 0;
+            const rawTitle = typeof getTitle === 'function' ? getTitle(node) : (node.title || '未命名');
+            const title = cleanOneLine(rawTitle || '未命名', 18);
+            const kind = cleanOneLine(typeof getKindLabel === 'function' ? getKindLabel(node) : (node.type || '节点'), 10);
+            const stagePrefix = stageInfo?.stageLabel ? `${stageInfo.stageLabel}·` : '';
+            const starMark = node.starred ? '⭐' : '';
+            return `#${num} id=${node.id}[${stagePrefix}${kind}${starMark}]"${title}"`;
+        };
+
+        const laneGroups = new Map();
+        const standaloneNodes = [];
+        list.forEach(node => {
+            const info = nodeStageInfo.get(node.id);
+            if (info && Number.isFinite(info.compIdx)) {
+                if (!laneGroups.has(info.compIdx)) {
+                    laneGroups.set(info.compIdx, {
+                        compIdx: info.compIdx,
+                        title: laneTitleByCompIdx.get(info.compIdx) || '',
+                        items: []
+                    });
+                }
+                laneGroups.get(info.compIdx).items.push({ node, info });
+            } else {
+                standaloneNodes.push(node);
+            }
+        });
+
+        const sortedLanes = [...laneGroups.values()].sort((a, b) => {
+            const minA = Math.min(...a.items.map(it => numById.get(it.node.id) || Infinity));
+            const minB = Math.min(...b.items.map(it => numById.get(it.node.id) || Infinity));
+            return minA - minB;
+        });
+
+        const header = `【全画布全局语义索引（共 ${list.length} 个节点，${sortedLanes.length} 条迭代泳道 + ${standaloneNodes.length} 个独立节点；#序号 为全局索引，可直接用 id= 后的 node_id 连线或整理）】`;
+        const lines = [header];
+        let charCount = header.length;
+        let includedCount = 0;
+        let truncated = false;
+
+        const appendEntryText = (prefixText, entriesTextList) => {
+            if (truncated) return;
+            const chunks = [];
+            for (const itemText of entriesTextList) {
+                if (includedCount >= maxNodes) {
+                    truncated = true;
+                    break;
+                }
+                const candidate = chunks.length ? `${chunks.join(' | ')} | ${itemText}` : `${prefixText}${itemText}`;
+                if (charCount + 1 + candidate.length > maxChars && includedCount > 0) {
+                    truncated = true;
+                    break;
+                }
+                chunks.push(chunks.length ? itemText : `${prefixText}${itemText}`);
+                includedCount += 1;
+            }
+            if (chunks.length) {
+                const fullLine = chunks.join(' | ');
+                lines.push(fullLine);
+                charCount += 1 + fullLine.length;
+            }
+        };
+
+        sortedLanes.forEach((lane, laneIdx) => {
+            if (truncated) return;
+            lane.items.sort((a, b) => {
+                const sa = Number(a.info?.stage) || 0;
+                const sb = Number(b.info?.stage) || 0;
+                if (sa !== sb) return sa - sb;
+                return (numById.get(a.node.id) || 0) - (numById.get(b.node.id) || 0);
+            });
+            const maxStage = Math.max(...lane.items.map(it => Number(it.info?.stage) || 0)) + 1;
+            const laneName = cleanOneLine(lane.title || (lane.items[0] && (typeof getTitle === 'function' ? getTitle(lane.items[0].node) : lane.items[0].node.title)) || '创作链路', 20);
+            const prefix = `- 泳道${laneIdx + 1}「${laneName}」(${maxStage}阶段/${lane.items.length}节点)：`;
+            appendEntryText(prefix, lane.items.map(it => formatNodeEntry(it.node, it.info)));
+        });
+
+        if (!truncated && standaloneNodes.length) {
+            const prefix = `- 独立与分组节点(${standaloneNodes.length})：`;
+            appendEntryText(prefix, standaloneNodes.map(n => formatNodeEntry(n, null)));
+        }
+
+        const omitted = list.length - includedCount;
+        if (omitted > 0) {
+            lines.push(`…（其余 ${omitted} 个节点因上下文篇幅已省略，共 ${list.length} 个节点）`);
+        }
+        return { mapText: lines.join('\n'), allNodeIds };
+    }
+
+    async function runTopologicalTaskRecords(records, hooks = {}) {
+        const list = Array.isArray(records) ? records.filter(r => r && r.targetNodeId) : [];
+        if (!list.length) return [];
+
+        const recordByNodeId = new Map(list.map(r => [r.targetNodeId, r]));
+        const upstreamOf = new Map();
+        list.forEach(rec => {
+            const deps = [];
+            const seenDep = new Set();
+            (rec._upstreamNodeIds || []).forEach(uid => {
+                const depRec = recordByNodeId.get(uid);
+                if (depRec && depRec !== rec && !seenDep.has(depRec.targetNodeId)) {
+                    seenDep.add(depRec.targetNodeId);
+                    deps.push(depRec);
+                }
+            });
+            upstreamOf.set(rec.targetNodeId, deps);
+        });
+
+        // Pre-mark all dependent tasks as queued BEFORE starting any root execution
+        list.forEach(rec => {
+            if ((upstreamOf.get(rec.targetNodeId) || []).length > 0) {
+                hooks.onMarkQueued?.(rec);
+            }
+        });
+        hooks.onAfterMarkQueued?.();
+
+        const promises = new Map();
+        const runOne = (rec, visiting = new Set()) => {
+            if (promises.has(rec.targetNodeId)) return promises.get(rec.targetNodeId);
+            const p = (async () => {
+                const deps = upstreamOf.get(rec.targetNodeId) || [];
+                const acyclicDeps = deps.filter(d => !visiting.has(d.targetNodeId));
+                if (deps.length > 0 && acyclicDeps.length === 0) {
+                    hooks.onSkipBlocked?.(rec);
+                    return false;
+                }
+                if (acyclicDeps.length > 0) {
+                    const nextVisiting = new Set(visiting);
+                    nextVisiting.add(rec.targetNodeId);
+                    const depResults = await Promise.all(acyclicDeps.map(d => runOne(d, nextVisiting)));
+                    if (hooks.isNodeRemoved?.(rec)) return false;
+                    if (depResults.some(ok => !ok)) {
+                        hooks.onSkipBlocked?.(rec);
+                        return false;
+                    }
+                    await hooks.onRefreshBeforeRun?.(rec);
+                }
+                if (hooks.isNodeRemoved?.(rec)) return false;
+                await hooks.executeRecord?.(rec);
+                return hooks.hasGeneratedOutput ? Boolean(hooks.hasGeneratedOutput(rec)) : true;
+            })();
+            promises.set(rec.targetNodeId, p);
+            return p;
+        };
+
+        return Promise.all(list.map(r => runOne(r, new Set())));
+    }
     /* ===== End Pure Agent Helpers ===== */
 
     const gptInitial = readGptChatSettings();
@@ -340,10 +559,17 @@
         });
     }
 
+    function threadsCanvasId() {
+        return String((typeof canvas !== 'undefined' && canvas?.id) || (typeof canvasId !== 'undefined' && canvasId) || '').trim();
+    }
+
     function threadsStorageKey() {
-        const cid = (typeof canvas !== 'undefined' && canvas?.id) || (typeof canvasId !== 'undefined' && canvasId) || 'global';
+        const cid = threadsCanvasId() || 'global';
         return AGENT_THREADS_PREFIX + cid;
     }
+
+    let remoteThreadsSyncTimer = 0;
+    let remoteThreadsLoadedForCanvas = '';
 
     function loadThreads() {
         const list = readJsonStorage(threadsStorageKey(), []);
@@ -352,9 +578,51 @@
         if (!state.threads.some(t => t.id === state.currentThreadId)) {
             state.currentThreadId = state.threads[0].id;
         }
+        const cid = threadsCanvasId();
+        if (cid && remoteThreadsLoadedForCanvas !== cid) {
+            remoteThreadsLoadedForCanvas = cid;
+            syncThreadsFromServer(cid);
+        }
     }
 
-    function saveThreads() {
+    async function syncThreadsFromServer(cid) {
+        if (!cid || typeof fetch !== 'function') return;
+        try {
+            const res = await fetch(`/api/smart-canvas/agent/threads?canvas_id=${encodeURIComponent(cid)}`);
+            if (!res.ok) return;
+            const data = await res.json();
+            if (cid !== threadsCanvasId()) return;
+            const serverThreads = Array.isArray(data?.threads) ? data.threads : [];
+            const localHasMsgs = state.threads.some(t => Array.isArray(t.messages) && t.messages.length > 0);
+            if (!serverThreads.length) {
+                if (localHasMsgs) saveThreads(true);
+                return;
+            }
+            // Merge by thread id keeping the newer or richer message list
+            const mergedMap = new Map();
+            serverThreads.forEach(t => { if (t?.id) mergedMap.set(t.id, t); });
+            state.threads.forEach(t => {
+                if (!t?.id) return;
+                const prev = mergedMap.get(t.id);
+                if (!prev || (t.messages?.length || 0) > (prev.messages?.length || 0) || (t.updatedAt || 0) > (prev.updatedAt || 0)) {
+                    mergedMap.set(t.id, t);
+                }
+            });
+            const merged = [...mergedMap.values()].filter(t => (t.messages?.length || 0) > 0);
+            if (!merged.length) return;
+            merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+            state.threads = merged.slice(0, 25);
+            if (!state.threads.some(t => t.id === state.currentThreadId)) {
+                state.currentThreadId = data.active_thread_id && state.threads.some(t => t.id === data.active_thread_id)
+                    ? data.active_thread_id
+                    : state.threads[0].id;
+            }
+            writeJsonStorage(threadsStorageKey(), state.threads);
+            if (els.messages && typeof renderThreadView === 'function') renderThreadView();
+        } catch (_) {}
+    }
+
+    function saveThreads(immediate = false) {
         const trimmed = state.threads.slice(0, 25).map(t => ({
             id: t.id,
             title: t.title || '新对话',
@@ -362,6 +630,18 @@
             messages: (t.messages || []).slice(-40)
         }));
         writeJsonStorage(threadsStorageKey(), trimmed);
+        const cid = threadsCanvasId();
+        if (!cid || typeof fetch !== 'function') return;
+        const pushRemote = () => {
+            fetch(`/api/smart-canvas/agent/threads/${encodeURIComponent(cid)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ active_thread_id: state.currentThreadId || '', threads: trimmed })
+            }).catch(() => {});
+        };
+        clearTimeout(remoteThreadsSyncTimer);
+        if (immediate) pushRemote();
+        else remoteThreadsSyncTimer = setTimeout(pushRemote, 450);
     }
 
     function createEmptyThread() {
@@ -719,6 +999,79 @@
             }
         });
         return origins;
+    }
+
+    function collectThreadWorkingMemoryDetails(thread) {
+        const msgs = Array.isArray(thread?.messages) ? thread.messages : [];
+        if (!msgs.length || typeof nodes === 'undefined' || !Array.isArray(nodes)) return [];
+
+        const collected = [];
+        const seenBaseIds = new Set();
+        const pushRefKey = refKey => {
+            if (!refKey || collected.length >= 6) return;
+            const detail = resolveRefItemDetails(refKey, collected.length + 1);
+            if (!detail || seenBaseIds.has(detail.id)) return;
+            seenBaseIds.add(detail.id);
+            collected.push({
+                ...detail,
+                selected: false,
+                mentioned: false,
+                is_thread_focus: true
+            });
+        };
+
+        for (let i = msgs.length - 1; i >= 0 && collected.length < 6; i--) {
+            const m = msgs[i];
+            if (!m) continue;
+            if (m.role === 'assistant' && Array.isArray(m.createdTasks) && m.createdTasks.length) {
+                m.createdTasks.forEach(ct => {
+                    if (ct?.targetNodeId) pushRefKey(ct.targetNodeId);
+                });
+                if (collected.length) break;
+            }
+            if (m.role === 'user' && Array.isArray(m.segments) && m.segments.length) {
+                m.segments.forEach(seg => {
+                    if (seg?.type === 'token') pushRefKey(seg.refKey || seg.baseNodeId);
+                });
+                if (collected.length) break;
+            }
+        }
+        return collected;
+    }
+
+    function isPureGlobalOrganizeOrFreshTextToImage(text) {
+        const s = String(text || '').trim();
+        if (!s) return false;
+        const looksOrganize = /(?:整理|排列|对齐|归组|分组|重命名|筛选|查找|找出|定位)(?:一下|画布)?/.test(s);
+        const looksFollowupEdit = /改|换|调|微调|生图|出图|重绘|再来|继续|刚才|上一步|上一张|这张|那张|第\s*[1-9]/.test(s);
+        return looksOrganize && !looksFollowupEdit;
+    }
+
+    function buildLiveCanvasSemanticMapPayload() {
+        const sorted = sortedAllCanvasNodes();
+        if (!sorted.length) return { mapText: '', allNodeIds: [] };
+        const atomicNodes = sorted.filter(n => (typeof isSmartGroupCompactMember === 'function' ? !isSmartGroupCompactMember(n) : true));
+        const swimlaneRes = (
+            typeof SmartCanvasEngine !== 'undefined' &&
+            SmartCanvasEngine.GraphLayoutAndAlignEngine?.buildLiveSwimlanes &&
+            typeof nodeRect === 'function'
+        )
+            ? SmartCanvasEngine.GraphLayoutAndAlignEngine.buildLiveSwimlanes(
+                atomicNodes,
+                (typeof canvas !== 'undefined' && Array.isArray(canvas?.connections)) ? canvas.connections : [],
+                nodeRect,
+                {
+                    resolveScopeId: id => (typeof smartGroupScopeId === 'function' ? smartGroupScopeId(id) : '') || id,
+                    getTitle: n => nodeSemanticTitle(n, -1)
+                }
+            )
+            : null;
+        return formatCompactCanvasSemanticMap(
+            sorted,
+            swimlaneRes,
+            n => nodeSemanticTitle(n, -1),
+            n => nodeKindDisplayLabel(n)
+        );
     }
 
     /* ===== Optimization #3: Recipe Lineage Highlight on Canvas ===== */
@@ -2839,6 +3192,9 @@
 
             if (typeof pushUndo === 'function') pushUndo();
             const createdIds = [];
+            const existingRects = (typeof nodeRect === 'function' && Array.isArray(nodes))
+                ? nodes.map(n => nodeRect(n))
+                : [];
             uploaded.forEach((fileItem, idx) => {
                 const cleanName = String(fileItem.name || `素材_${idx + 1}`).replace(/\.[a-z0-9]{2,5}$/i, '').slice(0, 22);
                 const mediaItem = {
@@ -2846,10 +3202,19 @@
                     name: fileItem.name || `upload-${idx + 1}.png`,
                     kind: /^video\//i.test(fileItem.mime || '') ? 'video' : 'image'
                 };
-                const created = createNode(baseWorldX, baseWorldY + idx * 290, [mediaItem], { skipUndo: true, select: false });
+                const slotPos = computeAgentGridSlotPosition(
+                    baseWorldX,
+                    baseWorldY,
+                    { width: 280, height: 240 },
+                    existingRects,
+                    idx,
+                    { maxCols: 4, colGap: 32, rowGap: 36, margin: 14 }
+                );
+                const created = createNode(slotPos.x, slotPos.y, [mediaItem], { skipUndo: true, select: false });
                 if (created) {
                     if (cleanName) created.title = cleanName;
                     createdIds.push(created.id);
+                    if (typeof nodeRect === 'function') existingRects.push(nodeRect(created));
                 }
             });
             if (typeof measureSmartNodeImages === 'function') measureSmartNodeImages();
@@ -3625,6 +3990,7 @@
             thumb = typeof smartMediaPreviewUrl === 'function' ? smartMediaPreviewUrl(lastImg, 256) : lastImg.url;
         }
         if (isRunning) return { state: 'generating', thumb, title: liveTitle };
+        if (node.queued) return { state: 'queued', thumb, title: liveTitle };
         if (imgs.length > 0) return { state: 'done', thumb, title: liveTitle };
         return { state: 'idle', thumb: '', title: liveTitle };
     }
@@ -3638,6 +4004,7 @@
 
         line.className = 'sa-created-line' + (
             live.state === 'generating' ? ' is-generating' :
+            live.state === 'queued' ? ' is-queued' :
             live.state === 'done' ? ' is-done' :
             live.state === 'deleted' ? ' is-deleted' : ''
         );
@@ -3652,12 +4019,26 @@
                 <span class="sa-created-line-title">正在生图中… · ${escapeHtml(live.title)}${modelSuffix}</span>
                 ${copyPromptChip}
             `;
+        } else if (live.state === 'queued') {
+            line.innerHTML = `
+                <span class="sa-status-dot is-queued"></span>
+                <span class="sa-created-line-title">排队等待前序步骤… · ${escapeHtml(live.title)}${modelSuffix}</span>
+                ${copyPromptChip}
+            `;
         } else if (live.state === 'done') {
             line.innerHTML = `
                 ${live.thumb ? `<img class="sa-created-thumb" src="${escapeHtml(live.thumb)}" alt="">` : '<span class="sa-created-done-dot"></span>'}
                 <span class="sa-created-line-title">生图已完成 · ${escapeHtml(live.title)}${modelSuffix}</span>
                 ${copyPromptChip}
+                <button type="button" class="sa-created-critique" data-critique-created title="VLM 视觉质检并给出修正建议">质检微调</button>
             `;
+            const critiqueBtn = line.querySelector('[data-critique-created]');
+            if (critiqueBtn) {
+                critiqueBtn.onclick = e => {
+                    e.stopPropagation();
+                    runCritiqueForCreatedTask(line, ct, critiqueBtn);
+                };
+            }
         } else if (live.state === 'deleted') {
             line.innerHTML = `
                 <i data-lucide="image-off"></i>
@@ -3689,6 +4070,100 @@
             };
         }
         if (window.lucide) lucide.createIcons({ nodes: [line] });
+    }
+
+    async function runCritiqueForCreatedTask(line, ct, btnEl) {
+        const node = (typeof nodes !== 'undefined' && nodes || []).find(n => n.id === ct.targetNodeId);
+        if (!node) return;
+        const imgs = (node.images || []).filter(it => it?.url);
+        if (!imgs.length) return;
+        const targetUrl = imgs[imgs.length - 1].url;
+        const refUrls = [];
+        (node.runInputRefs || []).forEach(r => { if (r?.url) refUrls.push(r.url); });
+        if (!refUrls.length && Array.isArray(node.inputNodeIds)) {
+            node.inputNodeIds.forEach(nid => {
+                const src = (nodes || []).find(n => n.id === nid);
+                (src?.images || []).slice(0, 1).forEach(im => { if (im?.url) refUrls.push(im.url); });
+            });
+        }
+
+        const prevLabel = btnEl.textContent;
+        btnEl.disabled = true;
+        btnEl.textContent = '质检中…';
+        try {
+            ensureValidModels();
+            const cProviders = availableChatProviders();
+            const safeProvider = state.chatProvider || cProviders[0]?.id || 'custom-api';
+            const safeModel = state.chatModel || cProviders.find(p => p.id === safeProvider)?.models?.[0] || '';
+            const res = await fetch('/api/smart-canvas/agent/critique', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    canvas_id: threadsCanvasId(),
+                    node_id: node.id,
+                    target_image_url: targetUrl,
+                    reference_image_urls: refUrls.slice(0, 4),
+                    prompt: ct.prompt || node.runPrompt || '',
+                    provider: safeProvider,
+                    model: safeModel,
+                    ms_model: safeProvider === 'modelscope' ? safeModel : ''
+                })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data?.detail || `质检失败 (${res.status})`);
+            let box = line.nextElementSibling?.classList?.contains('sa-critique-card') ? line.nextElementSibling : null;
+            if (!box) {
+                box = document.createElement('div');
+                box.className = 'sa-critique-card';
+                line.after(box);
+            }
+            const issuesHtml = Array.isArray(data.issues) && data.issues.length
+                ? `<ul class="sa-critique-issues">${data.issues.map(i => `<li>${escapeHtml(i)}</li>`).join('')}</ul>`
+                : '';
+            box.innerHTML = `
+                <div class="sa-critique-head">
+                    <span class="sa-critique-score ${data.passed ? 'pass' : 'warn'}">${Number(data.score || 0)} 分 · ${data.passed ? '通过' : '建议微调'}</span>
+                    <button type="button" class="sa-created-rerun" data-apply-critique>一键修正重绘</button>
+                </div>
+                <div class="sa-critique-summary">${escapeHtml(data.summary || '')}</div>
+                ${issuesHtml}
+            `;
+            const applyBtn = box.querySelector('[data-apply-critique]');
+            if (applyBtn) {
+                applyBtn.onclick = e => {
+                    e.stopPropagation();
+                    const originIds = [];
+                    (node.inputNodeIds || []).forEach(id => { if (!originIds.includes(id)) originIds.push(id); });
+                    if (!originIds.includes(node.id)) originIds.unshift(node.id);
+                    const prevAuto = state.autoRun;
+                    state.autoRun = true;
+                    const created = applyPlanTasksToCanvas({
+                        action: 'create_generation_node',
+                        reply: '已按视觉质检结果发起修正重绘',
+                        tasks: [{
+                            title: `${(node.title || '微调').slice(0, 10)}·修正`,
+                            source_node_ids: originIds,
+                            prompt: data.refined_prompt || ct.prompt,
+                            aspect_ratio: data.aspect_ratio || ''
+                        }]
+                    });
+                    state.autoRun = prevAuto;
+                    if (created.length && els.messages) {
+                        const msgBody = line.closest('.sa-created-list');
+                        if (msgBody) {
+                            created.forEach(item => msgBody.appendChild(buildMinimalCreatedLine(item)));
+                            scrollMessagesBottom();
+                        }
+                    }
+                };
+            }
+            scrollMessagesBottom();
+        } catch (err) {
+            if (typeof toast === 'function') toast(err?.message || '视觉质检失败');
+        } finally {
+            btnEl.disabled = false;
+            btnEl.textContent = prevLabel;
+        }
     }
 
     function syncCreatedTaskLinesWithCanvas() {
@@ -3724,13 +4199,21 @@
         return m ? m[1].trim() : s;
     }
 
-    function parseAgentPlanClientSide(rawText, candidateItems, userMessage) {
+    function parseAgentPlanClientSide(rawText, candidateItems, userMessage, allNodeIds = []) {
         const raw = String(rawText || '');
         const validIds = new Set((candidateItems || []).map(it => it.id));
-        const indexToId = new Map();
+        const globalIndexToId = new Map();
+        (allNodeIds || []).slice(0, 1000).forEach((aid, idx) => {
+            const cleanAid = String(aid || '').trim();
+            if (cleanAid) {
+                validIds.add(cleanAid);
+                globalIndexToId.set(idx + 1, cleanAid);
+            }
+        });
+        const candidateIndexToId = new Map();
         (candidateItems || []).forEach((it, idx) => {
-            indexToId.set(it.index || (idx + 1), it.id);
-            indexToId.set(idx + 1, it.id);
+            candidateIndexToId.set(it.index || (idx + 1), it.id);
+            candidateIndexToId.set(idx + 1, it.id);
         });
 
         let visibleText = raw;
@@ -3741,24 +4224,38 @@
             planJsonStr = tagMatch[1].trim();
         }
 
-        const resolveSourceIds = (rawIds, promptText = '') => {
+        const VALID_ORGANIZE_ALIGNS = new Set([
+            'align-left', 'align-center-x', 'align-right',
+            'align-top', 'align-center-y', 'align-bottom',
+            'distribute-h', 'distribute-v', 'pack-grid', 'arrange-topo'
+        ]);
+
+        const buildResolveFn = declaredStepIds => (rawIds, promptText = '') => {
             const out = [];
             (rawIds || []).forEach(item => {
                 const sid = String(item || '').trim();
                 if (!sid) return;
-                if (validIds.has(sid) && !out.includes(sid)) { out.push(sid); return; }
+                if ((validIds.has(sid) || declaredStepIds.has(sid)) && !out.includes(sid)) { out.push(sid); return; }
+                if (sid.includes('#')) {
+                    const basePart = sid.split('#')[0].trim();
+                    if (basePart && validIds.has(basePart) && !out.includes(sid)) { out.push(sid); return; }
+                }
                 const baseMatches = [...validIds].filter(vid => vid.split('#')[0] === sid);
                 if (baseMatches.length === 1 && !out.includes(baseMatches[0])) { out.push(baseMatches[0]); return; }
-                const numMatch = sid.match(/^(?:#|图片?\s*|节点\s*)?(\d+)$/);
+                const numMatch = sid.match(/^(#|节点\s*|图片?\s*)?(\d+)$/);
                 if (numMatch) {
-                    const mapped = indexToId.get(Number(numMatch[1]));
+                    const prefix = String(numMatch[1] || '').trim();
+                    const num = Number(numMatch[2]);
+                    const mapped = (prefix === '#' || prefix === '节点')
+                        ? (globalIndexToId.get(num) || candidateIndexToId.get(num))
+                        : (candidateIndexToId.get(num) || globalIndexToId.get(num));
                     if (mapped && validIds.has(mapped) && !out.includes(mapped)) out.push(mapped);
                 }
             });
             if (!out.length && promptText && validIds.size) {
                 const matches = [...promptText.matchAll(/(?:图片|图)\s*([1-9]\d?)/g)];
                 matches.forEach(m => {
-                    const mapped = indexToId.get(Number(m[1]));
+                    const mapped = candidateIndexToId.get(Number(m[1]));
                     if (mapped && validIds.has(mapped) && !out.includes(mapped)) out.push(mapped);
                 });
             }
@@ -3773,35 +4270,124 @@
                     const parsed = JSON.parse(brace[0]);
                     const action = String(parsed.action || '').trim();
                     const reply = String(parsed.reply || '').trim();
+                    const declaredStepIds = new Set();
+                    (Array.isArray(parsed.prompt_nodes) ? parsed.prompt_nodes : []).forEach(p => {
+                        if (p?.step_id) declaredStepIds.add(String(p.step_id).trim());
+                    });
                     const rawTasks = Array.isArray(parsed.tasks) ? parsed.tasks : (parsed.prompt ? [parsed] : []);
+                    rawTasks.forEach(t => {
+                        if (t?.step_id) declaredStepIds.add(String(t.step_id).trim());
+                    });
+                    const resolveSourceIds = buildResolveFn(declaredStepIds);
+
                     const tasks = [];
-                    rawTasks.slice(0, 4).forEach(t => {
+                    rawTasks.slice(0, 9).forEach(t => {
                         const pVal = cleanPromptFences(t?.prompt || '');
                         if (!pVal) return;
                         const srcIds = resolveSourceIds(t.source_node_ids || t.node_ids || [], pVal);
                         const aspect = String(t.aspect_ratio || '').trim();
-                        tasks.push({
+                        const item = {
                             title: String(t.title || '').trim().slice(0, 60),
                             source_node_ids: srcIds,
                             prompt: pVal,
                             aspect_ratio: LABEL_TO_RATIO_KEY[aspect] ? aspect : ''
+                        };
+                        const stepId = String(t?.step_id || '').trim().slice(0, 40);
+                        if (stepId) item.step_id = stepId;
+                        const mk = String(t?.media_kind || '').trim().toLowerCase();
+                        if (mk === 'video') item.media_kind = 'video';
+                        tasks.push(item);
+                    });
+
+                    const promptNodes = [];
+                    (Array.isArray(parsed.prompt_nodes) ? parsed.prompt_nodes : []).slice(0, 6).forEach(pn => {
+                        const tVal = cleanPromptFences(pn?.text || pn?.prompt || '');
+                        if (!tVal) return;
+                        promptNodes.push({
+                            step_id: String(pn?.step_id || '').trim().slice(0, 40),
+                            title: String(pn?.title || '提示词').trim().slice(0, 60),
+                            text: tVal,
+                            source_node_ids: resolveSourceIds(pn?.source_node_ids || [], tVal)
                         });
                     });
-                    if (action === 'create_generation_node' && tasks.length) {
-                        return { visibleText, plan: { action: 'create_generation_node', reply, tasks } };
+
+                    let organize = null;
+                    if (parsed.organize && typeof parsed.organize === 'object') {
+                        const ro = parsed.organize;
+                        const orgOut = {};
+                        if (ro.arrange) orgOut.arrange = true;
+                        const alignVal = String(ro.align || '').trim();
+                        if (VALID_ORGANIZE_ALIGNS.has(alignVal)) orgOut.align = alignVal;
+                        const tIds = resolveSourceIds(ro.target_node_ids || []).slice(0, 500);
+                        if (tIds.length) orgOut.target_node_ids = tIds;
+                        if (ro.group && typeof ro.group === 'object') {
+                            const gIds = resolveSourceIds(ro.group.node_ids || []).slice(0, 200);
+                            if (gIds.length) {
+                                orgOut.group = { title: String(ro.group.title || '智能分组').trim().slice(0, 40), node_ids: gIds };
+                            }
+                        }
+                        if (Array.isArray(ro.groups)) {
+                            const groups = [];
+                            ro.groups.slice(0, 16).forEach(g => {
+                                const gIds = resolveSourceIds(g?.node_ids || []).slice(0, 200);
+                                if (gIds.length) groups.push({ title: String(g?.title || '智能分组').trim().slice(0, 40), node_ids: gIds });
+                            });
+                            if (groups.length) orgOut.groups = groups;
+                        }
+                        if (Array.isArray(ro.renames)) {
+                            const renames = [];
+                            ro.renames.slice(0, 80).forEach(rn => {
+                                const rIds = resolveSourceIds([rn?.node_id]);
+                                const rTitle = String(rn?.title || '').trim().slice(0, 40);
+                                if (rIds.length && rTitle) renames.push({ node_id: rIds[0], title: rTitle });
+                            });
+                            if (renames.length) orgOut.renames = renames;
+                        }
+                        if (Array.isArray(ro.stars)) {
+                            const stars = [];
+                            ro.stars.slice(0, 80).forEach(st => {
+                                const sIds = resolveSourceIds([st?.node_id]);
+                                if (sIds.length) stars.push({ node_id: sIds[0], starred: st?.starred !== false });
+                            });
+                            if (stars.length) orgOut.stars = stars;
+                        }
+                        const selIds = resolveSourceIds(ro.select_node_ids || []).slice(0, 200);
+                        if (selIds.length) orgOut.select_node_ids = selIds;
+                        if (ro.focus_node_id) {
+                            const fIds = resolveSourceIds([ro.focus_node_id]);
+                            if (fIds.length) orgOut.focus_node_id = fIds[0];
+                        }
+                        if (Object.keys(orgOut).length) organize = orgOut;
+                    }
+
+                    if (action === 'organize_canvas' && (organize || tasks.length || promptNodes.length)) {
+                        const out = { action: 'organize_canvas', reply, tasks };
+                        if (promptNodes.length) out.prompt_nodes = promptNodes;
+                        if (organize) out.organize = organize;
+                        return { visibleText, plan: out };
+                    }
+                    if ((action === 'create_generation_node' || tasks.length || promptNodes.length) && (tasks.length || promptNodes.length)) {
+                        const out = { action: 'create_generation_node', reply, tasks };
+                        if (promptNodes.length) out.prompt_nodes = promptNodes;
+                        if (organize) out.organize = organize;
+                        return { visibleText, plan: out };
+                    }
+                    if (organize) {
+                        return { visibleText, plan: { action: 'organize_canvas', reply, tasks: [], organize } };
                     }
                     return { visibleText, plan: { action: 'chat', reply, tasks: [] } };
                 } catch (_) {}
             }
         }
 
+        const resolveFallbackIds = buildResolveFn(new Set());
         const noGen = /不要生图|不生图|不要出图|仅反推|只反推|只要提示词|不要创建节点/.test(userMessage || '');
         if (!noGen) {
             const secMatch = visibleText.match(/【最终可用提示词】[\s\S]*?```[a-zA-Z0-9_-]*\s*\n([\s\S]+?)\n?```/);
             if (secMatch) {
                 const extractedPrompt = secMatch[1].trim();
-                const pinnedOnly = (candidateItems || []).filter(it => it.mentioned).map(it => it.id);
-                const inferred = resolveSourceIds(pinnedOnly, extractedPrompt);
+                const pinnedOnly = (candidateItems || []).filter(it => it.mentioned || it.is_thread_focus).map(it => it.id);
+                const inferred = resolveFallbackIds(pinnedOnly, extractedPrompt);
                 return {
                     visibleText,
                     plan: {
@@ -3934,42 +4520,73 @@
         };
     }
 
-    function computeNewGenNodePosition(sourceNodes, slotIndex) {
-        const gapX = 120;
-        const gapY = 44;
-        let x = 0;
-        let y = 0;
+    function computeNewGenNodePosition(sourceNodes, slotIndex, boxSize = { w: 280, h: 240 }) {
+        const boxW = Math.max(120, Math.round(Number(boxSize?.w ?? boxSize?.width) || 280));
+        const boxH = Math.max(100, Math.round(Number(boxSize?.h ?? boxSize?.height) || 240));
 
         if (sourceNodes.length && typeof nodeRect === 'function') {
             const rects = sourceNodes.map(n => nodeRect(n));
-            const maxRight = Math.max(...rects.map(r => (Number(r.x) || 0) + (Number(r.width) || 280)));
-            const minTop = Math.min(...rects.map(r => Number(r.y) || 0));
-            x = Math.round(maxRight + gapX);
-            y = Math.round(minTop + slotIndex * 360);
-        } else {
-            const shellRect = shell?.getBoundingClientRect() || { width: window.innerWidth, height: window.innerHeight };
-            const rightClear = state.open
-                ? (state.layoutMode === 'docked' ? (state.dockWidth + 24) : 430)
-                : 40;
-            const visibleW = Math.max(340, shellRect.width - rightClear);
-            x = Math.round((visibleW * 0.45 - viewport.x) / viewport.scale - 150);
-            y = Math.round((shellRect.height * 0.34 - viewport.y) / viewport.scale - 110 + slotIndex * 360);
-        }
+            const minX = Math.min(...rects.map(r => Number(r.x) || 0));
+            const minY = Math.min(...rects.map(r => Number(r.y) || 0));
+            const maxX = Math.max(...rects.map(r => (Number(r.x) || 0) + (Number(r.width) || 280)));
+            const maxY = Math.max(...rects.map(r => (Number(r.y) || 0) + (Number(r.height) || 240)));
+            const sourceUnionRect = {
+                x: minX,
+                y: minY,
+                width: Math.max(180, maxX - minX),
+                height: Math.max(160, maxY - minY)
+            };
 
-        if (typeof nodeRect === 'function' && Array.isArray(nodes)) {
-            const nearby = nodes
-                .map(n => nodeRect(n))
-                .filter(r => Math.abs((Number(r.x) || 0) - x) < 300)
-                .sort((a, b) => (Number(a.y) || 0) - (Number(b.y) || 0));
-            for (const r of nearby) {
-                const top = Number(r.y) || 0;
-                const bottom = top + (Number(r.height) || 220);
-                if (y + 220 > top && y < bottom + gapY) {
-                    y = Math.round(bottom + gapY);
-                }
+            const srcIdSet = new Set(sourceNodes.map(n => n.id));
+            const conns = (typeof canvas !== 'undefined' && Array.isArray(canvas?.connections)) ? canvas.connections : [];
+            const siblingIds = new Set();
+            if (Array.isArray(nodes)) {
+                nodes.forEach(n => {
+                    if (!n || srcIdSet.has(n.id)) return;
+                    const linkedByInput = Array.isArray(n.inputNodeIds) && n.inputNodeIds.some(id => srcIdSet.has(id));
+                    const linkedByConn = conns.some(c => srcIdSet.has(c.from) && c.to === n.id);
+                    if (linkedByInput || linkedByConn) siblingIds.add(n.id);
+                });
+            }
+            const siblingRects = Array.isArray(nodes)
+                ? nodes.filter(n => n && siblingIds.has(n.id)).map(n => nodeRect(n))
+                : [];
+            const otherRects = Array.isArray(nodes)
+                ? nodes.filter(n => n && !srcIdSet.has(n.id) && !siblingIds.has(n.id)).map(n => nodeRect(n))
+                : [];
+
+            if (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine?.computeNextStageSlotPosition) {
+                const pos = SmartCanvasEngine.GraphLayoutAndAlignEngine.computeNextStageSlotPosition(
+                    sourceUnionRect,
+                    siblingRects,
+                    otherRects,
+                    { width: boxW, height: boxH },
+                    { maxCols: 4, stageGapX: 112, colGap: 32, rowGap: 36, margin: 14 }
+                );
+                return { x: pos.x, y: pos.y };
             }
         }
-        return { x, y };
+
+        const shellRect = shell?.getBoundingClientRect() || { width: window.innerWidth, height: window.innerHeight };
+        const rightClear = state.open
+            ? (state.layoutMode === 'docked' ? (state.dockWidth + 24) : 430)
+            : 40;
+        const leftClear = state.outlineOpen ? Math.min(348, shellRect.width * 0.32) : 0;
+        const visibleW = Math.max(340, shellRect.width - leftClear - rightClear);
+        const anchorX = Math.round((leftClear + visibleW * 0.25 - viewport.x) / viewport.scale);
+        const anchorY = Math.round((shellRect.height * 0.26 - viewport.y) / viewport.scale);
+        const obstacles = (typeof nodeRect === 'function' && Array.isArray(nodes))
+            ? nodes.map(n => nodeRect(n))
+            : [];
+        const gridPos = computeAgentGridSlotPosition(
+            anchorX,
+            anchorY,
+            { width: boxW, height: boxH },
+            obstacles,
+            slotIndex,
+            { maxCols: 4, colGap: 32, rowGap: 36, margin: 14 }
+        );
+        return { x: gridPos.x, y: gridPos.y };
     }
 
     async function executeAgentNodeGeneration(genNode, promptText, nodeRunSettings, richComposerHtml = '', promptRefs = []) {
@@ -4019,6 +4636,7 @@
         if (prevGlobalSettings) settings = prevGlobalSettings;
 
         const runLogStart = Date.now();
+        genNode.queued = false;
         genNode.pending = 1;
         genNode.runStartedAt = runLogStart;
         genNode.runTimerHidden = false;
@@ -4088,42 +4706,150 @@
         }
     }
 
+    function executeOrganizeOperations(organize) {
+        if (!organize || typeof organize !== 'object') return false;
+        let touched = false;
+        if (Array.isArray(organize.renames)) {
+            organize.renames.forEach(item => {
+                if (item?.node_id && item?.title && window.SmartCanvasOps?.renameNode(item.node_id, item.title, { skipUndo: true, silent: true })) {
+                    touched = true;
+                }
+            });
+        }
+        if (Array.isArray(organize.stars)) {
+            organize.stars.forEach(item => {
+                if (item?.node_id && window.SmartCanvasOps?.setNodeStarred(item.node_id, item.starred !== false, { skipUndo: true, silent: true })) {
+                    touched = true;
+                }
+            });
+        }
+        const groupsList = [];
+        if (organize.group && Array.isArray(organize.group.node_ids) && organize.group.node_ids.length) {
+            groupsList.push(organize.group);
+        }
+        if (Array.isArray(organize.groups)) {
+            organize.groups.forEach(grp => {
+                if (grp && Array.isArray(grp.node_ids) && grp.node_ids.length) groupsList.push(grp);
+            });
+        }
+        groupsList.forEach(grp => {
+            if (window.SmartCanvasOps?.createGroupFromIds(grp.node_ids, grp.title || '智能分组', { skipUndo: true, silent: true })) {
+                touched = true;
+            }
+        });
+        if (organize.align && window.SmartCanvasOps?.alignNodes) {
+            const ids = Array.isArray(organize.target_node_ids) && organize.target_node_ids.length
+                ? organize.target_node_ids
+                : (typeof selectedNodeIds === 'function' ? selectedNodeIds() : []);
+            if (window.SmartCanvasOps.alignNodes(organize.align, { ids, silent: true })) {
+                touched = true;
+            }
+        } else if (organize.arrange && window.SmartCanvasOps?.arrangeNodes) {
+            const ids = Array.isArray(organize.target_node_ids) && organize.target_node_ids.length
+                ? organize.target_node_ids
+                : [];
+            if (window.SmartCanvasOps.arrangeNodes({ ids, silent: true })) {
+                touched = true;
+            }
+        }
+        const hasSelectIds = Array.isArray(organize.select_node_ids) && organize.select_node_ids.length > 0;
+        if (hasSelectIds && window.SmartCanvasOps?.selectNodes) {
+            if (window.SmartCanvasOps.selectNodes(organize.select_node_ids, { silent: true })) {
+                touched = true;
+            }
+        }
+        const focusTargetId = organize.focus_node_id || (hasSelectIds ? organize.select_node_ids[0] : '');
+        if (focusTargetId) {
+            focusCanvasNodeById(focusTargetId, !hasSelectIds);
+            touched = true;
+        }
+        return touched;
+    }
+
     function applyPlanTasksToCanvas(plan) {
-        if (!plan || plan.action !== 'create_generation_node' || !Array.isArray(plan.tasks) || !plan.tasks.length) {
+        if (!plan) return [];
+        const hasTasks = Array.isArray(plan.tasks) && plan.tasks.length > 0;
+        const hasPromptNodes = Array.isArray(plan.prompt_nodes) && plan.prompt_nodes.length > 0;
+        const hasOrganize = Boolean(plan.organize && typeof plan.organize === 'object');
+        if (!hasTasks && !hasPromptNodes && !hasOrganize) {
             return [];
         }
         if (typeof savePromptDraftForCurrent === 'function') savePromptDraftForCurrent();
         if (typeof pushUndo === 'function') pushUndo();
 
+        const createdRecords = [];
+        const stepIdToNodeId = new Map();
+        const stepIdToModelMap = new Map();
+        let firstCreatedNode = null;
+        let rootSlotCursor = 0;
+
+        // 1. Create any planned prompt_nodes first so downstream tasks can connect via step_id
+        if (hasPromptNodes && typeof createPromptNode === 'function') {
+            plan.prompt_nodes.forEach(pnode => {
+                const srcNodes = (pnode.source_node_ids || [])
+                    .map(rk => stepIdToNodeId.get(rk) || rk)
+                    .map(rk => resolveRefItemDetails(rk, 1))
+                    .filter(Boolean)
+                    .map(d => (typeof nodes !== 'undefined' && nodes || []).find(n => n.id === d.baseNodeId))
+                    .filter(Boolean);
+                const pos = computeNewGenNodePosition(srcNodes, srcNodes.length ? 0 : rootSlotCursor++, { w: 280, h: 180 });
+                const promptNode = createPromptNode(pos.x, pos.y, { skipUndo: true, select: false });
+                promptNode.title = String(pnode.title || '提示词').slice(0, 40);
+                promptNode.customTitle = true;
+                promptNode.text = String(pnode.text || '');
+                srcNodes.forEach(src => connectInputNode(src.id, promptNode.id));
+                if (pnode.step_id) stepIdToNodeId.set(pnode.step_id, promptNode.id);
+                if (!firstCreatedNode) firstCreatedNode = promptNode;
+            });
+        }
+
+        // 2. Create generation tasks (supporting step_id topological chaining across steps)
         const targetModels = activeImageTargetModels();
         const isMultiCompare = targetModels.length > 1;
-        const createdRecords = [];
-        let firstCreatedNode = null;
-        let slotCursor = 0;
 
-        plan.tasks.forEach(task => {
-            const sourceDetails = (task.source_node_ids || [])
-                .map((rk, i) => resolveRefItemDetails(rk, i + 1))
-                .filter(Boolean);
+        (plan.tasks || []).forEach(task => {
+            targetModels.forEach((targetModelSpec, modelIdx) => {
+                const resolvedRawRefs = (task.source_node_ids || []).map(rk => (
+                    stepIdToModelMap.get(rk)?.get(modelIdx) || stepIdToNodeId.get(rk) || rk
+                ));
+                const sourceDetails = resolvedRawRefs
+                    .map((rk, i) => resolveRefItemDetails(rk, i + 1))
+                    .filter(Boolean);
 
-            const uniqueBaseNodes = [];
-            const allowedSubIndicesByNode = new Map();
-            sourceDetails.forEach(detail => {
-                const nodeObj = (typeof nodes !== 'undefined' && nodes || []).find(n => n.id === detail.baseNodeId);
-                if (!nodeObj) return;
-                if (!uniqueBaseNodes.includes(nodeObj)) uniqueBaseNodes.push(nodeObj);
-                if (detail.subImageIndex >= 0) {
-                    if (!allowedSubIndicesByNode.has(nodeObj.id)) allowedSubIndicesByNode.set(nodeObj.id, new Set());
-                    allowedSubIndicesByNode.get(nodeObj.id).add(detail.subImageIndex);
+                const uniqueBaseNodes = [];
+                const allowedSubIndicesByNode = new Map();
+                sourceDetails.forEach(detail => {
+                    const nodeObj = (typeof nodes !== 'undefined' && nodes || []).find(n => n.id === detail.baseNodeId);
+                    if (!nodeObj) return;
+                    if (!uniqueBaseNodes.includes(nodeObj)) uniqueBaseNodes.push(nodeObj);
+                    if (detail.subImageIndex >= 0) {
+                        if (!allowedSubIndicesByNode.has(nodeObj.id)) allowedSubIndicesByNode.set(nodeObj.id, new Set());
+                        allowedSubIndicesByNode.get(nodeObj.id).add(detail.subImageIndex);
+                    }
+                });
+
+                const nodeRunSettings = buildNodeRunSettingsForTarget(task, sourceDetails, targetModelSpec);
+                if (task.media_kind === 'video') nodeRunSettings.apiKind = 'video';
+
+                let boxSize = { w: 280, h: 240 };
+                if (typeof sizeForRun === 'function' && typeof parseSizeValue === 'function' && typeof displayBoxFromNaturalSize === 'function') {
+                    const parsedDim = parseSizeValue(sizeForRun(nodeRunSettings));
+                    if (parsedDim) boxSize = displayBoxFromNaturalSize(parsedDim);
                 }
-            });
 
-            // Build inline `.mention-image-token` HTML for the generated node's own Composer!
-            const composerTokenData = buildGeneratedNodeComposerTokens(task.prompt, sourceDetails);
+                // Build inline `.mention-image-token` HTML for the generated node's own Composer!
+                const composerTokenData = buildGeneratedNodeComposerTokens(task.prompt, sourceDetails);
 
-            targetModels.forEach(targetModelSpec => {
-                const pos = computeNewGenNodePosition(uniqueBaseNodes, slotCursor++);
+                const pos = computeNewGenNodePosition(
+                    uniqueBaseNodes,
+                    uniqueBaseNodes.length ? 0 : rootSlotCursor++,
+                    boxSize
+                );
                 const genNode = createNode(pos.x, pos.y, [], { skipUndo: true, select: false });
+                if (boxSize.w > 0 && boxSize.h > 0) {
+                    genNode.w = boxSize.w;
+                    genNode.h = boxSize.h;
+                }
                 const mdlShort = shortModelLabel(targetModelSpec.model);
                 const baseTaskTitle = task.title || (typeof smartSemanticNodeTitle === 'function' ? smartSemanticNodeTitle({ runPrompt: task.prompt }) : '生图节点');
                 genNode.title = isMultiCompare ? `${baseTaskTitle} · ${mdlShort}` : baseTaskTitle;
@@ -4141,7 +4867,6 @@
                 });
                 if (blockedKeys.length) genNode.blockedInputRefs = blockedKeys;
 
-                const nodeRunSettings = buildNodeRunSettingsForTarget(task, sourceDetails, targetModelSpec);
                 genNode.runSettings = typeof settingsForStorage === 'function'
                     ? settingsForStorage(nodeRunSettings)
                     : nodeRunSettings;
@@ -4153,6 +4878,11 @@
                 genNode.runPromptRefs = composerTokenData.promptRefs;
                 genNode.promptDraftTouched = true;
 
+                if (task.step_id) {
+                    if (!stepIdToModelMap.has(task.step_id)) stepIdToModelMap.set(task.step_id, new Map());
+                    stepIdToModelMap.get(task.step_id).set(modelIdx, genNode.id);
+                    if (modelIdx === 0) stepIdToNodeId.set(task.step_id, genNode.id);
+                }
                 if (!firstCreatedNode) firstCreatedNode = genNode;
 
                 createdRecords.push({
@@ -4164,10 +4894,20 @@
                     autoRan: Boolean(state.autoRun),
                     modelLabel: mdlShort,
                     _nodeRef: genNode,
-                    _runSettings: nodeRunSettings
+                    _runSettings: nodeRunSettings,
+                    _resolvedRawRefs: resolvedRawRefs,
+                    _upstreamNodeIds: uniqueBaseNodes.map(n => n.id),
+                    _rawTask: task,
+                    _targetModelSpec: targetModelSpec,
+                    _explicitAspect: Boolean(task.aspect_ratio && LABEL_TO_RATIO_KEY[task.aspect_ratio])
                 });
             });
         });
+
+        // 3. Apply any canvas organization/grouping/renaming/starring/selection operations
+        if (hasOrganize) {
+            executeOrganizeOperations(plan.organize);
+        }
 
         if (firstCreatedNode) {
             selectedId = firstCreatedNode.id;
@@ -4179,21 +4919,92 @@
             if (typeof renderDynamicParams === 'function') renderDynamicParams();
             focusCanvasNodeById(firstCreatedNode.id, true);
             if (typeof scheduleSave === 'function') scheduleSave();
+        } else if (hasOrganize) {
+            if (typeof render === 'function') render();
+            if (typeof updateComposer === 'function') updateComposer();
+            if (typeof scheduleSave === 'function') scheduleSave();
         }
 
-        if (state.autoRun) {
-            createdRecords.forEach(rec => {
-                executeAgentNodeGeneration(rec._nodeRef, rec.prompt, rec._runSettings, rec.composerHtml, rec.promptRefs);
+        if (state.autoRun && createdRecords.length) {
+            let blockedNotified = false;
+            runTopologicalTaskRecords(createdRecords, {
+                onMarkQueued(rec) {
+                    if (rec?._nodeRef) rec._nodeRef.queued = true;
+                },
+                onAfterMarkQueued() {
+                    if (typeof render === 'function') render();
+                    syncCreatedTaskLinesWithCanvas();
+                },
+                isNodeRemoved(rec) {
+                    return !(typeof nodes !== 'undefined' && Array.isArray(nodes) && nodes.some(n => n.id === rec.targetNodeId));
+                },
+                onSkipBlocked(rec) {
+                    if (rec?._nodeRef) {
+                        rec._nodeRef.queued = false;
+                        rec._nodeRef.pending = 0;
+                        rec._nodeRef.running = false;
+                    }
+                    if (!blockedNotified && typeof toast === 'function') {
+                        blockedNotified = true;
+                        toast('前序步骤未生成图片，已跳过后续依赖节点');
+                    }
+                    if (typeof render === 'function') render();
+                    syncCreatedTaskLinesWithCanvas();
+                    if (typeof scheduleSave === 'function') scheduleSave();
+                },
+                onRefreshBeforeRun(rec) {
+                    const nodeObj = rec?._nodeRef;
+                    if (!nodeObj) return;
+                    const freshSourceDetails = (rec._resolvedRawRefs || [])
+                        .map((rk, i) => resolveRefItemDetails(rk, i + 1))
+                        .filter(Boolean);
+                    const freshTokenData = buildGeneratedNodeComposerTokens(rec.prompt, freshSourceDetails);
+                    rec.composerHtml = freshTokenData.html;
+                    rec.promptRefs = freshTokenData.promptRefs;
+                    nodeObj.promptDraftHtml = freshTokenData.html;
+                    nodeObj.promptDraftText = freshTokenData.plainText;
+                    nodeObj.runPrompt = freshTokenData.plainText;
+                    nodeObj.runPromptRefs = freshTokenData.promptRefs;
+                    nodeObj.queued = false;
+
+                    if (state.sizeMode === 'auto' && !rec._explicitAspect && freshSourceDetails.length) {
+                        const refreshedSettings = buildNodeRunSettingsForTarget(rec._rawTask, freshSourceDetails, rec._targetModelSpec);
+                        if (rec._rawTask?.media_kind === 'video') refreshedSettings.apiKind = 'video';
+                        rec._runSettings = refreshedSettings;
+                        nodeObj.runSettings = typeof settingsForStorage === 'function'
+                            ? settingsForStorage(refreshedSettings)
+                            : refreshedSettings;
+                    }
+                    if (typeof selectedId !== 'undefined' && selectedId === nodeObj.id && typeof updateComposer === 'function') {
+                        updateComposer();
+                    }
+                },
+                async executeRecord(rec) {
+                    await executeAgentNodeGeneration(rec._nodeRef, rec.prompt, rec._runSettings, rec.composerHtml, rec.promptRefs);
+                    syncCreatedTaskLinesWithCanvas();
+                },
+                hasGeneratedOutput(rec) {
+                    return Array.isArray(rec?._nodeRef?.images) && rec._nodeRef.images.some(im => im && im.url);
+                }
             });
         }
 
-        return createdRecords.map(({ _nodeRef, _runSettings, ...clean }) => clean);
+        return createdRecords.map(({
+            _nodeRef,
+            _runSettings,
+            _resolvedRawRefs,
+            _upstreamNodeIds,
+            _rawTask,
+            _targetModelSpec,
+            _explicitAspect,
+            ...clean
+        }) => clean);
     }
 
     /* ===== Seamless Fallback to /api/canvas-llm (Zero-Restart Support) ===== */
     function messageReferencesCanvasVisuals(text) {
         const s = String(text || '').toLowerCase();
-        return /图\s*[1-9]|节点|这张|那张|上面|画布里|画布上|参考|基于|改|换|替换|融合|微调|反推|识别|分析图/.test(s);
+        return /图\s*[1-9]|节点|这张|那张|上面|画布里|画布上|参考|基于|改|换|替换|融合|微调|反推|识别|分析图|刚才|继续/.test(s);
     }
 
     async function runViaCanvasLlmFallback(payload, candidateItems, signal, setStage, onDelta) {
@@ -4202,17 +5013,23 @@
         const seenImages = new Set();
         const videos = [];
         const nodeLines = [];
-        const hasExplicitFocus = candidateItems.some(n => n.mentioned || n.selected || n.is_upstream_origin);
+        const hasExplicitFocus = candidateItems.some(n => n.mentioned || n.selected || n.is_thread_focus || n.is_upstream_origin);
         const allowVision = hasExplicitFocus || messageReferencesCanvasVisuals(payload.message);
         const maxImgs = hasExplicitFocus ? 8 : 4;
 
+        if (payload.canvas_map) {
+            nodeLines.push(String(payload.canvas_map).slice(0, 12000));
+        }
+
         if (candidateItems.length) {
-            nodeLines.push(`以下是当前画布的 ${candidateItems.length} 个候选节点（请根据目标挑选需要连线的 node_id）：`);
+            nodeLines.push(`以下是当前重点关联的 ${candidateItems.length} 个候选节点详情（请根据用户目标挑选需要连线的 node_id）：`);
             candidateItems.forEach((node, idx) => {
                 const dispIdx = node.index || (idx + 1);
                 const statusLabel = node.mentioned
                     ? '用户在输入句中直接引用'
-                    : (node.is_upstream_origin ? `衍生出节点 ${node.origin_for_id} 的上游原始参考源节点` : (node.selected ? '画布已选中' : '画布已有节点'));
+                    : (node.is_thread_focus
+                        ? '本对话上一轮焦点节点'
+                        : (node.is_upstream_origin ? `衍生出节点 ${node.origin_for_id} 的上游原始参考源节点` : (node.selected ? '画布已选中' : '画布已有节点')));
                 const sizePart = node.width > 0 && node.height > 0 ? ` | 尺寸: ${node.width}x${node.height}` : '';
                 let line = `【画布节点 #${dispIdx}（图片 ${dispIdx}） | node_id: ${node.id} | 类型: ${node.type} | 标题: ${node.title} | 状态: ${statusLabel}${sizePart}】`;
                 if (node.text) line += `\n节点文本/提示词内容：${node.text}`;
@@ -4233,7 +5050,7 @@
                 }
             });
         } else {
-            nodeLines.push('当前未引用画布参考节点（若用户需要文生图，请规划 source_node_ids: [] 的新建生图节点）。');
+            nodeLines.push('当前未锁定特定局部节点详情（若需全画布整理请直接参考【全画布全局语义索引】；若需文生图请规划 source_node_ids: []）。');
         }
         nodeLines.push(`\n用户的当前指令：\n${payload.message}\n\n请简洁说明方案，并在最末尾附上 <agent_plan>...</agent_plan>。`);
 
@@ -4298,7 +5115,7 @@
                     break;
                 }
             }
-            return parseAgentPlanClientSide(fullRaw.trim(), candidateItems, payload.message);
+            return parseAgentPlanClientSide(fullRaw.trim(), candidateItems, payload.message, payload.all_node_ids);
         }
 
         const res = await fetch('/api/canvas-llm', {
@@ -4319,7 +5136,7 @@
         }
 
         const data = await res.json();
-        return parseAgentPlanClientSide(String(data.text || '').trim(), candidateItems, payload.message);
+        return parseAgentPlanClientSide(String(data.text || '').trim(), candidateItems, payload.message, payload.all_node_ids);
     }
 
     /* ===== Send & Stream Agent Conversation ===== */
@@ -4331,10 +5148,13 @@
         ensureValidModels();
         closeAllAgentPopovers();
 
+        const thread = currentThread();
+
         // Build full candidate node list:
         // 1) Inline-token referenced nodes in exact sentence order
-        // 2) Upstream original source reference nodes of any referenced generated node (Optimization #2!)
-        // 3) If no inline tokens were inserted, fallback to currently selected node or recent canvas nodes
+        // 2) Selected nodes on canvas + Thread working memory (multi-turn follow-up focus)
+        // 3) Upstream original source reference nodes of any referenced generated node (Optimization #2!)
+        // 4) Fallback recent canvas nodes if no explicit focus or thread focus applies
         let candidateItems = [];
         if (extracted.referencedItems.length > 0) {
             const directIds = extracted.referencedItems.map(it => it.id);
@@ -4348,10 +5168,22 @@
                 return d ? { ...d, selected: true, mentioned: false } : null;
             }).filter(Boolean);
 
-            if (selectedDetails.length) {
-                const upstreamOrigins = collectUpstreamOriginDetails(selectedDetails, selectedDetails.map(d => d.id))
-                    .map((orig, i) => ({ ...orig, index: selectedDetails.length + i + 1 }));
-                candidateItems = [...selectedDetails, ...upstreamOrigins];
+            const skipThreadFocus = isPureGlobalOrganizeOrFreshTextToImage(extracted.messageForLlm);
+            const threadFocus = skipThreadFocus ? [] : collectThreadWorkingMemoryDetails(thread);
+
+            if (selectedDetails.length || threadFocus.length) {
+                const primaryFocus = [...selectedDetails];
+                const seenIds = new Set(primaryFocus.map(d => d.id));
+                threadFocus.forEach(tf => {
+                    if (!seenIds.has(tf.id) && primaryFocus.length < 8) {
+                        seenIds.add(tf.id);
+                        primaryFocus.push(tf);
+                    }
+                });
+                primaryFocus.forEach((item, i) => { item.index = i + 1; });
+                const upstreamOrigins = collectUpstreamOriginDetails(primaryFocus, primaryFocus.map(d => d.id))
+                    .map((orig, i) => ({ ...orig, index: primaryFocus.length + i + 1 }));
+                candidateItems = [...primaryFocus, ...upstreamOrigins];
             } else {
                 const needBgVision = messageReferencesCanvasVisuals(extracted.messageForLlm);
                 candidateItems = sortedAllCanvasNodes()
@@ -4369,7 +5201,8 @@
             }
         }
 
-        const thread = currentThread();
+        const canvasSemanticMap = buildLiveCanvasSemanticMapPayload();
+
         if (!thread.messages.length || thread.title === '新对话') {
             thread.title = (extracted.plainDisplay || '新对话').replace(/\s+/g, ' ').slice(0, 20) || '新对话';
             els.threadTitle.textContent = thread.title;
@@ -4443,7 +5276,10 @@
             model: safeModel,
             ms_model: safeProvider === 'modelscope' ? safeModel : '',
             history: historyForApi,
-            canvas_nodes: candidateItems.map(({ thumb, baseNodeId, subImageIndex, kindLabel, primaryUrl, primaryKind, ...rest }) => rest)
+            canvas_nodes: candidateItems.map(({ thumb, baseNodeId, subImageIndex, kindLabel, primaryUrl, primaryKind, ...rest }) => rest),
+            canvas_map: canvasSemanticMap.mapText,
+            all_node_ids: canvasSemanticMap.allNodeIds,
+            enable_native_tools: true
         };
 
         try {
@@ -4552,7 +5388,7 @@
             assistantDom._parts.statusEl.classList.remove('error');
             assistantDom._parts.statusEl.hidden = true;
 
-            if (receivedPlan && receivedPlan.action === 'create_generation_node') {
+            if (receivedPlan && (receivedPlan.action === 'create_generation_node' || receivedPlan.action === 'organize_canvas')) {
                 const createdTasks = applyPlanTasksToCanvas(receivedPlan);
                 assistantRecord.createdTasks = createdTasks;
                 createdTasks.forEach(ct => {
@@ -4639,6 +5475,9 @@
             };
             wrappedRefreshConn._saWrapped = true;
             refreshConnectionLayer = wrappedRefreshConn;
+        }
+        if (typeof window !== 'undefined') {
+            window.__onSmartCanvasViewportVirtualSync = syncLineageHighlight;
         }
     }
 

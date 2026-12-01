@@ -29,6 +29,9 @@ const inputPromptPreview = document.getElementById('inputPromptPreview');
 const minimap = document.getElementById('minimap');
 const minimapContent = document.getElementById('minimapContent');
 const smartArrangeBtn = document.getElementById('smartArrangeBtn');
+const smartAlignToolbar = document.getElementById('smartAlignToolbar');
+const smartIterationLanesEl = document.getElementById('smartIterationLanes');
+const smartSnapGuidesEl = document.getElementById('smartSnapGuides');
 const imageEditModal = document.getElementById('imageEditModal');
 const smartLogModal = document.getElementById('smartLogModal');
 const smartLogList = document.getElementById('smartLogList');
@@ -172,6 +175,27 @@ const UNDO_LIMIT = 40;
 const undoStack = [];
 let undoSuppressed = false;
 let pendingUndoSnapshot = null;
+const smartDiffUndo = (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.DiffUndoManager)
+    ? new SmartCanvasEngine.DiffUndoManager(50)
+    : null;
+let queuedUndoBefore = null;
+let queuedUndoMicrotask = false;
+function currentUndoState(){
+    return {
+        nodes,
+        connections: canvas?.connections || [],
+        selectedId,
+        selectedIds,
+        selectedImage
+    };
+}
+function flushQueuedDiffUndo(){
+    queuedUndoMicrotask = false;
+    if(!smartDiffUndo || !queuedUndoBefore) return;
+    const before = queuedUndoBefore;
+    queuedUndoBefore = null;
+    smartDiffUndo.pushTransition(before, currentUndoState());
+}
 let runningHubWorkflowCache = {};
 function activeSmartCascadeCount(){ return smartCascadeRuns.size; }
 function smartCascadeRunForLoop(loopId){ return loopId ? smartCascadeRuns.get(loopId) || null : null; }
@@ -197,11 +221,18 @@ function smartCascadeEdgeState(edgeKey){
 function smartCascadePathForCtx(ctx=null){
     return ctx?.runState?.runPath || ctx?.runPath || smartCascadeRunPath;
 }
-function capturePendingUndo(){ pendingUndoSnapshot = snapshotForUndo(); }
+function capturePendingUndo(){
+    flushQueuedDiffUndo();
+    pendingUndoSnapshot = smartDiffUndo ? smartDiffUndo.captureState(currentUndoState()) : snapshotForUndo();
+}
 function commitPendingUndo(){
     if(pendingUndoSnapshot){
-        undoStack.push(pendingUndoSnapshot);
-        if(undoStack.length > UNDO_LIMIT) undoStack.shift();
+        if(smartDiffUndo){
+            smartDiffUndo.pushTransition(pendingUndoSnapshot, currentUndoState());
+        } else {
+            undoStack.push(pendingUndoSnapshot);
+            if(undoStack.length > UNDO_LIMIT) undoStack.shift();
+        }
         pendingUndoSnapshot = null;
     }
 }
@@ -218,12 +249,19 @@ function snapshotForUndo(){
 function pushUndo(){
     if(undoSuppressed) return;
     if(!canvas) return;
+    if(smartDiffUndo){
+        flushQueuedDiffUndo();
+        queuedUndoBefore = smartDiffUndo.captureState(currentUndoState());
+        if(!queuedUndoMicrotask){
+            queuedUndoMicrotask = true;
+            queueMicrotask(flushQueuedDiffUndo);
+        }
+        return;
+    }
     undoStack.push(snapshotForUndo());
     if(undoStack.length > UNDO_LIMIT) undoStack.shift();
 }
-function performUndo(){
-    if(!undoStack.length){ toast(tr('smart.toastNoUndo')); return; }
-    const snap = undoStack.pop();
+function applyUndoRedoState(snap){
     undoSuppressed = true;
     nodes = snap.nodes;
     if(canvas) canvas.connections = snap.connections;
@@ -235,7 +273,27 @@ function performUndo(){
     render();
     scheduleSave();
     undoSuppressed = false;
+}
+function performUndo(){
+    if(smartDiffUndo){
+        flushQueuedDiffUndo();
+        const snap = smartDiffUndo.undo(currentUndoState());
+        if(!snap){ toast(tr('smart.toastNoUndo')); return; }
+        applyUndoRedoState(snap);
+        toast(tr('smart.toastUndone'));
+        return;
+    }
+    if(!undoStack.length){ toast(tr('smart.toastNoUndo')); return; }
+    applyUndoRedoState(undoStack.pop());
     toast(tr('smart.toastUndone'));
+}
+function performRedo(){
+    if(!smartDiffUndo){ toast('暂无可恢复的操作'); return; }
+    flushQueuedDiffUndo();
+    const snap = smartDiffUndo.redo(currentUndoState());
+    if(!snap){ toast('暂无可恢复的操作'); return; }
+    applyUndoRedoState(snap);
+    toast('已恢复上一步操作');
 }
 let comfyWorkflowCache = {};
 let cropState = null;
@@ -502,7 +560,7 @@ function smartMediaPreviewUrl(itemOrUrl, size=512){
 function smartPreviewImgHtml(itemOrUrl, size=512, attrs=''){
     const original = smartOriginalMediaUrl(itemOrUrl);
     const preview = smartMediaPreviewUrl(itemOrUrl, size);
-    return `<img loading="lazy" decoding="async" src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${attrs ? ` ${attrs}` : ''}>`;
+    return `<img decoding="async" src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${attrs ? ` ${attrs}` : ''}>`;
 }
 function loadSmartOriginalImageDimensions(url){
     const src = displayMediaUrl({url:smartOriginalMediaUrl(url)});
@@ -576,7 +634,11 @@ function isSmartPreviewImage(img){
         && img.getAttribute('src') !== img.dataset.originalSrc;
 }
 function bindSmartPreviewImageFallbacks(root=document){
-    root.querySelectorAll?.('img[data-preview-src][data-original-src]:not([data-preview-fallback-bound])').forEach(img => {
+    const selector = 'img[data-preview-src][data-original-src]:not([data-preview-fallback-bound])';
+    const candidates = Array.isArray(root)
+        ? root.flatMap(el => [...(el?.querySelectorAll?.(selector) || [])])
+        : [...(root?.querySelectorAll?.(selector) || [])];
+    candidates.forEach(img => {
         img.dataset.previewFallbackBound = '1';
         const original = img.dataset.originalSrc || '';
         if(/^https?:\/\//i.test(original) && img.dataset.previewKind !== 'video'){
@@ -1313,7 +1375,7 @@ function syncSelectionUi(){
     if(smartSelectionUiImage.nodeId) touchedIds.add(smartSelectionUiImage.nodeId);
     if(selectedImage.nodeId) touchedIds.add(selectedImage.nodeId);
     world.classList.toggle('smart-multi-selected', ids.length > 1);
-    smartArrangeBtn?.classList.toggle('visible', ids.length > 0);
+    updateArrangeAndAlignUi();
     smartNodeElementsByIds(touchedIds).forEach(el => {
         const id = el.dataset.id || '';
         el.classList.toggle('selected', isNodeSelected(id));
@@ -1339,9 +1401,12 @@ function isEditableTarget(target){
     const el = target || document.activeElement;
     return !!el?.closest?.('input, textarea, select, option, [contenteditable="true"], .prompt-node-control, .prompt-input');
 }
+const SMART_MIN_VIEWPORT_SCALE = 0.05;
+const SMART_MAX_VIEWPORT_SCALE = 4;
 function safeScale(value){
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? n : 1;
+    if(!Number.isFinite(n) || n <= 0) return 1;
+    return Math.max(SMART_MIN_VIEWPORT_SCALE, Math.min(SMART_MAX_VIEWPORT_SCALE, n));
 }
 function nodeScale(node){
     const v = Number(node?.scale);
@@ -2051,10 +2116,71 @@ function moveSmartNodeAtom(node, x, y){
     const dy = Math.round(y - (Number(node.y) || 0));
     translateSmartNodeWithMembers(node, dx, dy);
 }
+function updateArrangeAndAlignUi(){
+    const ids = selectedNodeIds().filter(id => nodes.some(n => n.id === id));
+    const totalNodes = nodes.filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID).length;
+    if(smartArrangeBtn){
+        const showArrange = ids.length > 0 || totalNodes >= 2;
+        smartArrangeBtn.classList.toggle('visible', showArrange);
+        const labelEl = smartArrangeBtn.querySelector('span');
+        if(labelEl){
+            if(ids.length >= 2) labelEl.textContent = `整理选中 (${ids.length})`;
+            else if(ids.length === 1 && connectedSmartClusterIds(ids[0]).length >= 2) labelEl.textContent = '整理关联链路';
+            else labelEl.textContent = '整理画布';
+        }
+    }
+    if(smartAlignToolbar){
+        const showAlign = ids.length >= 2;
+        smartAlignToolbar.classList.toggle('visible', showAlign);
+        if(showAlign){
+            const distHBtn = smartAlignToolbar.querySelector('[data-align-mode="distribute-h"]');
+            const distVBtn = smartAlignToolbar.querySelector('[data-align-mode="distribute-v"]');
+            if(distHBtn) distHBtn.disabled = ids.length < 3;
+            if(distVBtn) distVBtn.disabled = ids.length < 3;
+        }
+    }
+}
+function animateArrangedNodeElements(ids){
+    if(!ids || ids.length > 80) return;
+    const els = smartNodeElementsByIds(ids);
+    els.forEach(el => el.classList.add('smart-arrange-animating'));
+    setTimeout(() => els.forEach(el => el.classList.remove('smart-arrange-animating')), 220);
+}
+function projectCanvasConnectionsForLayout(rawConnections){
+    const conns = Array.isArray(rawConnections) ? rawConnections : (canvas?.connections || []);
+    const out = [];
+    const seen = new Set();
+    conns.forEach(c => {
+        if(!c || !c.from || !c.to) return;
+        const from = smartGroupScopeId(c.from) || c.from;
+        const to = smartGroupScopeId(c.to) || c.to;
+        if(!from || !to || from === to) return;
+        const kind = c.kind || 'flow';
+        const key = `${from}|${to}|${kind}`;
+        if(seen.has(key)) return;
+        seen.add(key);
+        out.push({from, to, kind});
+    });
+    return out;
+}
 function arrangeSmartIdsByConnections(ids){
     const idSet = new Set(smartArrangeAtomicIds(ids));
     const selectedNodes = [...idSet].map(id => nodes.find(n => n.id === id)).filter(Boolean);
     if(selectedNodes.length < 2) return false;
+    if(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine){
+        const projectedConns = projectCanvasConnectionsForLayout(canvas?.connections || []);
+        const placements = SmartCanvasEngine.GraphLayoutAndAlignEngine.arrangeNodes(
+            selectedNodes,
+            projectedConns,
+            nodeRect
+        );
+        if(!placements.length) return false;
+        placements.forEach(p => {
+            const node = nodes.find(n => n.id === p.id);
+            if(node) moveSmartNodeAtom(node, p.x, p.y);
+        });
+        return true;
+    }
     const rects = selectedNodes.map(node => ({node, rect:nodeRect(node)}));
     const startX = Math.min(...rects.map(item => item.rect.x));
     const startY = Math.min(...rects.map(item => item.rect.y));
@@ -2099,31 +2225,316 @@ function arrangeSmartIdsByConnections(ids){
     });
     return true;
 }
-function arrangeSelectedSmartNodes(){
-    if(!canvas) return;
-    const explicit = selectedNodeIds().filter(id => nodes.some(n => n.id === id));
-    if(!explicit.length) return;
-    const ids = smartArrangeAtomicIds(explicit.length > 1 ? explicit : connectedSmartClusterIds(explicit[0]));
-    if(ids.length < 2) return;
-    pushUndo();
-    if(!arrangeSmartIdsByConnections(ids)) return;
+function focusReadableViewportOnRects(rects, sw, sh){
+    if(!Array.isArray(rects) || !rects.length) return false;
+    const minX = Math.min(...rects.map(r => r.x));
+    const minY = Math.min(...rects.map(r => r.y));
+    const maxX = Math.max(...rects.map(r => r.x + r.width));
+    const maxY = Math.max(...rects.map(r => r.y + r.height));
+    const boxW = Math.max(200, maxX - minX);
+    const boxH = Math.max(200, maxY - minY);
+    const pad = 96;
+    const fitScale = Math.min((sw - pad * 2) / boxW, (sh - pad * 2) / boxH);
+    if(fitScale >= 0.18){
+        viewport.scale = safeScale(Math.min(0.9, fitScale));
+        const cx = (minX + maxX) / 2;
+        const cy = (minY + maxY) / 2;
+        viewport.x = Math.round(sw / 2 - cx * viewport.scale);
+        viewport.y = Math.round(sh / 2 - cy * viewport.scale);
+    } else {
+        viewport.scale = safeScale(0.32);
+        viewport.x = Math.round(96 - minX * viewport.scale);
+        viewport.y = Math.round(96 - minY * viewport.scale);
+    }
+    return true;
+}
+function fitViewportToNodeIds(ids){
+    if(!shell || !Array.isArray(ids) || !ids.length) return;
+    const targetNodes = ids.map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    if(!targetNodes.length) return;
+    const rects = targetNodes.map(nodeRect);
+    const minX = Math.min(...rects.map(r => r.x));
+    const minY = Math.min(...rects.map(r => r.y));
+    const maxX = Math.max(...rects.map(r => r.x + r.width));
+    const maxY = Math.max(...rects.map(r => r.y + r.height));
+    const sw = shell.clientWidth || window.innerWidth || 1280;
+    const sh = shell.clientHeight || window.innerHeight || 800;
+    const scaleNow = safeScale(viewport.scale);
+    const viewLeft = -viewport.x / scaleNow;
+    const viewTop = -viewport.y / scaleNow;
+    const viewRight = viewLeft + sw / scaleNow;
+    const viewBottom = viewTop + sh / scaleNow;
+    const intersects = rects.some(r => r.x < viewRight && r.x + r.width > viewLeft && r.y < viewBottom && r.y + r.height > viewTop);
+    if(intersects && scaleNow >= 0.14 && scaleNow <= 2.5) return;
+    focusReadableViewportOnRects(rects, sw, sh);
+    applyViewport();
+}
+function ensureReadableCanvasViewport(rawViewport){
+    if(!shell) return false;
+    const targetNodes = nodes.filter(n => n && n.id !== SMART_LOG_PREVIEW_NODE_ID);
+    if(!targetNodes.length) return false;
+    const rects = targetNodes.map(nodeRect);
+    const rawScale = Number(rawViewport?.scale);
+    const outOfRangeScale = Number.isFinite(rawScale) && (rawScale < SMART_MIN_VIEWPORT_SCALE || rawScale > SMART_MAX_VIEWPORT_SCALE);
+    const sw = shell.clientWidth || window.innerWidth || 1280;
+    const sh = shell.clientHeight || window.innerHeight || 800;
+    const curScale = safeScale(viewport.scale);
+    const viewLeft = -viewport.x / curScale;
+    const viewTop = -viewport.y / curScale;
+    const viewRight = viewLeft + sw / curScale;
+    const viewBottom = viewTop + sh / curScale;
+    const anyOnScreen = rects.some(r => r.x < viewRight && r.x + r.width > viewLeft && r.y < viewBottom && r.y + r.height > viewTop);
+    if(!outOfRangeScale && anyOnScreen) return false;
+    return focusReadableViewportOnRects(rects, sw, sh);
+}
+function arrangeSelectedSmartNodes(options={}){
+    if(!canvas) return false;
+    const explicit = Array.isArray(options.ids) && options.ids.length
+        ? options.ids.filter(id => nodes.some(n => n.id === id))
+        : selectedNodeIds().filter(id => nodes.some(n => n.id === id));
+    let ids = [];
+    let label = '已整理选中节点';
+    let isFullCanvas = false;
+    if(explicit.length >= 2){
+        ids = smartArrangeAtomicIds(explicit);
+    } else if(explicit.length === 1){
+        const cluster = smartArrangeAtomicIds(connectedSmartClusterIds(explicit[0]));
+        if(cluster.length >= 2){
+            ids = cluster;
+            label = '已整理关联链路';
+        } else {
+            ids = smartArrangeAtomicIds(nodes.filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID).map(n => n.id));
+            label = '已整理画布节点';
+            isFullCanvas = true;
+        }
+    } else {
+        ids = smartArrangeAtomicIds(nodes.filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID).map(n => n.id));
+        label = '已整理画布节点';
+        isFullCanvas = true;
+    }
+    if(ids.length < 2) return false;
+    if(!options.skipUndo) pushUndo();
+    if(!arrangeSmartIdsByConnections(ids)) return false;
+    if(isFullCanvas) fitViewportToNodeIds(ids);
     render();
+    animateArrangedNodeElements(ids);
     scheduleSave();
-    toast('已整理选中节点');
+    if(!options.silent) toast(label);
+    return true;
+}
+function alignSelectedSmartNodes(mode, options={}){
+    if(!canvas) return false;
+    if(mode === 'arrange-topo') return arrangeSelectedSmartNodes(options);
+    const explicit = Array.isArray(options.ids) && options.ids.length
+        ? options.ids
+        : selectedNodeIds();
+    const atomicIds = smartArrangeAtomicIds(explicit);
+    const targetNodes = atomicIds.map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    if(targetNodes.length < 2) return false;
+    if((mode === 'distribute-h' || mode === 'distribute-v') && targetNodes.length < 3){
+        toast('等距分布至少需要选中 3 个节点');
+        return false;
+    }
+    if(!(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine)) return false;
+    const items = targetNodes.map(n => ({ id: n.id, ...nodeRect(n) }));
+    const placements = SmartCanvasEngine.GraphLayoutAndAlignEngine.alignNodes(items, mode);
+    if(!placements.length) return false;
+    if(!options.skipUndo) pushUndo();
+    placements.forEach(p => {
+        const node = nodes.find(n => n.id === p.id);
+        if(node) moveSmartNodeAtom(node, p.x, p.y);
+    });
+    render();
+    animateArrangedNodeElements(atomicIds);
+    scheduleSave();
+    if(!options.silent) toast('已完成对齐排列');
+    return true;
+}
+function renderSnapGuides(guides=[]){
+    if(!smartSnapGuidesEl) return;
+    if(!guides || !guides.length){
+        smartSnapGuidesEl.innerHTML = '';
+        return;
+    }
+    smartSnapGuidesEl.innerHTML = guides.map(g => {
+        if(g.orientation === 'v'){
+            const top = Math.min(g.start, g.end);
+            const h = Math.max(20, Math.abs(g.end - g.start));
+            return `<div class="smart-snap-line v" style="left:${g.pos}px;top:${top}px;height:${h}px"></div>`;
+        }
+        const left = Math.min(g.start, g.end);
+        const w = Math.max(20, Math.abs(g.end - g.start));
+        return `<div class="smart-snap-line h" style="left:${left}px;top:${g.pos}px;width:${w}px"></div>`;
+    }).join('');
+}
+function clearSnapGuides(){
+    if(smartSnapGuidesEl) smartSnapGuidesEl.innerHTML = '';
+}
+function computeCurrentLineageState(){
+    const empty = {
+        active: false,
+        selectedSet: new Set(),
+        ancestors: new Set(),
+        descendants: new Set(),
+        upstreamEdgeKeys: new Set(),
+        downstreamEdgeKeys: new Set()
+    };
+    if(dragState) return empty;
+    const ids = selectedNodeIds();
+    if(!ids.length || ids.length > 4) return empty;
+    if(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine?.computeNodeLineage){
+        return SmartCanvasEngine.GraphLayoutAndAlignEngine.computeNodeLineage(
+            ids,
+            canvas?.connections || [],
+            { resolveScopeId: id => smartGroupScopeId(id) || id }
+        );
+    }
+    return empty;
+}
+function syncNodeLineageAndStageBadges(stageInfoMap, lineageState){
+    const lineage = lineageState || computeCurrentLineageState();
+    const activeLineage = Boolean(lineage && lineage.active);
+    world.classList.toggle('has-lineage-focus', activeLineage);
+    world.querySelectorAll('.image-node[data-id]').forEach(el => {
+        const nid = el.dataset.id;
+        const scopeId = smartGroupScopeId(nid) || nid;
+        const info = stageInfoMap?.get(nid) || stageInfoMap?.get(scopeId) || null;
+        if(info && info.stageLabel && !isSmartGroupCompactMember(nodes.find(n => n.id === nid))){
+            if(el.dataset.iterStage !== info.stageLabel) el.dataset.iterStage = info.stageLabel;
+        } else if(el.hasAttribute('data-iter-stage')){
+            el.removeAttribute('data-iter-stage');
+        }
+        const isAnc = activeLineage && (lineage.ancestors.has(nid) || lineage.ancestors.has(scopeId)) && !isNodeSelected(nid);
+        const isDesc = activeLineage && (lineage.descendants.has(nid) || lineage.descendants.has(scopeId)) && !isNodeSelected(nid);
+        el.classList.toggle('is-lineage-ancestor', isAnc);
+        el.classList.toggle('is-lineage-descendant', isDesc);
+    });
+}
+function renderIterationSwimlanes(lineageState){
+    if(!smartIterationLanesEl) return;
+    if(!(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine?.buildLiveSwimlanes)){
+        smartIterationLanesEl.innerHTML = '';
+        syncNodeLineageAndStageBadges(null, lineageState);
+        return;
+    }
+    const atomicNodes = nodes.filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID && !isSmartGroupCompactMember(n));
+    const result = SmartCanvasEngine.GraphLayoutAndAlignEngine.buildLiveSwimlanes(
+        atomicNodes,
+        canvas?.connections || [],
+        nodeRect,
+        {
+            resolveScopeId: id => smartGroupScopeId(id) || id,
+            getTitle: smartSemanticNodeTitle
+        }
+    );
+    const lanes = result?.lanes || [];
+    if(!lanes.length){
+        smartIterationLanesEl.innerHTML = '';
+    } else {
+        smartIterationLanesEl.innerHTML = lanes.map(lane => `<div class="smart-iter-lane" style="left:${lane.x}px;top:${lane.y}px;width:${lane.width}px;height:${lane.height}px"><div class="smart-iter-lane-header"><span class="smart-iter-lane-title">${escapeHtml(lane.title)}</span><span class="smart-iter-lane-meta">${lane.stageCount} 阶段 · ${lane.nodeCount} 节点</span></div></div>`).join('');
+    }
+    cachedNodeStageInfoMap = result?.nodeStageInfo || new Map();
+    syncNodeLineageAndStageBadges(cachedNodeStageInfoMap, lineageState);
 }
 function connectionGeometry(fromNode, toNode, kind){
     const fr = nodeRect(fromNode), tr = nodeRect(toNode);
     const isHistory = kind === 'history';
-    const fx = isHistory ? fr.x + fr.width / 2 : fr.x + fr.width;
-    const fy = isHistory ? fr.y + fr.height : fr.y + fr.height / 2;
-    const tx = isHistory ? tr.x + tr.width / 2 : tr.x;
-    const ty = isHistory ? tr.y : tr.y + tr.height / 2;
+    const wrapDrop = !isHistory && tr.y >= fr.y + fr.height + 24 && tr.x < fr.x + fr.width * 0.25;
+    const sameColumnVertical = !isHistory && !wrapDrop
+        && Math.abs((tr.x + tr.width / 2) - (fr.x + fr.width / 2)) < Math.max(fr.width, tr.width) * 0.65
+        && (tr.y >= fr.y + fr.height + 16 || fr.y >= tr.y + tr.height + 16);
+    if(isHistory || wrapDrop || sameColumnVertical){
+        const upward = sameColumnVertical && tr.y + tr.height < fr.y;
+        const fx = fr.x + fr.width / 2;
+        const fy = upward ? fr.y : fr.y + fr.height;
+        const tx = tr.x + tr.width / 2;
+        const ty = upward ? tr.y + tr.height : tr.y;
+        const midY = Math.round((fy + ty) / 2);
+        const curve = `M${fx} ${fy} C ${fx} ${midY}, ${tx} ${midY}, ${tx} ${ty}`;
+        return {fx, fy, tx, ty, curve, mx:(fx + tx) / 2, my:midY};
+    }
+    const fx = fr.x + fr.width;
+    const fy = fr.y + fr.height / 2;
+    const tx = tr.x;
+    const ty = tr.y + tr.height / 2;
     const dx = Math.max(50, Math.abs(tx - fx) * 0.45);
-    const dy = Math.max(36, Math.abs(ty - fy) * 0.45);
-    const curve = isHistory
-        ? `M${fx} ${fy} C ${fx} ${fy+dy}, ${tx} ${ty-dy}, ${tx} ${ty}`
-        : `M${fx} ${fy} C ${fx+dx} ${fy}, ${tx-dx} ${ty}, ${tx} ${ty}`;
+    const curve = `M${fx} ${fy} C ${fx+dx} ${fy}, ${tx-dx} ${ty}, ${tx} ${ty}`;
     return {fx, fy, tx, ty, curve, mx:(fx + tx) / 2, my:(fy + ty) / 2};
+}
+const SMART_VIRTUALIZE_THRESHOLD = 48;
+const SMART_MAX_KEEPALIVE_DOM = 160;
+const SMART_VIRTUALIZE_OVERSCAN_PX = 920;
+let viewportVirtualSyncRaf = 0;
+let lastRenderedVisibleIdsKey = '';
+const mountedNodeLruMap = new Map();
+let mountedVirtualTick = 0;
+let cachedNodeStageInfoMap = new Map();
+function currentWorldViewportBox(overscanScreenPx=SMART_VIRTUALIZE_OVERSCAN_PX){
+    if(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.ViewportVirtualizer && shell){
+        return SmartCanvasEngine.ViewportVirtualizer.computeWorldViewport(
+            viewport,
+            shell.clientWidth || window.innerWidth || 1280,
+            shell.clientHeight || window.innerHeight || 800,
+            overscanScreenPx
+        );
+    }
+    return null;
+}
+function collectPinnedNodeIds(){
+    const pinned = new Set(selectedNodeIds());
+    if(selectedId) pinned.add(selectedId);
+    if(dragState?.id) pinned.add(dragState.id);
+    (dragState?.groupIds || []).forEach(id => id && pinned.add(id));
+    if(resizeState?.id) pinned.add(resizeState.id);
+    if(portDragState?.fromId) pinned.add(portDragState.fromId);
+    if(portDragState?.hoverTargetId) pinned.add(portDragState.hoverTargetId);
+    const activeEl = document.activeElement?.closest?.('.image-node[data-id]');
+    if(activeEl?.dataset?.id) pinned.add(activeEl.dataset.id);
+    world?.querySelectorAll?.('.image-node[data-id]')?.forEach(el => {
+        const hasPlaying = [...el.querySelectorAll('video,audio')].some(m => !m.paused && !m.ended);
+        if(hasPlaying && el.dataset.id) pinned.add(el.dataset.id);
+    });
+    return pinned;
+}
+function scheduleViewportVirtualization(){
+    if(panState) return;
+    if(nodes.length <= SMART_VIRTUALIZE_THRESHOLD) return;
+    if(viewportVirtualSyncRaf) return;
+    viewportVirtualSyncRaf = requestAnimationFrame(() => {
+        viewportVirtualSyncRaf = 0;
+        if(panState) return;
+        if(nodes.length <= SMART_VIRTUALIZE_THRESHOLD || !SmartCanvasEngine?.ViewportVirtualizer) return;
+        const pinned = collectPinnedNodeIds();
+        const sorted = nodes
+            .filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID)
+            .slice()
+            .sort((a, b) => (isSmartGroupNode(a) ? 0 : 1) - (isSmartGroupNode(b) ? 0 : 1));
+        const sw = shell?.clientWidth || window.innerWidth || 1280;
+        const sh = shell?.clientHeight || window.innerHeight || 800;
+        const sel = SmartCanvasEngine.ViewportVirtualizer.selectNodesWithKeepAlive
+            ? SmartCanvasEngine.ViewportVirtualizer.selectNodesWithKeepAlive(
+                sorted,
+                nodeRect,
+                viewport,
+                sw,
+                sh,
+                {
+                    overscanScreenPx: SMART_VIRTUALIZE_OVERSCAN_PX,
+                    virtualizeThreshold: SMART_VIRTUALIZE_THRESHOLD,
+                    maxKeepAliveDom: SMART_MAX_KEEPALIVE_DOM,
+                    pinnedIds: pinned,
+                    mountedLruMap: mountedNodeLruMap,
+                    mutateLru: false,
+                    tick: mountedVirtualTick + 1
+                }
+            )
+            : { mountedNodes: SmartCanvasEngine.ViewportVirtualizer.filterVisibleNodes(sorted, nodeRect, currentWorldViewportBox(), pinned, SMART_VIRTUALIZE_THRESHOLD) };
+        const key = sel.mountedNodes.map(n => n.id).join('|');
+        if(key !== lastRenderedVisibleIdsKey){
+            render({fromViewport:true});
+            window.__onSmartCanvasViewportVirtualSync?.();
+        }
+    });
 }
 function applyViewport(){
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
@@ -2132,10 +2543,12 @@ function applyViewport(){
     // 缩小时位图被降采样 → 组件发虚。缩放态下关闭这些 backdrop-filter（底色本身已接近不透明，
     // 观感几乎无差），让卡片随矢量重新栅格化，保持清晰。
     world.classList.toggle('canvas-scaled', Math.abs(viewport.scale - 1) > 0.001);
+    world.classList.toggle('world-lod-far', Number(viewport?.scale || 1) < 0.28);
     shell.style.backgroundSize = '24px 24px';
     shell.style.backgroundPosition = '0 0';
     updateSmartMinimapViewport();
     scheduleSmartImageResolutionSync(world, 120);
+    scheduleViewportVirtualization();
 }
 function screenToWorld(event){
     const rect = shell.getBoundingClientRect();
@@ -2152,7 +2565,7 @@ function viewportCenter(){
 }
 function renderMinimap(){
     if(!minimapContent || !minimapViewport) return;
-    smartArrangeBtn?.classList.toggle('visible', selectedNodeIds().length > 0);
+    updateArrangeAndAlignUi();
     const width = minimapContent.clientWidth || 170;
     const height = minimapContent.clientHeight || 108;
     const viewW = shell.clientWidth / viewport.scale;
@@ -2249,7 +2662,7 @@ function centerViewportOnWorldPoint(point){
     viewport.x = shell.clientWidth / 2 - point.x * viewport.scale;
     viewport.y = shell.clientHeight / 2 - point.y * viewport.scale;
     applyViewport();
-    scheduleSave();
+    scheduleViewportOnlySave();
 }
 function fitAllNodesViewport(){
     if(!nodes.length){
@@ -2257,7 +2670,7 @@ function fitAllNodesViewport(){
         viewport.x = shell.clientWidth / 2;
         viewport.y = shell.clientHeight / 2;
         applyViewport();
-        scheduleSave();
+        scheduleViewportOnlySave();
         return;
     }
     const rects = nodes.map(nodeRect);
@@ -2275,7 +2688,7 @@ function fitAllNodesViewport(){
     viewport.x = shell.clientWidth / 2 - cx * viewport.scale;
     viewport.y = shell.clientHeight / 2 - cy * viewport.scale;
     applyViewport();
-    scheduleSave();
+    scheduleViewportOnlySave();
 }
 function enterZoomPreview(){
     if(zoomPreviewState) return;
@@ -2298,7 +2711,7 @@ function exitZoomPreview(point=null){
         viewport.y = prev.y;
     }
     applyViewport();
-    scheduleSave();
+    scheduleViewportOnlySave();
     return true;
 }
 function exitZoomPreviewToNode(nodeId){
@@ -2323,7 +2736,7 @@ function exitZoomPreviewToNode(nodeId){
     viewport.x = shell.clientWidth / 2 - cx * viewport.scale;
     viewport.y = shell.clientHeight / 2 - cy * viewport.scale;
     applyViewport();
-    scheduleSave();
+    scheduleViewportOnlySave();
     return true;
 }
 function toggleZoomPreview(){
@@ -5504,6 +5917,7 @@ function applyMergedServerCanvas(serverCanvas){
         if(titleEl) titleEl.textContent = canvas.title;
     }
     render();
+    smartSyncTracker?.reset();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
     if(cleanedState || recoveredLoopOutputs) scheduleSave();
     resumeSmartPendingTasks();
@@ -6115,8 +6529,10 @@ async function loadCanvas(){
         const recoveredLoopOutputs = recoverStuckLoopOutputsFromLogs();
         const hiddenCompletedTimers = hideCompletedRunTimers();
         const cleanedDetachedInputs = cleanupDetachedRunInputRefs();
-        viewport = {...viewport, ...(canvas.viewport || {})};
+        const rawSavedViewport = canvas.viewport ? {...canvas.viewport} : null;
+        viewport = {...viewport, ...(rawSavedViewport || {})};
         viewport.scale = safeScale(viewport.scale);
+        const healedViewport = ensureReadableCanvasViewport(rawSavedViewport);
         if(canvas.settings) settings = {...settings, ...canvas.settings};
         normalizeSmartVideoModeSettings(settings, true);
         nodes.forEach(node => {
@@ -6129,24 +6545,31 @@ async function loadCanvas(){
         updateProviderModels();
         applyViewport();
         render();
-        if(cleanedDetachedInputs || cleanedCompletedState || recoveredLoopOutputs || hiddenCompletedTimers || recoveredStaleLlmRuns) scheduleSave();
+        const baselinePayload = buildCoreCanvasPayload();
+        smartSyncTracker?.setBaseline(baselinePayload);
+        lastSavedViewportStr = JSON.stringify(baselinePayload.viewport || {x:0,y:0,scale:1});
+        if(healedViewport || cleanedDetachedInputs || cleanedCompletedState || recoveredLoopOutputs || hiddenCompletedTimers || recoveredStaleLlmRuns) scheduleSave();
         resumeSmartPendingTasks();
         resumeJimengPendingNodes();
         startCanvasMetaPoll();
-    } catch(e) { toast(tr('smart.toastCanvasFail')); }
+        if(nodes.length >= 12){
+            const prewarmId = canvasId;
+            setTimeout(() => {
+                if(canvasId !== prewarmId) return;
+                fetch(`/api/canvases/${encodeURIComponent(prewarmId)}/prewarm-previews`, { method:'POST' }).catch(() => {});
+            }, 450);
+        }
+    } catch(e) { console.error('loadCanvas error:', e); toast(tr('smart.toastCanvasFail')); }
 }
 let pendingSaveAfterSync = false;
 let lastSavedCanvasFingerprint = '';
-function scheduleSave(delayMs=550){
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveCanvas, delayMs);
-}
-async function saveCanvas(){
-    if(!canvasId || !canvas) return;
-    if(canvasSyncInFlight){
-        pendingSaveAfterSync = true;
-        return;
-    }
+let lastSavedViewportStr = '';
+let viewportSaveTimer = 0;
+let saveTimerArmed = false;
+const smartSyncTracker = (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.IncrementalSyncTracker)
+    ? new SmartCanvasEngine.IncrementalSyncTracker()
+    : null;
+function buildCoreCanvasPayload(){
     savePromptDraftForCurrent();
     nodes.forEach(node => {
         node.images = (node.images || []).map(img => mediaItemForStorage(stripImageGenerationMeta(img)));
@@ -6156,7 +6579,7 @@ async function saveCanvas(){
     canvas.settings = settingsForStorage(canvasDefaultSmartSettings || initialSmartSettings);
     canvas.viewport = {...viewport};
     const storageCanvas = canvasForStorage();
-    const corePayload = {
+    return {
         title:storageCanvas.title || tr('smart.title'),
         icon:storageCanvas.icon || 'sparkles',
         nodes:storageCanvas.nodes || [],
@@ -6165,27 +6588,126 @@ async function saveCanvas(){
         logs:storageCanvas.logs || [],
         settings:storageCanvas.settings,
     };
-    const fingerprint = JSON.stringify(corePayload);
-    if(fingerprint === lastSavedCanvasFingerprint) return;
+}
+function scheduleSave(delayMs=550){
+    clearTimeout(viewportSaveTimer);
+    viewportSaveTimer = 0;
+    clearTimeout(saveTimer);
+    saveTimerArmed = true;
+    saveTimer = setTimeout(() => {
+        saveTimerArmed = false;
+        saveCanvas();
+    }, delayMs);
+}
+function scheduleViewportOnlySave(delayMs=800){
+    if(saveTimerArmed) return;
+    clearTimeout(viewportSaveTimer);
+    viewportSaveTimer = setTimeout(() => {
+        viewportSaveTimer = 0;
+        saveViewportOnly();
+    }, delayMs);
+}
+async function saveViewportOnly(){
+    if(!canvasId || !canvas) return;
+    if(saveTimerArmed || canvasSyncInFlight) return;
+    const nextVp = {
+        x:Number(viewport?.x) || 0,
+        y:Number(viewport?.y) || 0,
+        scale:safeScale(viewport?.scale)
+    };
+    const nextVpStr = JSON.stringify(nextVp);
+    if(nextVpStr === lastSavedViewportStr) return;
     canvasSyncInFlight = true;
     try {
         const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}?compact=1`, {
-            method:'PUT',
+            method:'PATCH',
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({
-                ...corePayload,
-                base_updated_at:storageCanvas.updated_at || canvas.updated_at || 0,
+                viewport:nextVp,
+                base_updated_at:canvas.updated_at || 0,
                 client_id:smartClientId
             })
         });
         if(res.ok){
+            const data = await res.json().catch(() => ({}));
+            if(data.canvas?.updated_at) canvas.updated_at = data.canvas.updated_at;
+            canvas.viewport = nextVp;
+            lastSavedViewportStr = nextVpStr;
+            lastSavedCanvasFingerprint = '';
+            smartSyncTracker?.setViewportBaseline?.(nextVp);
+        } else if(res.status === 404 || res.status === 405){
+            scheduleSave(150);
+        }
+    } catch(e) {} finally {
+        canvasSyncInFlight = false;
+        if(pendingSaveAfterSync){
+            pendingSaveAfterSync = false;
+            clearTimeout(saveTimer);
+            saveTimerArmed = true;
+            saveTimer = setTimeout(() => {
+                saveTimerArmed = false;
+                saveCanvas();
+            }, 350);
+        }
+    }
+}
+async function saveCanvas(){
+    if(!canvasId || !canvas) return;
+    clearTimeout(viewportSaveTimer);
+    viewportSaveTimer = 0;
+    if(canvasSyncInFlight){
+        pendingSaveAfterSync = true;
+        return;
+    }
+    const corePayload = buildCoreCanvasPayload();
+    const fingerprint = JSON.stringify(corePayload);
+    if(fingerprint === lastSavedCanvasFingerprint) return;
+    const delta = smartSyncTracker ? smartSyncTracker.computeDelta(corePayload) : { mode:'put', body:corePayload };
+    if(delta.mode === 'noop'){
+        lastSavedCanvasFingerprint = fingerprint;
+        lastSavedViewportStr = JSON.stringify(corePayload.viewport || {x:0,y:0,scale:1});
+        return;
+    }
+    canvasSyncInFlight = true;
+    try {
+        const baseUpdatedAt = canvas.updated_at || 0;
+        let res;
+        if(delta.mode === 'patch'){
+            res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}?compact=1`, {
+                method:'PATCH',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({
+                    ...delta.body,
+                    base_updated_at:baseUpdatedAt,
+                    client_id:smartClientId
+                })
+            });
+            if(res.status === 404 || res.status === 405){
+                res = null;
+            }
+        }
+        if(!res){
+            res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}?compact=1`, {
+                method:'PUT',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({
+                    ...corePayload,
+                    base_updated_at:baseUpdatedAt,
+                    client_id:smartClientId
+                })
+            });
+        }
+        if(res.ok){
             lastSavedCanvasFingerprint = fingerprint;
+            lastSavedViewportStr = JSON.stringify(corePayload.viewport || {x:0,y:0,scale:1});
+            smartSyncTracker?.setBaseline(corePayload);
             const data = await res.json();
             if(data.canvas && data.canvas.updated_at) canvas.updated_at = data.canvas.updated_at;
         } else if(res.status === 409) {
             // 冲突：别人先保存了。合并对方的状态（节点 id 合并、图片取并集，谁都不丢），
             // 然后用对方最新的 updated_at 作为基底重存，把合并结果落盘——而不是直接覆盖对方。
             lastSavedCanvasFingerprint = '';
+            smartSyncTracker?.reset();
             const data = await res.json().catch(() => ({}));
             const serverCanvas = data.detail?.canvas;
             if(serverCanvas){
@@ -6476,11 +6998,14 @@ function shellPoint(event){
     return {x:event.clientX - rect.left, y:event.clientY - rect.top};
 }
 function renderConnections(){
-    const conns = (canvas?.connections || []).map((conn, index) => ({...conn, index})).filter(c => nodes.some(n => n.id === c.from) && nodes.some(n => n.id === c.to));
+    const nodeMap = new Map(nodes.map(n => [n.id, n]));
+    const conns = (canvas?.connections || []).map((conn, index) => ({...conn, index})).filter(c => nodeMap.has(c.from) && nodeMap.has(c.to));
     const cascadeKeys = cascadeConnectionKeys();
     const activeCascadeCount = (smartCascadeRunPath?.states && Object.values(smartCascadeRunPath.states).filter(state => state && state !== 'done').length) || 0;
     const reduceMotion = activeCascadeCount > 24;
     const selectedConnIds = new Set(selectedNodeIds());
+    const lineageState = computeCurrentLineageState();
+    const hasLineageFocus = Boolean(lineageState && lineageState.active);
     // 合并连线：同一来源连到同一分组的多个成员，合成一条到分组的连线（A→A1/A2/A3 显示为 A→分组），
     // 减少“每张图都拖一条线”的杂乱。history 连线不合并。
     const buckets = new Map();
@@ -6503,9 +7028,12 @@ function renderConnections(){
             items.push({merged:false, from:conn.from, toId:conn.to, kind, indices:[conn.index], targets:[conn.to]});
         }
     });
-    const paths = items.map(item => {
-        const fromNode = nodes.find(n => n.id === item.from);
-        const toNode = nodes.find(n => n.id === item.toId);
+    const visibleItems = (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.ViewportVirtualizer && items.length > 80)
+        ? SmartCanvasEngine.ViewportVirtualizer.filterVisibleConnections(items, nodeMap, nodeRect, currentWorldViewportBox(720), selectedConnIds, 80)
+        : items;
+    const paths = visibleItems.map(item => {
+        const fromNode = nodeMap.get(item.from);
+        const toNode = nodeMap.get(item.toId);
         if(!fromNode || !toNode) return '';
         const kind = item.kind;
         const isHistory = kind === 'history';
@@ -6519,8 +7047,13 @@ function renderConnections(){
         else if(states.some(s => s !== 'done')) cascadeState = states.find(s => s !== 'done');
         else if(states.length) cascadeState = 'done';
         const isCascade = !isHistory && (edgeKeys.some(k => cascadeKeys.has(k)) || Boolean(cascadeState) || isInsertPreview);
-        const isPendingLine = !isCascade && item.targets.some(t => nodes.find(n => n.id === t)?.pending);
+        const isPendingLine = !isCascade && item.targets.some(t => nodeMap.get(t)?.pending);
         const isSelectedLine = selectedConnIds.size > 0 && (selectedConnIds.has(item.from) || selectedConnIds.has(item.toId) || item.targets.some(t => selectedConnIds.has(t)));
+        const scopeFrom = smartGroupScopeId(item.from) || item.from;
+        const scopeTo = smartGroupScopeId(item.toId) || item.toId;
+        const scopeKey = `${scopeFrom}->${scopeTo}`;
+        const isUpLineage = hasLineageFocus && !isCascade && (lineageState.upstreamEdgeKeys.has(scopeKey) || edgeKeys.some(k => lineageState.upstreamEdgeKeys.has(k)));
+        const isDownLineage = hasLineageFocus && !isCascade && !isUpLineage && (lineageState.downstreamEdgeKeys.has(scopeKey) || edgeKeys.some(k => lineageState.downstreamEdgeKeys.has(k)));
         const geometryAttrs = `data-geometry-from="${escapeAttr(item.from)}" data-geometry-to="${escapeAttr(item.toId)}" data-geometry-kind="${escapeAttr(kind)}"`;
         const cls = [
             isPendingLine ? 'conn-pending' : '',
@@ -6529,14 +7062,26 @@ function renderConnections(){
             isCascade && Boolean(cascadeState) && cascadeState !== 'done' ? 'conn-cascade-wait' : '',
             isCascade && cascadeState === 'active' ? 'conn-cascade-active' : '',
             isHistory ? 'conn-history' : '',
-            isSelectedLine ? 'conn-selected' : ''
+            isSelectedLine ? 'conn-selected' : '',
+            isUpLineage ? 'conn-lineage-upstream' : '',
+            isDownLineage ? 'conn-lineage-downstream' : ''
         ].filter(Boolean).join(' ');
-        const color = isCascade ? '#16a34a' : isHistory ? 'rgba(100,116,139,0.46)' : kind === 'input' ? 'rgba(100,116,139,0.62)' : 'rgba(148,163,184,0.62)';
+        const color = isCascade
+            ? '#16a34a'
+            : isUpLineage
+                ? '#3b82f6'
+                : isDownLineage
+                    ? '#10b981'
+                    : isHistory
+                        ? 'rgba(100,116,139,0.46)'
+                        : kind === 'input'
+                            ? 'rgba(100,116,139,0.62)'
+                            : 'rgba(148,163,184,0.62)';
         const opacity = isPendingLine ? '.82' : '1';
-        const width = kind === 'input' ? '1.9' : '1.6';
+        const width = (isUpLineage || isDownLineage) ? '2.5' : (kind === 'input' ? '1.9' : '1.6');
         return `<path class="${cls} conn-line" data-conn-index="${dataIndex}" ${geometryAttrs} d="${curve}" stroke="${color}" stroke-width="${width}" fill="none" opacity="${opacity}"></path><path class="conn-hit" data-conn-index="${dataIndex}" ${geometryAttrs} d="${curve}" stroke="transparent" stroke-width="14" fill="none"></path><circle class="conn-end" data-conn-index="${dataIndex}" ${geometryAttrs} cx="${tx}" cy="${ty}" r="3.5" fill="${color}" opacity=".66"></circle><g class="conn-cut" data-conn-index="${dataIndex}" ${geometryAttrs} transform="translate(${mx} ${my})"><circle r="8" fill="var(--card)" stroke="${color}" stroke-width="1.4"></circle><path d="M-3 -3 L3 3 M3 -3 L-3 3" stroke="${color}" stroke-width="1.5" stroke-linecap="round"></path></g>`;
     }).join('');
-    return `<svg class="connection-layer ${reduceMotion ? 'conn-reduce-motion' : ''}" width="6000" height="4000" viewBox="0 0 6000 4000" xmlns="http://www.w3.org/2000/svg">${paths}</svg>`;
+    return `<svg class="connection-layer ${reduceMotion ? 'conn-reduce-motion' : ''} ${hasLineageFocus ? 'has-lineage-focus' : ''}" width="6000" height="4000" viewBox="0 0 6000 4000" xmlns="http://www.w3.org/2000/svg">${paths}</svg>`;
 }
 function updateConnectionGeometry(nodeIds=[]){
     if(!nodeIds.length) return;
@@ -6849,7 +7394,12 @@ function imageResolutionBadgeHtml(img){
 }
 function imageNameLabel(img, fallback='image'){
     const raw = String(img?.name || fileNameFromUrl(img?.url || '') || fallback || 'image').trim();
-    return raw || 'image';
+    if(!raw) return 'image';
+    if(/^(?:\/|https?:\/\/)/i.test(raw)){
+        const leaf = fileNameFromUrl(raw);
+        if(leaf) return leaf;
+    }
+    return raw;
 }
 function imageNameBadgeHtml(img, options={}){
     if(!img?.url) return '';
@@ -7121,11 +7671,21 @@ function safeExportFileName(name, fallback='download.zip'){
     return cleaned || fallback;
 }
 function fileNameFromUrl(url=''){
+    let seg = '';
     try {
         const parsed = new URL(String(url || ''), window.location.href);
-        return decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || '');
+        seg = parsed.pathname.split('/').filter(Boolean).pop() || '';
     } catch(e) {
-        return decodeURIComponent(String(url || '').split('?')[0].split('#')[0].split('/').filter(Boolean).pop() || '');
+        seg = String(url || '').split('?')[0].split('#')[0].split('/').filter(Boolean).pop() || '';
+    }
+    try {
+        return decodeURIComponent(seg);
+    } catch(e) {
+        try {
+            return decodeURIComponent(seg.replace(/%(?![0-9A-Fa-f]{2})/g, '%25'));
+        } catch(_) {
+            return seg;
+        }
     }
 }
 function extensionForMediaItem(item, fallback='.png'){
@@ -8737,6 +9297,7 @@ function smartSemanticNodeTitle(node){
     return imgs.length > 1 ? `多图组(${imgs.length})` : (imgs.length ? '图片素材' : tr('smart.createImportNode'));
 }
 function render(){
+    const renderOpts = arguments[0] || {};
     if(smartWorkflowTransferModal?.classList.contains('open')) updateSmartWorkflowTransferMeta();
     rememberInlineVideoActivations();
     world.classList.toggle('smart-multi-selected', selectedNodeIds().length > 1);
@@ -8745,20 +9306,68 @@ function render(){
     // 用户正在提示词框(contenteditable)输入时,本次重渲染不要移动 composer:
     // 移动 DOM 节点会打断输入法合成会话,导致输入中断(即使保留焦点描边也接不上)。
     const promptHadFocus = document.activeElement === promptInput;
+
+    const existingNodeEls = new Map();
     const reusableNodes = new Map();
-    world.querySelectorAll('.image-node').forEach(el => {
-        const node = nodes.find(n => n.id === el.dataset.id);
-        if(smartNodeHasLiveMedia(node)) reusableNodes.set(node.id, el);
+    world.querySelectorAll('.image-node[data-id]').forEach(el => {
+        const nid = el.dataset.id;
+        if(nid) existingNodeEls.set(nid, el);
     });
-    const nodeHtmlEntries = nodes
+
+    const nodeMap = new Map(nodes.map(n => [n.id, n]));
+    const sortedNodes = nodes
         .filter(node => node.id !== SMART_LOG_PREVIEW_NODE_ID)
         // 分组节点先渲染（DOM 靠前→层级在下），作为成员的背板；成员渲染在后、盖在分组之上，
         // 否则缩小分组把成员挪进卡片区域时会被分组卡片背景遮住而“消失”。
         .slice()
-        .sort((a, b) => (isSmartGroupNode(a) ? 0 : 1) - (isSmartGroupNode(b) ? 0 : 1))
-        .map(node => {
+        .sort((a, b) => (isSmartGroupNode(a) ? 0 : 1) - (isSmartGroupNode(b) ? 0 : 1));
+
+    const pinnedIds = collectPinnedNodeIds();
+    const sw = shell?.clientWidth || window.innerWidth || 1280;
+    const sh = shell?.clientHeight || window.innerHeight || 800;
+    const virtSelection = (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.ViewportVirtualizer)
+        ? (SmartCanvasEngine.ViewportVirtualizer.selectNodesWithKeepAlive
+            ? SmartCanvasEngine.ViewportVirtualizer.selectNodesWithKeepAlive(
+                sortedNodes,
+                nodeRect,
+                viewport,
+                sw,
+                sh,
+                {
+                    overscanScreenPx: SMART_VIRTUALIZE_OVERSCAN_PX,
+                    virtualizeThreshold: SMART_VIRTUALIZE_THRESHOLD,
+                    maxKeepAliveDom: SMART_MAX_KEEPALIVE_DOM,
+                    pinnedIds,
+                    mountedLruMap: mountedNodeLruMap,
+                    mutateLru: true,
+                    tick: ++mountedVirtualTick
+                }
+            )
+            : {
+                mountedNodes: SmartCanvasEngine.ViewportVirtualizer.filterVisibleNodes(sortedNodes, nodeRect, currentWorldViewportBox(), pinnedIds, SMART_VIRTUALIZE_THRESHOLD),
+                coreVisibleIds: new Set(sortedNodes.map(n => n.id)),
+                lodTier: 'mid'
+            })
+        : { mountedNodes: sortedNodes, coreVisibleIds: new Set(sortedNodes.map(n => n.id)), lodTier: 'mid' };
+    const visibleNodes = virtSelection.mountedNodes;
+    const coreVisibleIds = virtSelection.coreVisibleIds || new Set();
+    lastRenderedVisibleIdsKey = visibleNodes.map(n => n.id).join('|');
+    const visibleSet = new Set(visibleNodes.map(n => n.id));
+
+    existingNodeEls.forEach((el, nid) => {
+        if(!visibleSet.has(nid)){
+            el.remove();
+            existingNodeEls.delete(nid);
+            return;
+        }
+        const node = nodeMap.get(nid);
+        if(smartNodeHasLiveMedia(node)) reusableNodes.set(nid, el);
+    });
+
+    const dirtyEntries = [];
+    const reusedEntries = [];
+    visibleNodes.forEach(node => {
         const imgs = node.images || [];
-        const title = escapeHtml(smartSemanticNodeTitle(node));
         const scale = nodeScale(node);
         const layout = imageLayout(imgs, scale, node);
         const isPrompt = node.type === 'smart-prompt';
@@ -8774,11 +9383,20 @@ function render(){
         const isHistory = isHistoryGroupNode(node);
         const isGroup = isImageNode && imgs.length > 1;
         const isPending = ((node.pending || hasPendingTasks || isQueued || isJimengPending) && imgs.length === 0);
+        const clsName = `image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isMinimax ? 'minimax-smart-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${node.starred ? 'sa-node-starred' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}`;
+        const sig = smartNodeRenderSignature(node, layout, isCompactMember, isEmpty, isGroup, isHistory, isPending);
+        const prevEl = existingNodeEls.get(node.id);
+        const hasFocusedChild = Boolean(prevEl && document.activeElement && prevEl.contains(document.activeElement));
+        if(prevEl && (prevEl.dataset.renderSig === sig || hasFocusedChild)){
+            reusedEntries.push({node, el:prevEl, layout, clsName});
+            return;
+        }
+        const title = escapeHtml(smartSemanticNodeTitle(node));
         const body = nodeBodyHtml(node, layout);
         const starBtn = (!isEmpty && !isLoop) ? `<button class="mini-x sa-node-star-btn ${node.starred ? 'active' : ''}" type="button" data-star-node="${escapeHtml(node.id)}" title="${node.starred ? '取消定稿标记' : '标记为定稿'}"><i data-lucide="star"></i></button>` : '';
         const deleteBtn = (isGroup || isMinimax) ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
         const hint = isSmartGroup ? '双击添加 · 拖入归组 · 选中后生成' : isMinimax ? 'Timeline editing' : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
-        const html = `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isMinimax ? 'minimax-smart-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${node.starred ? 'sa-node-starred' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
+        const html = `<div class="${clsName}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
 
             <div class="node-head"><div class="node-title" data-rename-node="${escapeHtml(node.id)}" title="双击修改节点名称">${title}</div><div class="node-actions">${starBtn}${deleteBtn}</div></div>
             ${!isEmpty && !isGroup && !isMinimax ? `<div class="floating-node-actions">${starBtn}<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
@@ -8791,87 +9409,158 @@ function render(){
             <div class="node-port port-in" data-port="in" title="input"></div>
             <div class="node-port port-out" data-port="out" title="output"></div>
         </div>`;
-        return {node, html};
+        dirtyEntries.push({node, html, sig, prevEl});
     });
-    const tpl = document.createElement('template');
-    tpl.innerHTML = nodeHtmlEntries.map(entry => entry.html).join('');
-    const renderedNodeEls = new Map();
-    nodeHtmlEntries.forEach(entry => {
-        const fresh = tpl.content.querySelector(`.image-node[data-id="${CSS.escape(entry.node.id)}"]`);
-        if(fresh) renderedNodeEls.set(entry.node.id, fresh);
+
+    // Update reused nodes in place without touching inner DOM or event bindings
+    reusedEntries.forEach(({node, el, layout, clsName}) => {
+        el.style.left = `${node.x || 0}px`;
+        el.style.top = `${node.y || 0}px`;
+        el.style.width = `${layout.width}px`;
+        el.style.height = `${layout.height}px`;
+        if(el.className !== clsName) el.className = clsName;
+        el.querySelectorAll('.sa-node-star-btn').forEach(btn => btn.classList.toggle('active', Boolean(node.starred)));
     });
-    const keepEls = new Set();
-    reusableNodes.forEach(el => keepEls.add(el));
-    if(composerEl) keepEls.add(composerEl);
-    [...world.childNodes].forEach(child => {
-        if(!keepEls.has(child)) child.remove();
-    });
-    // 用户正在提示词框输入时不要移动 composer:移动 DOM 会打断输入法合成、中断输入。
-    // composer 已在 keepEls 中(未被移除),不重排也不影响显示(z-index 固定)。
-    if(composerEl && !promptHadFocus) world.appendChild(composerEl);
-    world.insertAdjacentHTML('beforeend', renderConnections());
-    nodeHtmlEntries.forEach(entry => {
-        const fresh = renderedNodeEls.get(entry.node.id);
-        if(!fresh) return;
-        world.appendChild(fresh);
-        const reusable = reusableNodes.get(entry.node.id);
-        if(reusable){
-            transplantSmartMediaElements(reusable, fresh);
-            if(reusable !== fresh) reusable.remove();
+
+    // Update or mount SVG connections layer in place (skip full rebuild during pure viewport pan if <= 80 connections)
+    const oldSvg = world.querySelector('svg.connection-layer');
+    const connTotal = (canvas?.connections || []).length;
+    const skipSvgRebuild = Boolean(renderOpts.fromViewport && oldSvg && connTotal <= 80);
+    let nextSvg = oldSvg;
+    if(!skipSvgRebuild){
+        const connTpl = document.createElement('template');
+        connTpl.innerHTML = renderConnections().trim();
+        const freshSvg = connTpl.content.firstElementChild;
+        if(freshSvg){
+            if(oldSvg) oldSvg.replaceWith(freshSvg);
+            else world.insertBefore(freshSvg, world.firstChild);
+            nextSvg = freshSvg;
         }
+    }
+
+    // Remove stray non-node elements except composer, swimlanes, snap guides, and svg
+    const keepStatic = new Set([composerEl, smartIterationLanesEl, smartSnapGuidesEl, nextSvg].filter(Boolean));
+    reusedEntries.forEach(({el}) => keepStatic.add(el));
+    dirtyEntries.forEach(({prevEl}) => { if(prevEl) keepStatic.add(prevEl); });
+    [...world.childNodes].forEach(child => {
+        if(!keepStatic.has(child)) child.remove();
     });
-    restoreMediaPlaybackStates(mediaStates);
-    bindNodeEvents();
+
+    if(smartIterationLanesEl && smartIterationLanesEl.parentNode === world && world.firstElementChild !== smartIterationLanesEl){
+        world.insertBefore(smartIterationLanesEl, world.firstChild);
+    }
+
+    if(composerEl && !promptHadFocus && composerEl.parentNode !== world) world.appendChild(composerEl);
+
+    const newEls = [];
+    if(dirtyEntries.length){
+        const tpl = document.createElement('template');
+        tpl.innerHTML = dirtyEntries.map(entry => entry.html).join('');
+        const firstNonGroup = [...world.querySelectorAll('.image-node:not(.smart-group-node)')][0] || null;
+        dirtyEntries.forEach(entry => {
+            const fresh = tpl.content.querySelector(`.image-node[data-id="${CSS.escape(entry.node.id)}"]`);
+            if(!fresh) return;
+            fresh.dataset.renderSig = entry.sig;
+            const fetchPrio = coreVisibleIds.has(entry.node.id) ? 'high' : 'low';
+            fresh.querySelectorAll('img[data-preview-src]').forEach(img => {
+                img.setAttribute('fetchpriority', fetchPrio);
+            });
+            if(entry.prevEl){
+                if(reusableNodes.get(entry.node.id)){
+                    transplantSmartMediaElements(entry.prevEl, fresh);
+                }
+                entry.prevEl.replaceWith(fresh);
+            } else if(isSmartGroupNode(entry.node) && firstNonGroup && firstNonGroup.parentNode === world){
+                world.insertBefore(fresh, firstNonGroup);
+            } else {
+                world.appendChild(fresh);
+            }
+            newEls.push(fresh);
+        });
+    }
+    if(smartSnapGuidesEl && smartSnapGuidesEl.parentNode === world && world.lastElementChild !== smartSnapGuidesEl){
+        world.appendChild(smartSnapGuidesEl);
+    }
+
+    if(newEls.length){
+        restoreMediaPlaybackStates(mediaStates);
+        bindNodeEvents(newEls);
+        if(window.lucide) lucide.createIcons({nodes:newEls});
+        bindSmartPreviewImageFallbacks(newEls);
+        syncSmartSelectedImageResolution(world);
+        measureSmartNodeImages(newEls);
+    } else if(!renderOpts.fromViewport){
+        syncSmartSelectedImageResolution(world);
+    }
     bindConnectionEvents();
-    updateComposer();
-    renderMinimap();
-    if(window.lucide) lucide.createIcons();
-    bindSmartPreviewImageFallbacks(world);
-    syncSmartSelectedImageResolution(world);
-    measureSmartNodeImages();
-    refreshRunTimerPills();
-    return;
-    world.innerHTML = '';
-    if(composerEl) world.appendChild(composerEl);
-    world.insertAdjacentHTML('beforeend', renderConnections());
-    const nodesHtml = nodes.map(node => {
-        const imgs = node.images || [];
-        const title = node.type === 'smart-prompt' ? 'Prompt' : node.type === 'smart-loop' ? 'Loop' : (imgs.length > 1 ? 'Group' : 'Image');
-        const scale = nodeScale(node);
-        const layout = imageLayout(imgs, scale, node);
-        const isPrompt = node.type === 'smart-prompt';
-        const isLoop = node.type === 'smart-loop';
-        const isMinimax = node.type === 'smart-minimax';
-        const isImageNode = node.type === 'smart-image' || !node.type;
-        const isQueued = Boolean(node.queued && imgs.length === 0 && !node.pending);
-        const isEmpty = isImageNode && imgs.length === 0 && !node.pending && !isQueued;
-        const isGroup = isImageNode && imgs.length > 1;
-        const isPending = (node.pending || isQueued) && imgs.length === 0;
-        const body = nodeBodyHtml(node, layout);
-        const deleteBtn = (isGroup || isMinimax) ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
-        return `<div class="image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
-            <div class="node-head"><div class="node-title">${title}</div><div class="node-actions">${deleteBtn}</div></div>
-            ${!isEmpty && !isGroup && !isMinimax ? `<div class="floating-node-actions"><button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
-            ${smartNodeToolbarHtml(node)}
-            ${runTimePillHtml(node)}
-            <div class="node-body">${body}</div>
-            <div class="node-hint">${isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')))}</div>
-            ${imgs.length || node.pending || isQueued || isPrompt || isLoop ? '<div class="node-resize-handle" data-resize="1"></div>' : ''}
-            <div class="node-port port-in" data-port="in" title="输入"></div>
-            <div class="node-port port-out" data-port="out" title="输出"></div>
-        </div>`;
-    }).join('');
-    world.insertAdjacentHTML('beforeend', nodesHtml);
-    bindNodeEvents();
-    bindConnectionEvents();
-    updateComposer();
-    renderMinimap();
-    if(window.lucide) lucide.createIcons();
-    measureSmartNodeImages();
+    if(!renderOpts.fromViewport){
+        renderIterationSwimlanes(computeCurrentLineageState());
+        updateComposer();
+        renderMinimap();
+    } else {
+        if(newEls.length && cachedNodeStageInfoMap?.size){
+            newEls.forEach(el => {
+                const nid = el.dataset.id;
+                const scopeId = smartGroupScopeId(nid) || nid;
+                const info = cachedNodeStageInfoMap.get(nid) || cachedNodeStageInfoMap.get(scopeId) || null;
+                if(info && info.stageLabel && !isSmartGroupCompactMember(nodes.find(n => n.id === nid))){
+                    el.dataset.iterStage = info.stageLabel;
+                }
+            });
+        }
+        updateArrangeAndAlignUi();
+    }
     refreshRunTimerPills();
 }
-function measureSmartNodeImages(){
-    world.querySelectorAll('.image-node img,.image-node video').forEach(imgEl => {
+function smartNodeRenderSignature(node, layout, isCompactMember, isEmpty, isGroup, isHistory, isPending){
+    const imgs = (node.images || []).map(img => `${img?.url || ''}|${img?.name || ''}|${img?.natural_w || 0}x${img?.natural_h || 0}|${img?.mediaKind || ''}|${img?.recoverTaskId || ''}`).join(';');
+    const pendingStr = (node.pendingTasks || []).map(t => `${t?.taskId || ''}:${t?.stage || ''}:${t?.recoverTaskId || ''}`).join(',');
+    const extra = node.type === 'smart-prompt'
+        ? `${node.prompt || ''}|${node.text || ''}|${node.promptMode || ''}|${node.llmInstruction || ''}|${node.llmModel || ''}|${node.llmProvider || ''}|${node.llmInstructionHeight || 0}|${node.promptSplitPreviewHeight || 0}|${JSON.stringify(node.promptSegments || [])}|${JSON.stringify(node.promptRefs || [])}`
+        : node.type === 'smart-loop'
+            ? `${node.loopCount || ''}|${node.loopBatch || ''}|${node.loopMode || ''}|${JSON.stringify(node.loopPromptVars || [])}|${JSON.stringify(node.loopRunState || null)}`
+            : node.type === 'smart-minimax'
+                ? `${node.minimaxDuration || ''}|${Boolean(node.timelinePlaying)}|${JSON.stringify(node.minimaxTimeline || null)}`
+                : node.type === 'smart-group'
+                    ? `${JSON.stringify(node.items || [])}|${node.groupMode || ''}|${node._memberZoom || 1}`
+                    : '';
+    return [
+        node.type || 'smart-image',
+        smartSemanticNodeTitle(node),
+        node.customTitle ? 1 : 0,
+        node.starred ? 1 : 0,
+        Math.round(layout.width),
+        Math.round(layout.height),
+        isCompactMember ? 1 : 0,
+        isEmpty ? 1 : 0,
+        isGroup ? 1 : 0,
+        isHistory ? 1 : 0,
+        isPending ? 1 : 0,
+        node.pending ? 1 : 0,
+        node.running ? 1 : 0,
+        node.queued ? 1 : 0,
+        node.jimengPending?.submitId || '',
+        node.jimengPending?.stage || '',
+        node.runStartedAt || 0,
+        node.runFinishedAt || 0,
+        node.runElapsedMs || 0,
+        node.runTimerHidden ? 1 : 0,
+        node.runPrompt || '',
+        node.promptDraftText || '',
+        node.runSettings?.model || '',
+        node.runSettings?.engine || '',
+        JSON.stringify(node.inputNodeIds || []),
+        JSON.stringify(node.blockedInputRefs || []),
+        pendingStr,
+        imgs,
+        extra
+    ].join('§');
+}
+function measureSmartNodeImages(targetScope=null){
+    const imgEls = Array.isArray(targetScope)
+        ? targetScope.flatMap(el => [...(el?.querySelectorAll?.('img,video') || [])])
+        : [...(targetScope || world).querySelectorAll('.image-node img,.image-node video')];
+    imgEls.forEach(imgEl => {
         const nodeEl = imgEl.closest('.image-node');
         const itemEl = imgEl.closest('[data-image-index]');
         const containerNode = nodes.find(n => n.id === nodeEl?.dataset.id);
@@ -9965,8 +10654,14 @@ function pickMediaForSmartNode(nodeId){
     document.body.appendChild(input);
     input.click();
 }
-function bindNodeEvents(){
-    world.querySelectorAll('.image-node').forEach(el => {
+function bindNodeEvents(targetEls=null){
+    const els = targetEls ? [...targetEls] : [...world.querySelectorAll('.image-node')];
+    els.forEach(bindSingleNodeEvents);
+}
+function bindSingleNodeEvents(el){
+    if(!el || el.dataset.eventsBound === '1') return;
+    el.dataset.eventsBound = '1';
+    {
         const id = el.dataset.id;
         const nodeForControls = nodes.find(n => n.id === id);
         if(nodeForControls?.type === 'smart-prompt') bindPromptNodeControls(el, nodeForControls);
@@ -10308,7 +11003,7 @@ function bindNodeEvents(){
             if(payload.type === 'none') return;
             await handleSmartImageDropPayload(payload, id);
         };
-    });
+    }
 }
 function rectOverlapNode(draggedId, x, y, w, h, excludeIds=[]){
     const cx = x + w/2, cy = y + h/2;
@@ -15153,12 +15848,28 @@ function outgoingInputConnectionsFor(node){
 }
 function nextOutputPositionForSource(sourceNode, pendingBox, options={}){
     const sourceRect = nodeRect(sourceNode);
-    const x = (sourceRect.x || 0) + sourceRect.width + 80;
-    const gap = 28;
-    const outputs = outgoingConnectionsFor(sourceNode, ['input','flow'])
+    const siblingNodes = outgoingConnectionsFor(sourceNode, ['input','flow'])
         .map(conn => nodes.find(n => n.id === conn.to))
-        .filter(n => isSmartImageNode(n))
-        .map(n => nodeRect(n))
+        .filter(n => isSmartImageNode(n));
+    const siblingRects = siblingNodes.map(n => nodeRect(n));
+    if(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine?.computeNextStageSlotPosition){
+        const siblingSet = new Set(siblingNodes.map(n => n.id));
+        siblingSet.add(sourceNode.id);
+        const otherRects = nodes
+            .filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID && !siblingSet.has(n.id) && !isSmartGroupCompactMember(n))
+            .map(n => nodeRect(n));
+        const slotPos = SmartCanvasEngine.GraphLayoutAndAlignEngine.computeNextStageSlotPosition(
+            sourceRect,
+            siblingRects,
+            otherRects,
+            { width: pendingBox?.w || 260, height: pendingBox?.h || 240 },
+            { maxCols: 4, stageGapX: 108, colGap: 32, rowGap: 36 }
+        );
+        return { x: slotPos.x, y: slotPos.y };
+    }
+    const x = (sourceRect.x || 0) + sourceRect.width + 108;
+    const gap = 36;
+    const outputs = siblingRects
         .filter(rect => Math.abs((rect.x || 0) - x) < Math.max(320, (pendingBox?.w || 260) + 120))
         .sort((a, b) => (a.y || 0) - (b.y || 0));
     if(!outputs.length) return {x, y:sourceRect.y || 0};
@@ -15201,8 +15912,32 @@ function createParallelLoopOutputNode(templateNode, sourceNode, roundIndex, roun
     const output = cloneSmartNode(templateNode, 0, 0);
     output.id = uid('smart');
     output.type = 'smart-image';
-    output.x = (Number(templateNode.x) || 0) + (Number(rect.width) || 260) + 80;
-    output.y = (Number(templateNode.y) || 0) + roundOffset * ((Number(rect.height) || 180) + 28);
+    const boxW = Math.max(180, Number(rect.width) || 260);
+    const boxH = Math.max(140, Number(rect.height) || 180);
+    if(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine?.computeNextStageSlotPosition){
+        const siblingRects = outgoingConnectionsFor(sourceNode, ['input','flow'])
+            .map(conn => nodes.find(n => n.id === conn.to))
+            .filter(n => isSmartImageNode(n))
+            .map(n => nodeRect(n));
+        const otherRects = nodes
+            .filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID && n.id !== sourceNode?.id && !isSmartGroupCompactMember(n))
+            .map(n => nodeRect(n));
+        const slotPos = SmartCanvasEngine.GraphLayoutAndAlignEngine.computeNextStageSlotPosition(
+            nodeRect(sourceNode || templateNode),
+            siblingRects,
+            otherRects,
+            { width: boxW, height: boxH },
+            { maxCols: 4, stageGapX: 108, colGap: 32, rowGap: 36 }
+        );
+        output.x = slotPos.x;
+        output.y = slotPos.y;
+    } else {
+        const slot = Math.max(0, Number(roundOffset) || 0);
+        const col = slot % 4;
+        const row = Math.floor(slot / 4);
+        output.x = (Number(templateNode.x) || 0) + boxW + 108 + col * (boxW + 32);
+        output.y = (Number(templateNode.y) || 0) + row * (boxH + 36);
+    }
     output.title = `Image ${roundIndex}`;
     output.images = [];
     output.pending = 0;
@@ -15291,14 +16026,34 @@ function createLoopOutputSlot(rootNode, roundIndex, roundOffset=0, options={}){
     delete output.blockedInputRefs;
     delete output.manualInputRefs;
     tagLoopOutputSlot(output, rootNode, options.loopNode || null, roundIndex, options.slotIndex ?? roundOffset);
-    const slots = loopOutputSlotsForRoot(rootNode).map(nodeRect);
-    let y = (Number(rootNode.y) || 0) + roundOffset * ((Number(rootRect.height) || 180) + 28);
-    slots.forEach(rect => {
-        if((Number(rect.x) || 0) >= (Number(output.x) || 0) - 24){
-            y = Math.max(y, (Number(rect.y) || 0) + (Number(rect.height) || 0) + 28);
-        }
-    });
-    output.y = y;
+    const existingSlots = loopOutputSlotsForRoot(rootNode);
+    const slotRects = existingSlots.map(nodeRect);
+    if(typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.GraphLayoutAndAlignEngine?.computeNextStageSlotPosition){
+        const boxW = Math.max(180, Number(rootRect.width) || 260);
+        const boxH = Math.max(140, Number(rootRect.height) || 180);
+        const slotSet = new Set(existingSlots.map(s => s.id));
+        slotSet.add(rootNode.id);
+        const otherRects = nodes
+            .filter(n => n.id !== SMART_LOG_PREVIEW_NODE_ID && !slotSet.has(n.id) && !isSmartGroupCompactMember(n))
+            .map(n => nodeRect(n));
+        const slotPos = SmartCanvasEngine.GraphLayoutAndAlignEngine.computeNextStageSlotPosition(
+            rootRect,
+            slotRects,
+            otherRects,
+            { width: boxW, height: boxH },
+            { maxCols: 4, stageGapX: 108, colGap: 32, rowGap: 36 }
+        );
+        output.x = slotPos.x;
+        output.y = slotPos.y;
+    } else {
+        const slotIdx = Math.max(0, slotRects.length, Number(roundOffset) || 0);
+        const col = slotIdx % 4;
+        const row = Math.floor(slotIdx / 4);
+        const boxW = Math.max(180, Number(rootRect.width) || 260);
+        const boxH = Math.max(140, Number(rootRect.height) || 180);
+        output.x = (Number(rootNode.x) || 0) + boxW + 108 + col * (boxW + 32);
+        output.y = (Number(rootNode.y) || 0) + row * (boxH + 36);
+    }
     nodes.push(output);
     addConnection(rootNode.id, output.id, 'flow');
         const runPath = smartCascadePathForCtx(options.ctx || options.runState);
@@ -18359,9 +19114,45 @@ function updateSmartNodeDrag(e){
         if(hit && assetPanel?.contains(hit)){
             setAssetDragOver(true);
             clearDropHighlight();
+            clearSnapGuides();
             return;
         }
         setAssetDragOver(false);
+    }
+    if(
+        !e.altKey
+        && !dragState.ctrlGroup
+        && group.length <= 4
+        && typeof SmartCanvasEngine !== 'undefined'
+        && SmartCanvasEngine.GraphLayoutAndAlignEngine
+    ){
+        const dragSet = new Set(dragState.groupIds || group.map(item => item.id));
+        const primaryRect = nodeRect(node);
+        const viewBox = currentWorldViewportBox(360);
+        const candidates = [];
+        for(let i = 0; i < nodes.length; i++){
+            const cand = nodes[i];
+            if(!cand || dragSet.has(cand.id) || cand.id === SMART_LOG_PREVIEW_NODE_ID) continue;
+            const cr = nodeRect(cand);
+            if(viewBox && !SmartCanvasEngine.rectsIntersect(cr, viewBox)) continue;
+            candidates.push(cr);
+        }
+        const snap = SmartCanvasEngine.GraphLayoutAndAlignEngine.computeDragSnap(
+            primaryRect,
+            candidates,
+            6 / Math.max(0.15, viewport.scale)
+        );
+        if(snap.dx || snap.dy){
+            group.forEach(item => {
+                const n = nodes.find(x => x.id === item.id);
+                if(!n) return;
+                n.x += snap.dx;
+                n.y += snap.dy;
+            });
+        }
+        renderSnapGuides(snap.guides);
+    } else {
+        clearSnapGuides();
     }
     const draggedRect = nodeRect(node);
     const rawTarget = dragState.ctrlGroup
@@ -18723,7 +19514,8 @@ window.onmouseup = e => {
         panState = null;
         shell.classList.remove('panning');
         if(moved) suppressNodeClickUntil = Date.now() + 180;
-        scheduleSave();
+        scheduleViewportVirtualization();
+        scheduleViewportOnlySave();
         setTimeout(() => { didPan = false; }, 0);
     }
     if(smartMinimapDrag){
@@ -18830,6 +19622,7 @@ window.onmouseup = e => {
         else discardPendingUndo();
         if(stateChanged || dragState.thumbDetached) suppressNodeClickUntil = Date.now() + 180;
         clearDropHighlight();
+        clearSnapGuides();
         loopInsertPreview = null;
         dragState = null;
         scheduleSave();
@@ -18848,7 +19641,7 @@ shell.addEventListener('wheel', e => {
     viewport.x = sx - before.x * viewport.scale;
     viewport.y = sy - before.y * viewport.scale;
     applyViewport();
-    scheduleSave();
+    scheduleViewportOnlySave();
 }, {passive:false});
 shell.ondragover = e => setSmartDropCopyEffect(e, true);
 document.addEventListener('dragover', e => {
@@ -18957,11 +19750,21 @@ window.addEventListener('keydown', e => {
             pasteNodes();
         }, 90);
     }
+    if(!e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey && key === 'a' && !isEditableTarget(e.target)){
+        e.preventDefault();
+        arrangeSelectedSmartNodes();
+        return;
+    }
     if(e.key === 'Escape' && imageEditModal.classList.contains('open')){
         closeImageEditor();
         return;
     }
-    if((e.ctrlKey || e.metaKey) && key === 'z' && !isEditableTarget(e.target)){
+    if((e.ctrlKey || e.metaKey) && ((e.shiftKey && key === 'z') || (!e.shiftKey && key === 'y')) && !isEditableTarget(e.target)){
+        e.preventDefault();
+        performRedo();
+        return;
+    }
+    if((e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'z' && !isEditableTarget(e.target)){
         e.preventDefault();
         performUndo();
         return;
@@ -19827,4 +20630,93 @@ window.onload = async () => {
     await loadCanvas();
     syncApiKindToggleVisibility();
     render();
+};
+smartAlignToolbar?.addEventListener('mousedown', e => e.stopPropagation());
+smartAlignToolbar?.addEventListener('click', e => {
+    const btn = e.target.closest?.('[data-align-mode]');
+    if(!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    alignSelectedSmartNodes(btn.dataset.alignMode);
+});
+window.SmartCanvasOps = {
+    arrangeNodes(options={}){
+        return arrangeSelectedSmartNodes(options);
+    },
+    alignNodes(mode, options={}){
+        return alignSelectedSmartNodes(mode, options);
+    },
+    createGroupFromIds(ids=[], title='智能分组', options={}){
+        const target = (ids || []).map(id => nodes.find(n => n.id === id)).filter(n => n && !isSmartGroupNode(n));
+        if(!target.length) return null;
+        if(!options?.skipUndo) pushUndo();
+        const rects = target.map(nodeRect);
+        const minX = Math.min(...rects.map(r => r.x));
+        const minY = Math.min(...rects.map(r => r.y));
+        const maxX = Math.max(...rects.map(r => r.x + r.width));
+        const maxY = Math.max(...rects.map(r => r.y + r.height));
+        const group = {
+            id:uid('group'),
+            type:'smart-group',
+            x:Math.round(minX - 18),
+            y:Math.round(minY - 44),
+            w:Math.max(340, Math.round(maxX - minX + 36)),
+            h:Math.max(220, Math.round(maxY - minY + 72)),
+            title:String(title || '智能分组').slice(0, 40),
+            items:[],
+            images:[],
+            created_at:Date.now()
+        };
+        nodes.push(group);
+        target.forEach(n => addNodeToSmartGroup(group, n));
+        arrangeSmartGroupMembers(group, {skipUndo:true});
+        if(!options?.silent){
+            render();
+            scheduleSave();
+        }
+        return group;
+    },
+    renameNode(id, title, options={}){
+        const node = nodes.find(n => n.id === id);
+        if(!node) return false;
+        const clean = String(title || '').trim();
+        if(!clean) return false;
+        if(!options?.skipUndo) pushUndo();
+        node.title = clean.slice(0, 40);
+        node.customTitle = true;
+        if(!options?.silent){
+            render();
+            scheduleSave();
+        }
+        return true;
+    },
+    setNodeStarred(id, starred=true, options={}){
+        const node = nodes.find(n => n.id === id);
+        if(!node) return false;
+        if(!options?.skipUndo) pushUndo();
+        node.starred = Boolean(starred);
+        if(!options?.silent){
+            render();
+            scheduleSave();
+        }
+        return true;
+    },
+    selectNodes(ids=[], options={}){
+        const validIds = [...new Set(
+            (ids || [])
+                .map(id => String(id || '').split('#')[0].trim())
+                .filter(id => id && nodes.some(n => n.id === id))
+        )];
+        if(!validIds.length) return false;
+        selectedIds = validIds;
+        selectedId = validIds[0];
+        selectedImage = { nodeId: '', index: -1 };
+        lastComposerNodeId = '';
+        if(!options?.silent){
+            if(typeof syncSelectionUi === 'function') syncSelectionUi();
+            if(typeof updateComposer === 'function') updateComposer();
+            if(typeof renderDynamicParams === 'function') renderDynamicParams();
+        }
+        return true;
+    }
 };

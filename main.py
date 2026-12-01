@@ -21,6 +21,7 @@ import glob
 import asyncio
 import logging
 import contextvars
+import concurrent.futures
 import logging.handlers
 import ssl
 import socket
@@ -38,6 +39,26 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import List, Dict, Any, Optional, Tuple, Literal
 from threading import Lock, Thread
+try:
+    import storage_db
+except ModuleNotFoundError:
+    _fallback_storage_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "_py", "storage_db.py")
+    _root_storage_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage_db.py")
+    if os.path.isfile(_fallback_storage_db):
+        try:
+            shutil.copy2(_fallback_storage_db, _root_storage_db)
+        except OSError:
+            pass
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location("storage_db", _fallback_storage_db)
+        if _spec and _spec.loader:
+            storage_db = _ilu.module_from_spec(_spec)
+            sys.modules["storage_db"] = storage_db
+            _spec.loader.exec_module(storage_db)
+        else:
+            raise
+    else:
+        raise
 import httpx
 from requests.adapters import HTTPAdapter
 from PIL import Image, ImageOps
@@ -202,7 +223,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.11.23.1"
+APP_VERSION = "2026.12.01.1"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -239,6 +260,11 @@ async def startup_event():
         await asyncio.to_thread(migrate_cached_remote_canvas_urls)
     except Exception as exc:
         print(f"画布远程缓存本地化整理失败: {exc}")
+    # 从 SQLite 预热未完成的画布任务，确保服务重启后前端仍可找回上游 task_id / submit_id
+    try:
+        await asyncio.to_thread(restore_canvas_tasks_from_db)
+    except Exception as exc:
+        print(f"恢复画布任务队列失败: {exc}")
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -2474,7 +2500,7 @@ def update_allowed_file(path: str) -> bool:
     path = str(path or "").replace("\\", "/").lstrip("/")
     if not path or any(part in {"", ".", ".."} for part in path.split("/")):
         return False
-    return path in {"main.py", "VERSION"} or path.startswith("static/")
+    return path in {"main.py", "storage_db.py", "VERSION"} or path.startswith("static/")
 
 # 缓存 GitHub Tree API 响应（含 ETag），减少 60 次/h 限流压力
 GITHUB_TREE_CACHE: Dict[str, Any] = {"etag": "", "data": None, "expires_at": 0.0}
@@ -3183,9 +3209,59 @@ class ImageTaskQueryRequest(BaseModel):
     canvas_id: str = ""
 
 CANVAS_TASKS: Dict[str, Dict[str, Any]] = {}
+_DEFAULT_CANVAS_TASKS = CANVAS_TASKS
 CANVAS_TASK_LOCK = Lock()
 CANVAS_TASKS_MAX_ITEMS = 400
 _ACTIVE_CANVAS_TASK_ID: contextvars.ContextVar[str] = contextvars.ContextVar("active_canvas_task_id", default="")
+
+
+def _studio_db_path() -> str:
+    return storage_db.resolve_studio_db_path(DATA_DIR, CANVAS_DIR)
+
+
+def _using_default_canvas_tasks() -> bool:
+    return CANVAS_TASKS is _DEFAULT_CANVAS_TASKS
+
+
+def _persist_canvas_task(task: Dict[str, Any]) -> None:
+    if not _using_default_canvas_tasks() or not isinstance(task, dict) or not task.get("id"):
+        return
+    try:
+        storage_db.upsert_task(_studio_db_path(), task)
+    except Exception as exc:
+        LOG.warning("persist_canvas_task_failed task_id=%s error=%s", task.get("id"), exc)
+
+
+def restore_canvas_tasks_from_db() -> int:
+    if not _using_default_canvas_tasks():
+        return 0
+    rows = storage_db.load_recent_tasks(_studio_db_path(), max_age_sec=86400.0, limit=CANVAS_TASKS_MAX_ITEMS)
+    restored = 0
+    now_ts = time.time()
+    for task in rows:
+        if not isinstance(task, dict) or not task.get("id"):
+            continue
+        status = str(task.get("status") or "")
+        if status in {"queued", "running"}:
+            if task.get("submit_id"):
+                task["status"] = "jimeng_pending"
+                task["stage"] = "jimeng_pending"
+                task["jimeng_pending"] = True
+                task["message"] = task.get("message") or "服务重启后已保留任务提交 ID，可继续查询结果"
+            else:
+                task["status"] = "failed"
+                task["stage"] = "failed"
+                if not task.get("error"):
+                    task["error"] = "本地服务已重启，任务状态已切换为可恢复"
+            task["updated_at"] = now_ts
+            try:
+                storage_db.upsert_task(_studio_db_path(), task)
+            except Exception:
+                pass
+        with CANVAS_TASK_LOCK:
+            CANVAS_TASKS[str(task["id"])] = task
+        restored += 1
+    return restored
 
 
 def _prune_canvas_tasks_locked(now: Optional[float] = None):
@@ -3256,6 +3332,10 @@ async def report_canvas_task_progress(
         if changed:
             entry["updated_at"] = time.time()
     if changed:
+        with CANVAS_TASK_LOCK:
+            snap = dict(CANVAS_TASKS.get(local_id) or {})
+        if snap:
+            _persist_canvas_task(snap)
         await _notify_canvas_task_ws(local_id)
 
 class CanvasVideoRequest(BaseModel):
@@ -3552,6 +3632,7 @@ class SmartCanvasAgentNodeInput(BaseModel):
     selected: bool = False
     mentioned: bool = False
     is_generated: bool = False
+    is_thread_focus: bool = False
     is_upstream_origin: bool = False
     origin_for_id: str = ""
     image_urls: List[str] = []
@@ -3571,6 +3652,25 @@ class SmartCanvasAgentRequest(BaseModel):
     reasoning_effort: Literal["", "low", "medium", "high"] = ""
     history: List[Dict[str, Any]] = []
     canvas_nodes: List[SmartCanvasAgentNodeInput] = []
+    canvas_map: str = ""
+    all_node_ids: List[str] = []
+    enable_native_tools: bool = False
+
+
+class SmartCanvasCritiqueRequest(BaseModel):
+    canvas_id: str = ""
+    node_id: str = ""
+    target_image_url: str = ""
+    reference_image_urls: List[str] = []
+    prompt: str = ""
+    provider: str = "comfly"
+    model: str = ""
+    ms_model: str = ""
+
+
+class SmartCanvasAgentThreadsPayload(BaseModel):
+    active_thread_id: str = ""
+    threads: List[Dict[str, Any]] = []
 
 class CanvasMetaUpdate(BaseModel):
     title: Optional[str] = None
@@ -3588,6 +3688,35 @@ class ProjectCreateRequest(BaseModel):
 class ProjectUpdateRequest(BaseModel):
     name: Optional[str] = None
     order: Optional[int] = None
+
+class CanvasPatchRequest(BaseModel):
+    title: Optional[str] = None
+    icon: Optional[str] = None
+    viewport: Optional[Dict[str, Any]] = None
+    settings: Optional[Dict[str, Any]] = None
+    upsert_nodes: Optional[List[Dict[str, Any]]] = None
+    delete_node_ids: Optional[List[str]] = None
+    node_order: Optional[List[str]] = None
+    connections: Optional[List[Dict[str, Any]]] = None
+    logs: Optional[List[Dict[str, Any]]] = None
+    append_logs: Optional[List[Dict[str, Any]]] = None
+    client_id: str = ""
+    base_updated_at: int = 0
+
+
+class DeleteCanvasLogRequest(BaseModel):
+    log_id: str = ""
+    delete_unreferenced_media: bool = False
+    reset_referencing_nodes: bool = False
+    base_updated_at: int = 0
+    client_id: str = ""
+
+
+class StorageGcOrphansRequest(BaseModel):
+    dry_run: bool = True
+    include_previews: bool = True
+    include_remote_cache: bool = False
+
 
 class CanvasSaveRequest(BaseModel):
     title: str = "未命名画布"
@@ -4298,11 +4427,83 @@ def canvas_path(canvas_id):
         raise HTTPException(status_code=400, detail="无效的画布 ID")
     return os.path.join(CANVAS_DIR, f"{cleaned}.json")
 
+def _slim_node_for_disk(node: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(node, dict):
+        return node
+    out = dict(node)
+    run_prompt = out.get("runPrompt")
+    if isinstance(run_prompt, str) and out.get("runModelPrompt") == run_prompt:
+        out.pop("runModelPrompt", None)
+    draft_text = out.get("promptDraftText")
+    if (
+        isinstance(draft_text, str)
+        and out.get("promptDraftHtml") == draft_text
+        and "<" not in draft_text
+        and "&" not in draft_text
+    ):
+        out.pop("promptDraftHtml", None)
+    return out
+
+
+def _hydrate_node_from_disk(node: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(node, dict):
+        return node
+    out = dict(node)
+    if "runPrompt" in out and "runModelPrompt" not in out:
+        out["runModelPrompt"] = out["runPrompt"]
+    if "promptDraftText" in out and "promptDraftHtml" not in out:
+        out["promptDraftHtml"] = out["promptDraftText"]
+    return out
+
+
+def slim_canvas_for_disk(canvas: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(canvas, dict):
+        return canvas
+    out = dict(canvas)
+    raw_nodes = out.get("nodes")
+    if isinstance(raw_nodes, list):
+        out["nodes"] = [_slim_node_for_disk(n) for n in raw_nodes]
+    return out
+
+
+def hydrate_canvas_from_disk(canvas: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(canvas, dict):
+        return canvas
+    raw_nodes = canvas.get("nodes")
+    if isinstance(raw_nodes, list):
+        canvas["nodes"] = [_hydrate_node_from_disk(n) for n in raw_nodes]
+    return canvas
+
+
 def save_canvas(canvas):
-    canvas["updated_at"] = now_ms()
+    prev_ts = int(canvas.get("updated_at") or 0)
+    canvas["updated_at"] = max(now_ms(), prev_ts + 1)
+    disk_canvas = slim_canvas_for_disk(canvas)
+    path = canvas_path(canvas["id"])
     with CANVAS_LOCK:
-        with open(canvas_path(canvas["id"]), 'w', encoding='utf-8') as f:
-            json.dump(canvas, f, ensure_ascii=False, indent=2)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(disk_canvas, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+            st = os.stat(path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    try:
+        storage_db.upsert_canvas_meta(
+            _studio_db_path(),
+            os.path.basename(path),
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            canvas_record(canvas),
+        )
+    except Exception as exc:
+        LOG.warning("upsert_canvas_meta_failed id=%s error=%s", canvas.get("id"), exc)
 
 def normalize_canvas_kind(kind="classic"):
     return "smart" if str(kind or "").strip().lower() == "smart" else "classic"
@@ -4404,14 +4605,14 @@ def load_canvas(canvas_id):
         canvas = json.load(f)
     if canvas.get("deleted_at"):
         raise HTTPException(status_code=404, detail="画布已在回收站")
-    return canvas
+    return hydrate_canvas_from_disk(canvas)
 
 def load_canvas_any(canvas_id):
     path = canvas_path(canvas_id)
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="画布不存在")
     with open(path, 'r', encoding='utf-8') as f:
-        return json.load(f)
+        return hydrate_canvas_from_disk(json.load(f))
 
 CANVAS_COLORS = {"", "red", "orange", "amber", "green", "teal", "blue", "violet", "pink", "slate"}
 
@@ -4453,22 +4654,39 @@ def cleanup_expired_canvas_trash():
             except Exception:
                 continue
 
+def _parse_canvas_record_file(path: str):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return canvas_record(data)
+    except Exception:
+        return None
+
+
 def iter_canvas_records(include_deleted=False):
     cleanup_expired_canvas_trash()
-    records = []
-    for filename in os.listdir(CANVAS_DIR):
-        if not filename.endswith(".json"):
-            continue
-        try:
-            with open(os.path.join(CANVAS_DIR, filename), 'r', encoding='utf-8') as f:
-                data = json.load(f)
-        except Exception:
-            continue
-        is_deleted = bool(data.get("deleted_at"))
-        if include_deleted != is_deleted:
-            continue
-        records.append(canvas_record(data))
-    return records
+    try:
+        return storage_db.sync_canvas_dir_index(
+            _studio_db_path(),
+            CANVAS_DIR,
+            _parse_canvas_record_file,
+            include_deleted=include_deleted,
+        )
+    except Exception:
+        records = []
+        if not os.path.isdir(CANVAS_DIR):
+            return records
+        for filename in os.listdir(CANVAS_DIR):
+            if not filename.endswith(".json"):
+                continue
+            rec = _parse_canvas_record_file(os.path.join(CANVAS_DIR, filename))
+            if not rec:
+                continue
+            is_deleted = bool(rec.get("deleted_at"))
+            if include_deleted != is_deleted:
+                continue
+            records.append(rec)
+        return records
 
 def list_canvases():
     records = iter_canvas_records(include_deleted=False)
@@ -8119,6 +8337,34 @@ def generate_video_preview_image(path: str, width: int) -> Image.Image:
         except OSError:
             pass
 
+_PREVIEW_BUILD_META_LOCK = Lock()
+_PREVIEW_BUILD_LOCKS: Dict[str, Lock] = {}
+_PREVIEW_PREWARM_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="canvas-prewarm")
+_PREWARM_IN_FLIGHT: set = set()
+
+
+def _get_preview_build_lock(target_key: str) -> Lock:
+    with _PREVIEW_BUILD_META_LOCK:
+        lock = _PREVIEW_BUILD_LOCKS.get(target_key)
+        if lock is None:
+            if len(_PREVIEW_BUILD_LOCKS) > 512:
+                _PREVIEW_BUILD_LOCKS.clear()
+            lock = Lock()
+            _PREVIEW_BUILD_LOCKS[target_key] = lock
+        return lock
+
+
+def _preview_file_response(request: Optional[Request], file_path: str, media_type: str):
+    etag = f'"{os.path.basename(file_path)}"'
+    headers = {
+        "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+        "ETag": etag,
+    }
+    if request is not None and request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(file_path, media_type=media_type, headers=headers)
+
+
 def build_media_preview_file(path: str, width: int, cache_dir: str = "", cache_key: str = ""):
     target_dir = cache_dir or MEDIA_PREVIEW_DIR
     if cache_key:
@@ -8130,23 +8376,36 @@ def build_media_preview_file(path: str, width: int, cache_dir: str = "", cache_k
         return webp_path, "image/webp"
     if os.path.isfile(png_path):
         return png_path, "image/png"
-    os.makedirs(target_dir, exist_ok=True)
-    if is_video_preview_file(path):
-        img = generate_video_preview_image(path, width)
-    else:
-        with Image.open(path) as source:
-            img = ImageOps.exif_transpose(source)
-            img.thumbnail((width, width), Image.LANCZOS)
-            img = img.convert("RGBA" if image_has_alpha(img) else "RGB")
-    try:
-        img.save(webp_path, format="WEBP", quality=80, method=1)
-        return webp_path, "image/webp"
-    except Exception:
-        img.save(png_path, format="PNG")
-        return png_path, "image/png"
+    lock = _get_preview_build_lock(os.path.abspath(webp_path))
+    with lock:
+        if os.path.isfile(webp_path):
+            return webp_path, "image/webp"
+        if os.path.isfile(png_path):
+            return png_path, "image/png"
+        os.makedirs(target_dir, exist_ok=True)
+        if is_video_preview_file(path):
+            img = generate_video_preview_image(path, width)
+        else:
+            resample_ns = getattr(Image, "Resampling", Image)
+            resample = getattr(resample_ns, "BICUBIC", getattr(Image, "BICUBIC", Image.LANCZOS))
+            with Image.open(path) as source:
+                if getattr(source, "format", "") in ("JPEG", "MPO") and max(source.size) > width * 2:
+                    try:
+                        source.draft("RGB", (width * 2, width * 2))
+                    except Exception:
+                        pass
+                img = ImageOps.exif_transpose(source)
+                img.thumbnail((width, width), resample)
+                img = img.convert("RGBA" if image_has_alpha(img) else "RGB")
+        try:
+            img.save(webp_path, format="WEBP", quality=80, method=1)
+            return webp_path, "image/webp"
+        except Exception:
+            img.save(png_path, format="PNG")
+            return png_path, "image/png"
 
 @app.get("/api/media-preview")
-async def media_preview(url: str, w: int = 512):
+async def media_preview(url: str, w: int = 512, request: Request = None):
     path = output_file_from_url(url)
     remote_url = ""
     if not path or not os.path.isfile(path):
@@ -8174,9 +8433,9 @@ async def media_preview(url: str, w: int = 512):
         webp_path, png_path = media_preview_cache_paths(path, width)
 
     if os.path.exists(webp_path):
-        return FileResponse(webp_path, media_type="image/webp")
+        return _preview_file_response(request, webp_path, "image/webp")
     if os.path.exists(png_path):
-        return FileResponse(png_path, media_type="image/png")
+        return _preview_file_response(request, png_path, "image/png")
 
     def _build_preview():
         source_path = path
@@ -8186,13 +8445,78 @@ async def media_preview(url: str, w: int = 512):
 
     try:
         out_path, media_type = await asyncio.to_thread(_build_preview)
-        return FileResponse(out_path, media_type=media_type)
+        return _preview_file_response(request, out_path, media_type)
     except Exception as exc:
         if remote_url:
             LOG.warning("canvas_remote_preview_failed host=%s error_type=%s",
                         urllib.parse.urlsplit(remote_url).hostname or "unknown", type(exc).__name__)
             raise HTTPException(status_code=415, detail="远程图片暂时无法生成预览图") from exc
         raise HTTPException(status_code=415, detail=f"无法生成预览图：{exc}") from exc
+
+
+def _prewarm_local_image_paths(paths: List[str], width: int = 512) -> int:
+    generated = 0
+    for p in paths:
+        token = f"{p}|{width}"
+        try:
+            webp_path, png_path = media_preview_cache_paths(p, width)
+            if os.path.isfile(webp_path) or os.path.isfile(png_path):
+                continue
+            build_media_preview_file(p, width)
+            generated += 1
+        except Exception:
+            pass
+        finally:
+            with _PREVIEW_BUILD_META_LOCK:
+                _PREWARM_IN_FLIGHT.discard(token)
+    return generated
+
+
+@app.post("/api/canvases/{canvas_id}/prewarm-previews")
+async def prewarm_canvas_previews(canvas_id: str, w: int = 512, sync: int = 0):
+    canvas = await asyncio.to_thread(load_canvas, canvas_id)
+    width = max(64, min(1024, int(w or 512)))
+    seen_paths: set = set()
+    to_build: List[str] = []
+    already_cached = 0
+    for node in canvas.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        for img in node.get("images") or []:
+            if not isinstance(img, dict):
+                continue
+            url = str(img.get("url") or "").strip()
+            if not url:
+                continue
+            p = output_file_from_url(url)
+            if not p or not os.path.isfile(p) or is_video_preview_file(p):
+                continue
+            if not re.search(r"\.(png|jpe?g|webp|gif|bmp|avif|tiff?)$", p, re.I):
+                continue
+            if p in seen_paths:
+                continue
+            seen_paths.add(p)
+            try:
+                webp_path, png_path = media_preview_cache_paths(p, width)
+            except OSError:
+                continue
+            if os.path.isfile(webp_path) or os.path.isfile(png_path):
+                already_cached += 1
+                continue
+            token = f"{p}|{width}"
+            with _PREVIEW_BUILD_META_LOCK:
+                if token in _PREWARM_IN_FLIGHT:
+                    continue
+                if not sync:
+                    _PREWARM_IN_FLIGHT.add(token)
+            to_build.append(p)
+    if not to_build:
+        return {"queued": 0, "generated": 0, "already_cached": already_cached}
+    if sync:
+        generated = await asyncio.to_thread(_prewarm_local_image_paths, to_build, width)
+        return {"queued": len(to_build), "generated": generated, "already_cached": already_cached}
+    _PREVIEW_PREWARM_POOL.submit(_prewarm_local_image_paths, to_build, width)
+    return {"queued": len(to_build), "generated": 0, "already_cached": already_cached}
 
 @app.get("/api/image-jpeg")
 async def image_jpeg(url: str, w: int = 0):
@@ -11363,6 +11687,12 @@ def save_canvas_inline_image_to_output(data_url: str):
         raise ValueError(f"不支持的内嵌图片格式：{image_format or 'unknown'}")
 
     digest = hashlib.sha256(content).hexdigest()
+    try:
+        cached = storage_db.lookup_media_blob(_studio_db_path(), digest, "output")
+        if cached:
+            return cached["rel_url"], (cached.get("width") or width), (cached.get("height") or height)
+    except Exception:
+        pass
     filename = f"canvas_media_{digest[:32]}{extension}"
     path = output_path_for(filename, "output")
     if not os.path.isfile(path) or os.path.getsize(path) != len(content):
@@ -11375,7 +11705,12 @@ def save_canvas_inline_image_to_output(data_url: str):
         finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
-    return output_url_for(filename, "output"), width, height
+    rel_url = output_url_for(filename, "output")
+    try:
+        storage_db.record_media_blob(_studio_db_path(), digest, "output", rel_url, path, len(content), width, height)
+    except Exception:
+        pass
+    return rel_url, width, height
 
 def copy_remote_canvas_image_to_output(url: str, cached_path: str):
     extension = os.path.splitext(cached_path)[1].lower()
@@ -14868,11 +15203,26 @@ async def upload_ai_reference(files: List[UploadFile] = File(...)):
             kind = "file"
             if not ext:
                 ext = ".bin"
-        filename = f"ai_ref_{uuid.uuid4().hex[:12]}{ext}"
+        digest = hashlib.sha256(content).hexdigest()
+        dedup_hit = None
+        try:
+            dedup_hit = storage_db.lookup_media_blob(_studio_db_path(), digest, "input")
+        except Exception:
+            dedup_hit = None
+        if dedup_hit and dedup_hit.get("rel_url"):
+            uploaded.append({"url": dedup_hit["rel_url"], "name": file.filename or os.path.basename(dedup_hit["abs_path"]), "kind": kind, "mime": content_type, "deduplicated": True})
+            continue
+        filename = f"ai_ref_{digest[:12]}{ext}"
         path = output_path_for(filename, "input")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(content)
-        uploaded.append({"url": output_url_for(filename, "input"), "name": file.filename or filename, "kind": kind, "mime": content_type})
+        rel_url = output_url_for(filename, "input")
+        try:
+            storage_db.record_media_blob(_studio_db_path(), digest, "input", rel_url, path, len(content))
+        except Exception:
+            pass
+        uploaded.append({"url": rel_url, "name": file.filename or filename, "kind": kind, "mime": content_type})
     return {"files": uploaded}
 
 class Base64UploadRequest(BaseModel):
@@ -14901,11 +15251,24 @@ async def upload_ai_base64(payload: Base64UploadRequest):
     kind, ext = _local_upload_kind_ext(payload.name or "", ct or "image/png")
     if kind is None:
         kind, ext = "image", ".png"
-    filename = f"ai_ref_{uuid.uuid4().hex[:12]}{ext}"
+    digest = hashlib.sha256(content).hexdigest()
+    try:
+        dedup_hit = storage_db.lookup_media_blob(_studio_db_path(), digest, "input")
+    except Exception:
+        dedup_hit = None
+    if dedup_hit and dedup_hit.get("rel_url"):
+        return {"files": [{"url": dedup_hit["rel_url"], "name": payload.name or os.path.basename(dedup_hit["abs_path"]), "kind": kind, "deduplicated": True}]}
+    filename = f"ai_ref_{digest[:12]}{ext}"
     path = output_path_for(filename, "input")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(content)
-    return {"files": [{"url": output_url_for(filename, "input"), "name": payload.name or filename, "kind": kind}]}
+    rel_url = output_url_for(filename, "input")
+    try:
+        storage_db.record_media_blob(_studio_db_path(), digest, "input", rel_url, path, len(content))
+    except Exception:
+        pass
+    return {"files": [{"url": rel_url, "name": payload.name or filename, "kind": kind}]}
 
 @app.post("/api/comfyui/upload-base64")
 async def upload_comfyui_base64(payload: Base64UploadRequest):
@@ -17744,6 +18107,7 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
             CANVAS_TASKS[task_id]["status"] = "running"
             CANVAS_TASKS[task_id]["stage"] = "submitting"
             CANVAS_TASKS[task_id]["updated_at"] = time.time()
+            _persist_canvas_task(CANVAS_TASKS[task_id])
     await _notify_canvas_task_ws(task_id)
     try:
         result = await build_online_image_result(payload)
@@ -17758,6 +18122,7 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
                 "error": "",
                 "updated_at": time.time(),
             })
+            _persist_canvas_task(CANVAS_TASKS[task_id])
         await _notify_canvas_task_ws(task_id)
     except JimengPendingError as exc:
         # 即梦云端还在排队：标记为 jimeng_pending，前端据 submit_id 持久续查（任务未丢失）
@@ -17774,6 +18139,7 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
                 "error": "",
                 "updated_at": time.time(),
             })
+            _persist_canvas_task(CANVAS_TASKS[task_id])
         await _notify_canvas_task_ws(task_id)
     except Exception as exc:
         detail = getattr(exc, "detail", None) or str(exc)
@@ -17801,6 +18167,7 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
                 "upstream_task_id": upstream_task_id,
                 "updated_at": time.time(),
             })
+            _persist_canvas_task(CANVAS_TASKS[task_id])
         await _notify_canvas_task_ws(task_id)
     finally:
         _ACTIVE_CANVAS_TASK_ID.reset(token)
@@ -17809,23 +18176,25 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
 async def create_canvas_image_task(payload: OnlineImageRequest, request: Request):
     populate_image_canvas_context(payload, request)
     task_id = f"canvas_img_{uuid.uuid4().hex}"
+    task_entry = {
+        "id": task_id,
+        "type": "online-image",
+        "status": "queued",
+        "stage": "queued",
+        "upstream_task_id": "",
+        "created_at": time.time(),
+        "updated_at": time.time(),
+        "result": None,
+        "error": "",
+        "provider_id": payload.provider_id,
+        "model": payload.model,
+        "prompt": str(payload.prompt or "")[:240],
+        "canvas_id": str(payload.canvas_id or ""),
+    }
     with CANVAS_TASK_LOCK:
         _prune_canvas_tasks_locked()
-        CANVAS_TASKS[task_id] = {
-            "id": task_id,
-            "type": "online-image",
-            "status": "queued",
-            "stage": "queued",
-            "upstream_task_id": "",
-            "created_at": time.time(),
-            "updated_at": time.time(),
-            "result": None,
-            "error": "",
-            "provider_id": payload.provider_id,
-            "model": payload.model,
-            "prompt": str(payload.prompt or "")[:240],
-            "canvas_id": str(payload.canvas_id or ""),
-        }
+        CANVAS_TASKS[task_id] = task_entry
+        _persist_canvas_task(task_entry)
     asyncio.create_task(run_canvas_image_task(task_id, payload))
     return {"task_id": task_id, "status": "queued"}
 
@@ -17833,15 +18202,27 @@ async def create_canvas_image_task(payload: OnlineImageRequest, request: Request
 async def get_canvas_image_task(task_id: str):
     with CANVAS_TASK_LOCK:
         task = dict(CANVAS_TASKS.get(task_id) or {})
+    if not task and _using_default_canvas_tasks():
+        db_task = await asyncio.to_thread(storage_db.get_task, _studio_db_path(), task_id)
+        if db_task:
+            with CANVAS_TASK_LOCK:
+                CANVAS_TASKS[task_id] = db_task
+            task = dict(db_task)
     if not task:
         raise HTTPException(status_code=404, detail="画布任务不存在，可能服务已重启或任务已过期")
     return task
+
+@app.get("/api/canvas-tasks")
+async def list_canvas_tasks_endpoint(canvas_id: str = "", limit: int = 50):
+    items = await asyncio.to_thread(storage_db.list_tasks, _studio_db_path(), canvas_id, limit)
+    return {"tasks": items}
 
 async def run_canvas_comfy_task(task_id: str, payload: GenerateRequest):
     with CANVAS_TASK_LOCK:
         if task_id in CANVAS_TASKS:
             CANVAS_TASKS[task_id]["status"] = "running"
             CANVAS_TASKS[task_id]["updated_at"] = time.time()
+            _persist_canvas_task(CANVAS_TASKS[task_id])
     try:
         result = await asyncio.to_thread(generate, payload)
         if isinstance(result, dict) and result.get("error"):
@@ -17859,6 +18240,7 @@ async def run_canvas_comfy_task(task_id: str, payload: GenerateRequest):
                 "error": "",
                 "updated_at": time.time(),
             })
+            _persist_canvas_task(CANVAS_TASKS[task_id])
         await _notify_canvas_task_ws(task_id)
     except Exception as exc:
         detail = getattr(exc, "detail", None) or str(exc)
@@ -17879,22 +18261,25 @@ async def run_canvas_comfy_task(task_id: str, payload: GenerateRequest):
                 "status_code": status_code,
                 "updated_at": time.time(),
             })
+            _persist_canvas_task(CANVAS_TASKS[task_id])
         await _notify_canvas_task_ws(task_id)
 
 @app.post("/api/canvas-comfy-tasks")
 async def create_canvas_comfy_task(payload: GenerateRequest):
     task_id = f"canvas_comfy_{uuid.uuid4().hex}"
+    task_entry = {
+        "id": task_id,
+        "type": "comfy",
+        "status": "queued",
+        "created_at": time.time(),
+        "updated_at": time.time(),
+        "result": None,
+        "error": "",
+        "workflow_json": payload.workflow_json,
+    }
     with CANVAS_TASK_LOCK:
-        CANVAS_TASKS[task_id] = {
-            "id": task_id,
-            "type": "comfy",
-            "status": "queued",
-            "created_at": time.time(),
-            "updated_at": time.time(),
-            "result": None,
-            "error": "",
-            "workflow_json": payload.workflow_json,
-        }
+        CANVAS_TASKS[task_id] = task_entry
+        _persist_canvas_task(task_entry)
     asyncio.create_task(run_canvas_comfy_task(task_id, payload))
     return {"task_id": task_id, "status": "queued"}
 
@@ -17902,6 +18287,12 @@ async def create_canvas_comfy_task(payload: GenerateRequest):
 async def get_canvas_comfy_task(task_id: str):
     with CANVAS_TASK_LOCK:
         task = dict(CANVAS_TASKS.get(task_id) or {})
+    if not task and _using_default_canvas_tasks():
+        db_task = await asyncio.to_thread(storage_db.get_task, _studio_db_path(), task_id)
+        if db_task:
+            with CANVAS_TASK_LOCK:
+                CANVAS_TASKS[task_id] = db_task
+            task = dict(db_task)
     if not task:
         raise HTTPException(status_code=404, detail="ComfyUI 任务不存在，可能服务已重启或任务已过期")
     return task
@@ -20029,36 +20420,141 @@ async def export_smart_canvas_group(payload: SmartCanvasGroupExportRequest):
 SMART_CANVAS_AGENT_OPEN_TAG = "<agent_plan>"
 SMART_CANVAS_AGENT_CLOSE_TAG = "</agent_plan>"
 SMART_CANVAS_VALID_ASPECTS = {"1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9", "9:21"}
+SMART_CANVAS_VALID_ALIGNS = {
+    "align-left", "align-center-x", "align-right",
+    "align-top", "align-center-y", "align-bottom",
+    "distribute-h", "distribute-v", "pack-grid", "arrange-topo",
+}
 SMART_CANVAS_NO_GEN_HINTS = (
     "不要生图", "不生图", "不要出图", "不出图", "仅反推", "只反推", "只要提示词", "只写提示词", "不要创建节点",
 )
+
+SMART_CANVAS_AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_canvas_operations",
+            "description": "规划智能无限画布的创作任务、多步管线连线、提示词节点，以及画布整理/对齐/建组/重命名/定稿打星操作。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["chat", "create_generation_node", "organize_canvas"],
+                    },
+                    "reply": {"type": "string"},
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "step_id": {"type": "string"},
+                                "title": {"type": "string"},
+                                "source_node_ids": {"type": "array", "items": {"type": "string"}},
+                                "prompt": {"type": "string"},
+                                "aspect_ratio": {"type": "string"},
+                                "media_kind": {"type": "string", "enum": ["image", "video"]},
+                            },
+                            "required": ["prompt"],
+                        },
+                    },
+                    "prompt_nodes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "step_id": {"type": "string"},
+                                "title": {"type": "string"},
+                                "text": {"type": "string"},
+                                "source_node_ids": {"type": "array", "items": {"type": "string"}},
+                            },
+                            "required": ["text"],
+                        },
+                    },
+                    "organize": {
+                        "type": "object",
+                        "properties": {
+                            "arrange": {"type": "boolean"},
+                            "align": {"type": "string"},
+                            "target_node_ids": {"type": "array", "items": {"type": "string"}},
+                            "group": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "node_ids": {"type": "array", "items": {"type": "string"}},
+                                },
+                            },
+                            "groups": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": {"type": "string"},
+                                        "node_ids": {"type": "array", "items": {"type": "string"}},
+                                    },
+                                },
+                            },
+                            "renames": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "node_id": {"type": "string"},
+                                        "title": {"type": "string"},
+                                    },
+                                },
+                            },
+                            "stars": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "node_id": {"type": "string"},
+                                        "starred": {"type": "boolean"},
+                                    },
+                                },
+                            },
+                            "select_node_ids": {"type": "array", "items": {"type": "string"}},
+                            "focus_node_id": {"type": "string"},
+                        },
+                    },
+                },
+                "required": ["action", "reply"],
+            },
+        },
+    }
+]
 
 
 def build_smart_canvas_agent_system_prompt(payload: SmartCanvasAgentRequest) -> str:
     base = effective_system_prompt(payload.system_prompt, payload.skill_ids)
     protocol = (
-        "\n\n# 当前运行环境：智能无限画布（Smart Infinite Canvas）创作 Agent\n"
-        "当前环境已内置并获用户授权使用「画布节点自动连线与新建生图节点」能力。"
+        "\n\n# 当前运行环境：智能无限画布（Smart Infinite Canvas）创作导演 Agent\n"
+        "当前环境已内置并获用户授权使用「画布节点自动连线、多步拓扑管线级联、新建生图/提示词节点、以及全画布整理/对齐/多分组/重命名/定稿标记/定位选中」能力。"
         "用户在句子中内嵌引用的节点（如 `@[节点名]`）以及画布上的关联节点均带有唯一 `node_id`。\n\n"
         "## 决策与执行规则\n"
-        "1. **何时创建生图节点（`action: \"create_generation_node\"`）**：\n"
-        "   - 当用户提出生图、改图、换背景、替换产品/人物/服装/材质、多图融合、风格迁移、扩图、调光调色、基于生成结果继续微调，或批量衍生画面等明确创作目标时，必须规划生图任务。\n"
-        "   - 当用户只是打招呼、询问角色、要求「仅反推提示词不要生图」、尚未给出修改方向，或关键信息严重缺失必须先提问澄清时，使用 `action: \"chat\"`（`tasks` 为 `[]`）。\n"
-        "2. **自动挑选所需节点与行内「图片 1 / 图片 2」胶囊对齐（极其重要）**：\n"
-        "   - 从提供的候选节点中，精准挑选完成本次目标**真正需要连接**的 `node_id` 放入 `source_node_ids`（纯文生图填 `[]`）。\n"
-        "   - **迭代改图防失真规则**：当用户引用某张「画布已生成结果节点」进行微调（如校正包装颜色、还原字体Logo、微调局部元素），且候选列表中附带了该节点的「上游原始参考源节点」（如最初的高清产品包装图、原场景底图）时，请按需把**当前生成节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，避免多轮迭代丢细节或偏色！\n"
-        "   - 下游生图节点会严格按 `source_node_ids` 数组顺序依次编号为 `图片 1`、`图片 2`、`图片 3`……并自动在生图节点的提示词框中把 `图片 1`、`图片 2` 渲染成带缩略图的行内引用胶囊！\n"
-        "   - 因此，当 `source_node_ids` 非空时，请在 `prompt` 正文中显式使用 `图片 1`、`图片 2`（与 `source_node_ids[0]`、`source_node_ids[1]` 严格一一对应）来指代各参考图，例如：“保持 图片 1 的立体包型与光影场景，将正面包装图案替换为 图片 2 的设计……”。\n"
-        "3. **简洁回复风格与末尾 `<agent_plan>` 输出格式**：\n"
-        "   - 对话框正文请保持像专业导演助手一样简洁自然（1～4 句话讲清修改方案即可，无需冗长报告；勿声称“已生成完成”）。\n"
+        "1. **选择合适的 `action`**：\n"
+        "   - 当用户提出生图、改图、换背景、替换产品/人物/服装/材质、多图融合、风格迁移、扩图、调光调色、多图系列衍生或视频分镜生成时，使用 `action: \"create_generation_node\"`（最多可规划 9 个并行或通过 `step_id` 拓扑串联的任务，也可同时附带 `prompt_nodes` 或 `organize`）。\n"
+        "   - 当用户明确要求整理画布、理线、对齐、等距排列、归组打包（支持 `groups` 多分组）、批量重命名、标记/取消定稿星标，或找出并选中定位节点时，使用 `action: \"organize_canvas\"` 并填写 `organize`。\n"
+        "   - 当用户只是打招呼、询问角色、要求「仅反推提示词不要生图」、或关键信息严重缺失必须先提问澄清时，使用 `action: \"chat\"`（`tasks` 为 `[]`）。\n"
+        "2. **多步 `step_id` 拓扑级联与行内「图片 1 / 图片 2」胶囊对齐（极其重要）**：\n"
+        "   - 从候选节点或【全画布全局语义索引】中精准挑选真正需要连接的 `node_id` 放入 `source_node_ids`（纯文生图填 `[]`）。\n"
+        "   - **多步串行级联**：若下游任务依赖本方案前序新建节点的结果图，请给上游任务设 `step_id`（如 `\"step_1\"`），并在下游任务的 `source_node_ids` 中填入 `\"step_1\"`；系统会自动让下游节点排队等待上游生图完成，并把上游产出的结果图自动注入为下游的 `图片 1`。\n"
+        "   - **多轮追问焦点 & 迭代防失真规则**：若候选节点标注为 `本对话上一轮焦点节点`（用户追问“把背景再调暗一点”或“选刚才第2张继续改”），或附带了 `上游原始参考源节点`，请按需将**目标焦点节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，防止多轮迭代丢细节或偏色！\n"
+        "   - 下游生图节点严格按 `source_node_ids` 顺序映射为 `图片 1`、`图片 2`、`图片 3`……并自动渲染为带缩略图的行内胶囊。因此当 `source_node_ids` 非空时，请在 `prompt` 正文中显式使用 `图片 1`、`图片 2` 指代各参考图。\n"
+        "3. **全画布语义地图（`【全画布全局语义索引】`）**：\n"
+        "   - 若消息开头附带了【全画布全局语义索引】，它概括了画布上的所有泳道（`源 / R1 / R2`）及独立节点的 `#序号`、`node_id`、标题与 `⭐定稿` 状态；你可以直接在 `source_node_ids` 或 `organize`（`groups` / `renames` / `stars` / `select_node_ids` / `focus_node_id`）中使用地图里的任意 `node_id`。\n"
+        "4. **简洁回复风格与执行输出方式**：\n"
+        "   - 对话框正文请保持像专业导演助手一样简洁自然（1～4 句话讲清修改或整理方案即可，勿声称“已生成完成”）。\n"
         "   - 为每个新建节点起一个有辨识度的中文短标题 `title`（6～16 字，如 `瑞梦迪4合1浅蓝包装替换`）。\n"
-        "   - 在回复**最末尾**，必须输出且仅输出一个 `<agent_plan>...</agent_plan>` 标签包裹的合法 JSON，标签后不要再输出任何字符：\n"
+        "   - 若当前接口启用了原生工具 `plan_canvas_operations`，可直接调用该工具传递结构化参数（仍可先输出简短文字说明）；否则必须在回复**最末尾**输出且仅输出一个 `<agent_plan>...</agent_plan>` 标签包裹的合法 JSON，标签后不要再输出任何字符：\n"
         "<agent_plan>\n"
         "{\n"
         "  \"action\": \"create_generation_node\",\n"
         "  \"reply\": \"一句话说明方案\",\n"
         "  \"tasks\": [\n"
         "    {\n"
+        "      \"step_id\": \"可选，如 step_1\",\n"
         "      \"title\": \"有辨识度的短标题\",\n"
         "      \"source_node_ids\": [\"实际node_id_1\", \"实际node_id_2\"],\n"
         "      \"prompt\": \"包含 图片 1、图片 2 明确指代、完整独立可用的最终生图提示词（不含代码块标记）\",\n"
@@ -20067,7 +20563,7 @@ def build_smart_canvas_agent_system_prompt(payload: SmartCanvasAgentRequest) -> 
         "  ]\n"
         "}\n"
         "</agent_plan>\n"
-        "   - 若本次不创建生图节点，末尾输出：\n"
+        "   - 若本次不创建生图节点且不整理画布，末尾输出：\n"
         "<agent_plan>{\"action\":\"chat\",\"reply\":\"\",\"tasks\":[]}</agent_plan>"
     )
     return base + protocol
@@ -20083,7 +20579,7 @@ def _clean_agent_task_prompt(raw_prompt: str) -> str:
 
 async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest):
     nodes = list(payload.canvas_nodes or [])[:24]
-    has_explicit_focus = any(bool(n.mentioned or n.selected or n.is_upstream_origin) for n in nodes)
+    has_explicit_focus = any(bool(n.mentioned or n.selected or n.is_thread_focus or n.is_upstream_origin) for n in nodes)
     msg_lower = str(payload.message or "").strip().lower()
     implicit_visual_hints = (
         "图1", "图 1", "图2", "图 2", "节点", "这张", "那张", "上面", "画布里", "画布上",
@@ -20092,13 +20588,20 @@ async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest
     wants_unfocused_vision = has_explicit_focus or any(h in msg_lower for h in implicit_visual_hints)
     ordered_for_vision = sorted(
         enumerate(nodes),
-        key=lambda pair: (0 if pair[1].mentioned else (1 if pair[1].selected else (2 if pair[1].is_upstream_origin else 3)), pair[0]),
+        key=lambda pair: (
+            0 if pair[1].mentioned else (
+                1 if pair[1].selected else (
+                    2 if pair[1].is_thread_focus else (3 if pair[1].is_upstream_origin else 4)
+                )
+            ),
+            pair[0],
+        ),
     )
     vision_budget = 8 if has_explicit_focus else (4 if wants_unfocused_vision else 0)
     allowed_vision_node_ids = set()
     budget_used = 0
     for _, node in ordered_for_vision:
-        if has_explicit_focus and not (node.mentioned or node.selected or node.is_upstream_origin):
+        if has_explicit_focus and not (node.mentioned or node.selected or node.is_thread_focus or node.is_upstream_origin):
             continue
         imgs = [u for u in (node.image_urls or []) if is_image_reference_value(u)]
         if imgs and budget_used < vision_budget:
@@ -20110,8 +20613,13 @@ async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest
     has_media_parts = False
     seen_vision_urls = set()
 
+    canvas_map_text = str(payload.canvas_map or "").strip()[:12000]
+    if canvas_map_text:
+        content_parts.append({"type": "text", "text": canvas_map_text})
+        text_summary_lines.append(canvas_map_text)
+
     if nodes:
-        intro = f"以下是当前智能画布中的 {len(nodes)} 个候选节点（请根据用户目标挑选需要连线的 `node_id`）："
+        intro = f"以下是当前重点关联的 {len(nodes)} 个候选节点详情（请根据用户目标挑选需要连线的 `node_id`）："
         content_parts.append({"type": "text", "text": intro})
         text_summary_lines.append(intro)
         for idx, node in enumerate(nodes, 1):
@@ -20119,6 +20627,8 @@ async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest
             flags = []
             if node.mentioned:
                 flags.append("用户在输入句中直接引用")
+            if node.is_thread_focus:
+                flags.append("本对话上一轮焦点节点")
             if node.is_upstream_origin:
                 flags.append(f"衍生出节点 {node.origin_for_id} 的上游原始参考源节点")
             if node.selected:
@@ -20166,7 +20676,7 @@ async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest
                             content_parts.append({"type": "image_url", "image_url": {"url": frame_url}})
                             has_media_parts = True
     else:
-        empty_note = "当前画布暂无已上传的参考节点（若用户需要文生图，可直接规划 `source_node_ids: []` 的新建生图节点）。"
+        empty_note = "当前未锁定特定局部节点详情（若用户需要全画布整理请直接参考【全画布全局语义索引】；若需纯文生图请规划 `source_node_ids: []`）。"
         content_parts.append({"type": "text", "text": empty_note})
         text_summary_lines.append(empty_note)
 
@@ -20178,13 +20688,211 @@ async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest
     return (content_parts if has_media_parts else plain_text), plain_text
 
 
+def _build_smart_canvas_agent_id_resolver(
+    payload: SmartCanvasAgentRequest,
+    declared_step_ids: Optional[set] = None,
+):
+    valid_ids = {n.id for n in (payload.canvas_nodes or []) if n.id}
+    global_index_to_id: Dict[int, str] = {}
+    for idx, aid in enumerate((payload.all_node_ids or [])[:1000], 1):
+        clean_aid = str(aid or "").strip()
+        if clean_aid:
+            valid_ids.add(clean_aid)
+            global_index_to_id[idx] = clean_aid
+
+    candidate_index_to_id: Dict[int, str] = {}
+    for idx, n in enumerate(payload.canvas_nodes or [], 1):
+        if n.id:
+            candidate_index_to_id[n.index or idx] = n.id
+            candidate_index_to_id[idx] = n.id
+
+    step_ids = declared_step_ids or set()
+
+    def resolve_ids(raw_ids, prompt_text: str = "") -> List[str]:
+        out: List[str] = []
+        for item in (raw_ids or []):
+            sid = str(item or "").strip()
+            if not sid:
+                continue
+            if (sid in valid_ids or sid in step_ids) and sid not in out:
+                out.append(sid)
+                continue
+            if "#" in sid:
+                base_part = sid.split("#", 1)[0].strip()
+                if base_part and base_part in valid_ids and sid not in out:
+                    out.append(sid)
+                    continue
+            base_matches = [vid for vid in valid_ids if vid.split("#", 1)[0] == sid]
+            if len(base_matches) == 1 and base_matches[0] not in out:
+                out.append(base_matches[0])
+                continue
+            num_match = re.match(r"^(#|节点\s*|图\s*)?(\d+)$", sid)
+            if num_match:
+                prefix = str(num_match.group(1) or "").strip()
+                num = int(num_match.group(2))
+                if prefix in {"#", "节点"}:
+                    mapped = global_index_to_id.get(num) or candidate_index_to_id.get(num)
+                else:
+                    mapped = candidate_index_to_id.get(num) or global_index_to_id.get(num)
+                if mapped and mapped in valid_ids and mapped not in out:
+                    out.append(mapped)
+        if not out and prompt_text and valid_ids:
+            mentioned_nums = [int(m) for m in re.findall(r"图\s*([1-9]\d?)", prompt_text)]
+            for num in mentioned_nums:
+                mapped = candidate_index_to_id.get(num)
+                if mapped and mapped in valid_ids and mapped not in out:
+                    out.append(mapped)
+        return out
+
+    return valid_ids, resolve_ids
+
+
+def normalize_smart_canvas_agent_plan_obj(parsed_obj: Any, payload: SmartCanvasAgentRequest) -> Dict[str, Any]:
+    declared_step_ids: set = set()
+    if isinstance(parsed_obj, dict):
+        for pnode in (parsed_obj.get("prompt_nodes") or []):
+            if isinstance(pnode, dict) and pnode.get("step_id"):
+                declared_step_ids.add(str(pnode["step_id"]).strip())
+        for t in (parsed_obj.get("tasks") or []):
+            if isinstance(t, dict) and t.get("step_id"):
+                declared_step_ids.add(str(t["step_id"]).strip())
+
+    _, normalize_source_ids = _build_smart_canvas_agent_id_resolver(payload, declared_step_ids)
+
+    if not isinstance(parsed_obj, dict):
+        return {"action": "chat", "reply": "", "tasks": []}
+
+    action = str(parsed_obj.get("action") or "").strip()
+    reply = str(parsed_obj.get("reply") or "").strip()
+    raw_tasks = parsed_obj.get("tasks")
+    if not isinstance(raw_tasks, list):
+        if parsed_obj.get("prompt"):
+            raw_tasks = [parsed_obj]
+        else:
+            raw_tasks = []
+    tasks = []
+    for t in raw_tasks[:9]:
+        if not isinstance(t, dict):
+            continue
+        prompt_val = _clean_agent_task_prompt(t.get("prompt") or "")
+        if not prompt_val:
+            continue
+        src_ids = normalize_source_ids(t.get("source_node_ids") or t.get("node_ids") or [], prompt_val)
+        aspect = str(t.get("aspect_ratio") or "").strip()
+        if aspect not in SMART_CANVAS_VALID_ASPECTS:
+            aspect = ""
+        task_item = {
+            "title": str(t.get("title") or "").strip()[:60],
+            "source_node_ids": src_ids,
+            "prompt": prompt_val,
+            "aspect_ratio": aspect,
+        }
+        step_id = str(t.get("step_id") or "").strip()[:40]
+        if step_id:
+            task_item["step_id"] = step_id
+        media_kind = str(t.get("media_kind") or "").strip().lower()
+        if media_kind in {"image", "video"} and media_kind != "image":
+            task_item["media_kind"] = media_kind
+        tasks.append(task_item)
+
+    prompt_nodes = []
+    for pnode in (parsed_obj.get("prompt_nodes") or [])[:6]:
+        if not isinstance(pnode, dict):
+            continue
+        text_val = _clean_agent_task_prompt(pnode.get("text") or pnode.get("prompt") or "")
+        if not text_val:
+            continue
+        p_item = {
+            "step_id": str(pnode.get("step_id") or "").strip()[:40],
+            "title": str(pnode.get("title") or "提示词").strip()[:60],
+            "text": text_val,
+            "source_node_ids": normalize_source_ids(pnode.get("source_node_ids") or [], text_val),
+        }
+        prompt_nodes.append(p_item)
+
+    raw_org = parsed_obj.get("organize")
+    organize = None
+    if isinstance(raw_org, dict):
+        org_out: Dict[str, Any] = {}
+        if raw_org.get("arrange"):
+            org_out["arrange"] = True
+        align_val = str(raw_org.get("align") or "").strip()
+        if align_val in SMART_CANVAS_VALID_ALIGNS:
+            org_out["align"] = align_val
+        t_ids = normalize_source_ids(raw_org.get("target_node_ids") or [])[:500]
+        if t_ids:
+            org_out["target_node_ids"] = t_ids
+        grp = raw_org.get("group")
+        if isinstance(grp, dict):
+            g_ids = normalize_source_ids(grp.get("node_ids") or [])[:200]
+            if g_ids:
+                org_out["group"] = {
+                    "title": str(grp.get("title") or "智能分组").strip()[:40],
+                    "node_ids": g_ids,
+                }
+        groups_out = []
+        for g in (raw_org.get("groups") or [])[:16]:
+            if not isinstance(g, dict):
+                continue
+            g_ids = normalize_source_ids(g.get("node_ids") or [])[:200]
+            if g_ids:
+                groups_out.append({
+                    "title": str(g.get("title") or "智能分组").strip()[:40],
+                    "node_ids": g_ids,
+                })
+        if groups_out:
+            org_out["groups"] = groups_out
+        renames = []
+        for rn in (raw_org.get("renames") or [])[:80]:
+            if not isinstance(rn, dict):
+                continue
+            r_ids = normalize_source_ids([rn.get("node_id")])
+            r_title = str(rn.get("title") or "").strip()[:40]
+            if r_ids and r_title:
+                renames.append({"node_id": r_ids[0], "title": r_title})
+        if renames:
+            org_out["renames"] = renames
+        stars = []
+        for st in (raw_org.get("stars") or [])[:80]:
+            if not isinstance(st, dict):
+                continue
+            s_ids = normalize_source_ids([st.get("node_id")])
+            if s_ids:
+                stars.append({"node_id": s_ids[0], "starred": bool(st.get("starred", True))})
+        if stars:
+            org_out["stars"] = stars
+        sel_ids = normalize_source_ids(raw_org.get("select_node_ids") or [])[:200]
+        if sel_ids:
+            org_out["select_node_ids"] = sel_ids
+        if raw_org.get("focus_node_id"):
+            f_ids = normalize_source_ids([raw_org.get("focus_node_id")])
+            if f_ids:
+                org_out["focus_node_id"] = f_ids[0]
+        if org_out:
+            organize = org_out
+
+    if action == "organize_canvas" and (organize or tasks or prompt_nodes):
+        out = {"action": "organize_canvas", "reply": reply, "tasks": tasks}
+        if prompt_nodes:
+            out["prompt_nodes"] = prompt_nodes
+        if organize:
+            out["organize"] = organize
+        return out
+    if (action == "create_generation_node" or tasks or prompt_nodes) and (tasks or prompt_nodes):
+        out = {"action": "create_generation_node", "reply": reply, "tasks": tasks}
+        if prompt_nodes:
+            out["prompt_nodes"] = prompt_nodes
+        if organize:
+            out["organize"] = organize
+        return out
+    if organize:
+        return {"action": "organize_canvas", "reply": reply, "tasks": [], "organize": organize}
+    return {"action": "chat", "reply": reply, "tasks": []}
+
+
 def parse_smart_canvas_agent_plan(full_text: str, payload: SmartCanvasAgentRequest) -> Tuple[str, Dict[str, Any]]:
     raw = str(full_text or "")
-    valid_ids = {n.id for n in (payload.canvas_nodes or []) if n.id}
-    index_to_id = {}
-    for idx, n in enumerate(payload.canvas_nodes or [], 1):
-        index_to_id[n.index or idx] = n.id
-        index_to_id[idx] = n.id
+    valid_ids, normalize_fallback_source_ids = _build_smart_canvas_agent_id_resolver(payload)
 
     visible_text = raw
     plan_json_str = ""
@@ -20203,61 +20911,8 @@ def parse_smart_canvas_agent_plan(full_text: str, payload: SmartCanvasAgentReque
             except Exception:
                 parsed_obj = None
 
-    def normalize_source_ids(raw_ids, prompt_text=""):
-        out = []
-        for item in (raw_ids or []):
-            sid = str(item or "").strip()
-            if not sid:
-                continue
-            if sid in valid_ids and sid not in out:
-                out.append(sid)
-                continue
-            base_matches = [vid for vid in valid_ids if vid.split("#", 1)[0] == sid]
-            if len(base_matches) == 1 and base_matches[0] not in out:
-                out.append(base_matches[0])
-                continue
-            num_match = re.match(r"^(?:#|图|节点\s*)?(\d+)$", sid)
-            if num_match:
-                mapped = index_to_id.get(int(num_match.group(1)))
-                if mapped and mapped in valid_ids and mapped not in out:
-                    out.append(mapped)
-        if not out and prompt_text and valid_ids:
-            mentioned_nums = [int(m) for m in re.findall(r"图\s*([1-9]\d?)", prompt_text)]
-            for num in mentioned_nums:
-                mapped = index_to_id.get(num)
-                if mapped and mapped in valid_ids and mapped not in out:
-                    out.append(mapped)
-        return out
-
     if isinstance(parsed_obj, dict):
-        action = str(parsed_obj.get("action") or "").strip()
-        reply = str(parsed_obj.get("reply") or "").strip()
-        raw_tasks = parsed_obj.get("tasks")
-        if not isinstance(raw_tasks, list):
-            if parsed_obj.get("prompt"):
-                raw_tasks = [parsed_obj]
-            else:
-                raw_tasks = []
-        tasks = []
-        for t in raw_tasks[:4]:
-            if not isinstance(t, dict):
-                continue
-            prompt_val = _clean_agent_task_prompt(t.get("prompt") or "")
-            if not prompt_val:
-                continue
-            src_ids = normalize_source_ids(t.get("source_node_ids") or t.get("node_ids") or [], prompt_val)
-            aspect = str(t.get("aspect_ratio") or "").strip()
-            if aspect not in SMART_CANVAS_VALID_ASPECTS:
-                aspect = ""
-            tasks.append({
-                "title": str(t.get("title") or "").strip()[:60],
-                "source_node_ids": src_ids,
-                "prompt": prompt_val,
-                "aspect_ratio": aspect,
-            })
-        if action == "create_generation_node" and tasks:
-            return visible_text, {"action": "create_generation_node", "reply": reply, "tasks": tasks}
-        return visible_text, {"action": "chat", "reply": reply, "tasks": []}
+        return visible_text, normalize_smart_canvas_agent_plan_obj(parsed_obj, payload)
 
     # Fallback: if model forgot <agent_plan> but emitted 【最终可用提示词】 fenced block and user wanted generation
     user_msg = str(payload.message or "").strip()
@@ -20270,8 +20925,8 @@ def parse_smart_canvas_agent_plan(full_text: str, payload: SmartCanvasAgentReque
         section_match = re.search(r"【最终可用提示词】[\s\S]*?```[a-zA-Z0-9_-]*\s*\n([\s\S]+?)\n?```", visible_text)
         if section_match:
             extracted_prompt = section_match.group(1).strip()
-            priority_ids = [n.id for n in (payload.canvas_nodes or []) if (n.mentioned or n.selected) and n.id in valid_ids]
-            inferred_ids = normalize_source_ids(priority_ids, extracted_prompt)
+            priority_ids = [n.id for n in (payload.canvas_nodes or []) if (n.mentioned or n.selected or n.is_thread_focus) and n.id in valid_ids]
+            inferred_ids = normalize_fallback_source_ids(priority_ids, extracted_prompt)
             if not inferred_ids and len(payload.canvas_nodes or []) == 1:
                 inferred_ids = [payload.canvas_nodes[0].id]
             return visible_text, {
@@ -20394,8 +21049,10 @@ async def iter_smart_canvas_agent_reply(payload: SmartCanvasAgentRequest):
 
     full_parts: List[str] = []
     reasoning_parts: List[str] = []
+    tool_calls_acc: Dict[int, Dict[str, str]] = {}
     tag_filter = _AgentTagStreamFilter()
     announced_planning = False
+    use_native_tools = bool(getattr(payload, "enable_native_tools", False)) and not _is_apimart
 
     yield {"type": "status", "stage": "thinking", "message": "Agent 正在结合系统提示词分析节点…"}
     try:
@@ -20425,73 +21082,120 @@ async def iter_smart_canvas_agent_reply(payload: SmartCanvasAgentRequest):
                         if tail:
                             yield {"type": "delta", "delta": tail}
             else:
-                async with client.stream("POST", f"{chat_base}/chat/completions", headers=chat_hdrs, json=req_body) as response:
-                    if response.status_code >= 400:
-                        body = (await response.aread()).decode("utf-8", errors="replace")
-                        friendly = friendly_chat_error_detail(body, model, provider_cfg)
-                        raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
-                    if "text/event-stream" not in response.headers.get("content-type", "").lower():
-                        raw = json.loads(await response.aread())
-                        error = chat_response_error(raw)
-                        if error:
-                            raise HTTPException(status_code=502, detail=error)
-                        reasoning = reasoning_from_chat_response(raw)
-                        if reasoning:
-                            reasoning_parts.append(reasoning)
-                            yield {"type": "reasoning", "delta": reasoning}
-                        text = text_from_chat_response(raw)
-                        if text:
-                            full_parts.append(text)
-                            emit, entered_plan = tag_filter.push(text)
-                            if emit:
-                                yield {"type": "delta", "delta": emit}
-                            if not entered_plan:
-                                tail = tag_filter.flush()
-                                if tail:
-                                    yield {"type": "delta", "delta": tail}
-                    else:
-                        async for line in response.aiter_lines():
-                            if not line.startswith("data:"):
-                                continue
-                            data = line[5:].strip()
-                            if data == "[DONE]":
-                                break
-                            if not data:
-                                continue
-                            try:
-                                raw = json.loads(data)
-                            except json.JSONDecodeError:
-                                continue
+                attempts = [True, False] if use_native_tools else [False]
+                for attempt_idx, try_tools in enumerate(attempts):
+                    attempt_body = dict(req_body)
+                    if try_tools:
+                        attempt_body["tools"] = SMART_CANVAS_AGENT_TOOLS
+                        attempt_body["tool_choice"] = "auto"
+                    should_retry_without_tools = False
+                    async with client.stream("POST", f"{chat_base}/chat/completions", headers=chat_hdrs, json=attempt_body) as response:
+                        if response.status_code >= 400:
+                            body = (await response.aread()).decode("utf-8", errors="replace")
+                            if try_tools and response.status_code in {400, 404, 422, 501} and attempt_idx + 1 < len(attempts):
+                                LOG.info("smart_canvas_agent_native_tools_fallback status=%s model=%s", response.status_code, model)
+                                should_retry_without_tools = True
+                            else:
+                                friendly = friendly_chat_error_detail(body, model, provider_cfg)
+                                raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
+                        elif "text/event-stream" not in response.headers.get("content-type", "").lower():
+                            raw = json.loads(await response.aread())
                             error = chat_response_error(raw)
                             if error:
                                 raise HTTPException(status_code=502, detail=error)
-                            chunk = unwrap_apimart_response(raw)
-                            if not isinstance(chunk, dict):
-                                continue
-                            reasoning = reasoning_from_chat_response(chunk, streaming=True)
+                            reasoning = reasoning_from_chat_response(raw)
                             if reasoning:
                                 reasoning_parts.append(reasoning)
                                 yield {"type": "reasoning", "delta": reasoning}
-                            delta = text_delta_from_chat_chunk(chunk)
-                            if delta:
-                                full_parts.append(delta)
-                                emit, entered_plan = tag_filter.push(delta)
+                            for tc in ((raw.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []):
+                                fn = tc.get("function") or {}
+                                if fn.get("name") == "plan_canvas_operations":
+                                    tool_calls_acc[0] = {"name": fn["name"], "arguments": str(fn.get("arguments") or "")}
+                            text = text_from_chat_response(raw)
+                            if text:
+                                full_parts.append(text)
+                                emit, entered_plan = tag_filter.push(text)
                                 if emit:
                                     yield {"type": "delta", "delta": emit}
-                                if entered_plan and not announced_planning:
-                                    announced_planning = True
-                                    yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与生图节点配置…"}
-                        tail = tag_filter.flush()
-                        if tail:
-                            yield {"type": "delta", "delta": tail}
+                                if not entered_plan:
+                                    tail = tag_filter.flush()
+                                    if tail:
+                                        yield {"type": "delta", "delta": tail}
+                        else:
+                            async for line in response.aiter_lines():
+                                if not line.startswith("data:"):
+                                    continue
+                                data = line[5:].strip()
+                                if data == "[DONE]":
+                                    break
+                                if not data:
+                                    continue
+                                try:
+                                    raw = json.loads(data)
+                                except json.JSONDecodeError:
+                                    continue
+                                error = chat_response_error(raw)
+                                if error:
+                                    raise HTTPException(status_code=502, detail=error)
+                                chunk = unwrap_apimart_response(raw)
+                                if not isinstance(chunk, dict):
+                                    continue
+                                reasoning = reasoning_from_chat_response(chunk, streaming=True)
+                                if reasoning:
+                                    reasoning_parts.append(reasoning)
+                                    yield {"type": "reasoning", "delta": reasoning}
+                                choices = chunk.get("choices") or []
+                                if choices and isinstance(choices[0], dict):
+                                    delta_obj = choices[0].get("delta") or {}
+                                    for tc in (delta_obj.get("tool_calls") or []):
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        idx = int(tc.get("index") or 0)
+                                        acc = tool_calls_acc.setdefault(idx, {"name": "", "arguments": ""})
+                                        fn = tc.get("function") or {}
+                                        if fn.get("name"):
+                                            acc["name"] = str(fn["name"])
+                                        if fn.get("arguments"):
+                                            acc["arguments"] += str(fn["arguments"])
+                                            if not announced_planning:
+                                                announced_planning = True
+                                                yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与执行方案…"}
+                                delta = text_delta_from_chat_chunk(chunk)
+                                if delta:
+                                    full_parts.append(delta)
+                                    emit, entered_plan = tag_filter.push(delta)
+                                    if emit:
+                                        yield {"type": "delta", "delta": emit}
+                                    if entered_plan and not announced_planning:
+                                        announced_planning = True
+                                        yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与生图节点配置…"}
+                            tail = tag_filter.flush()
+                            if tail:
+                                yield {"type": "delta", "delta": tail}
+                    if not should_retry_without_tools:
+                        break
     except httpx.HTTPError as exc:
         log_net_error("智能画布 Agent 网络/TLS错误", exc)
         raise HTTPException(status_code=502, detail=f"请求上游接口失败：{exc}") from exc
 
+    tool_plan = None
+    for _, tc in sorted(tool_calls_acc.items()):
+        if tc.get("name") == "plan_canvas_operations" and tc.get("arguments"):
+            try:
+                parsed_tool_obj = json.loads(tc["arguments"])
+                tool_plan = normalize_smart_canvas_agent_plan_obj(parsed_tool_obj, payload)
+                break
+            except Exception:
+                tool_plan = None
+
     full_raw_text = "".join(full_parts).strip()
-    if not full_raw_text:
+    if not full_raw_text and not tool_plan:
         raise HTTPException(status_code=502, detail="模型返回了空回复，请检查当前对话模型是否可用。")
-    visible_text, plan = parse_smart_canvas_agent_plan(full_raw_text, payload)
+    if tool_plan:
+        visible_text = full_raw_text
+        plan = tool_plan
+    else:
+        visible_text, plan = parse_smart_canvas_agent_plan(full_raw_text, payload)
     if not visible_text and plan.get("reply"):
         visible_text = plan["reply"]
         yield {"type": "delta", "delta": visible_text}
@@ -20502,6 +21206,109 @@ async def iter_smart_canvas_agent_reply(payload: SmartCanvasAgentRequest):
         "model": model,
         "plan": plan,
         "reasoning": "".join(reasoning_parts).strip(),
+    }
+
+
+@app.get("/api/smart-canvas/agent/threads")
+async def get_smart_canvas_agent_threads(canvas_id: str = ""):
+    if not canvas_id:
+        return {"canvas_id": "", "active_thread_id": "", "threads": [], "updated_at": 0}
+    return await asyncio.to_thread(storage_db.get_agent_threads, _studio_db_path(), canvas_id)
+
+
+@app.put("/api/smart-canvas/agent/threads/{canvas_id}")
+async def save_smart_canvas_agent_threads(canvas_id: str, payload: SmartCanvasAgentThreadsPayload):
+    return await asyncio.to_thread(
+        storage_db.save_agent_threads,
+        _studio_db_path(),
+        canvas_id,
+        payload.active_thread_id,
+        payload.threads,
+    )
+
+
+@app.post("/api/smart-canvas/agent/critique")
+async def critique_smart_canvas_generation(payload: SmartCanvasCritiqueRequest):
+    target_url = str(payload.target_image_url or "").strip()
+    if not target_url:
+        raise HTTPException(status_code=400, detail="缺少生成结果图片链接")
+
+    content_parts: List[Dict[str, Any]] = []
+    ref_urls = [u.strip() for u in (payload.reference_image_urls or []) if isinstance(u, str) and u.strip()][:4]
+    if ref_urls:
+        content_parts.append({"type": "text", "text": f"以下是原始参考图（共 {len(ref_urls)} 张）："})
+        for idx, u in enumerate(ref_urls, 1):
+            encoded = await asyncio.to_thread(vision_image_urls_for_reference, u, 1024, 1)
+            for data_u in encoded:
+                content_parts.append({"type": "text", "text": f"参考图 {idx}："})
+                content_parts.append({"type": "image_url", "image_url": {"url": data_u}})
+
+    content_parts.append({"type": "text", "text": "以下是本次生成的目标结果图，请重点检查主体一致性、包装文字/Logo 还原、光影融合和畸变问题："})
+    target_encoded = await asyncio.to_thread(vision_image_urls_for_reference, target_url, 1024, 1)
+    for data_u in target_encoded:
+        content_parts.append({"type": "image_url", "image_url": {"url": data_u}})
+
+    content_parts.append({
+        "type": "text",
+        "text": (
+            f"本次生成所使用的提示词为：\n{str(payload.prompt or '').strip()[:2000]}\n\n"
+            "请以 JSON 格式输出质检报告（不要包含多余解释）：\n"
+            '{"score": 0到100整数, "passed": true或false, "summary": "简明总评(1-2句话)", '
+            '"issues": ["具体缺陷1", "具体缺陷2"], '
+            '"refined_prompt": "针对缺陷修正后的完整生图提示词(显式保留 图片 1 / 图片 2 指代)", '
+            '"aspect_ratio": ""}'
+        ),
+    })
+
+    chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
+    provider_cfg = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
+    req_body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "你是严谨的商业视觉总监，负责审核 AI 生图结果并给出可直接执行的修正提示词。只返回合法 JSON。"},
+            {"role": "user", "content": content_parts},
+        ],
+        "stream": False,
+    }
+    try:
+        async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(provider_cfg)) as client:
+            resp = await client.post(f"{chat_base}/chat/completions", headers=chat_hdrs, json=req_body)
+            if resp.status_code >= 400:
+                friendly = friendly_chat_error_detail(resp.text or "", model, provider_cfg)
+                raise HTTPException(status_code=resp.status_code, detail=friendly or f"质检请求失败：{resp.text[:600]}")
+            raw = resp.json()
+            text = text_from_chat_response(raw) or ""
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"质检网络请求失败：{exc}") from exc
+
+    parsed = None
+    brace = re.search(r"\{[\s\S]*\}", _clean_agent_task_prompt(text))
+    if brace:
+        try:
+            parsed = json.loads(brace.group(0))
+        except Exception:
+            parsed = None
+    if not isinstance(parsed, dict):
+        parsed = {
+            "score": 78,
+            "passed": True,
+            "summary": text[:300] or "已完成视觉分析",
+            "issues": [],
+            "refined_prompt": str(payload.prompt or "").strip(),
+            "aspect_ratio": "",
+        }
+    score = max(0, min(100, int(parsed.get("score") or 0))) if str(parsed.get("score") or "").lstrip("-").isdigit() else 78
+    aspect = str(parsed.get("aspect_ratio") or "").strip()
+    if aspect not in SMART_CANVAS_VALID_ASPECTS:
+        aspect = ""
+    return {
+        "score": score,
+        "passed": bool(parsed.get("passed", score >= 80)),
+        "summary": str(parsed.get("summary") or "").strip(),
+        "issues": [str(x).strip() for x in (parsed.get("issues") or []) if str(x).strip()][:6],
+        "refined_prompt": _clean_agent_task_prompt(parsed.get("refined_prompt") or payload.prompt or ""),
+        "aspect_ratio": aspect,
+        "model": model,
     }
 
 
@@ -21374,6 +22181,440 @@ async def update_canvas(canvas_id: str, payload: CanvasSaveRequest, compact: int
         return {"canvas": {"id": canvas.get("id") or canvas_id, "updated_at": updated_at}}
     return {"canvas": canvas}
 
+
+@app.patch("/api/canvases/{canvas_id}")
+async def patch_canvas(canvas_id: str, payload: CanvasPatchRequest, compact: int = 1):
+    canvas = await asyncio.to_thread(load_canvas, canvas_id)
+    current_updated_at = int(canvas.get("updated_at") or 0)
+    if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
+        raise HTTPException(status_code=409, detail={
+            "message": "画布已被其他页面更新，已拒绝旧版本覆盖。",
+            "canvas": canvas,
+            "updated_at": current_updated_at,
+        })
+    if payload.title is not None:
+        canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
+    if payload.icon is not None:
+        canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
+    canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
+
+    existing_nodes = list(canvas.get("nodes") or [])
+    node_by_id: Dict[str, Dict[str, Any]] = {}
+    ordered_ids: List[str] = []
+    for item in existing_nodes:
+        if isinstance(item, dict) and item.get("id"):
+            nid = str(item["id"])
+            node_by_id[nid] = item
+            ordered_ids.append(nid)
+
+    if payload.delete_node_ids:
+        delete_set = {str(nid) for nid in payload.delete_node_ids if nid}
+        for nid in delete_set:
+            node_by_id.pop(nid, None)
+        ordered_ids = [nid for nid in ordered_ids if nid not in delete_set]
+
+    if payload.upsert_nodes:
+        for item in payload.upsert_nodes:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            nid = str(item["id"])
+            if nid not in node_by_id:
+                ordered_ids.append(nid)
+            node_by_id[nid] = item
+
+    if payload.node_order is not None:
+        seen_order = set()
+        reordered: List[str] = []
+        for raw_id in payload.node_order:
+            nid = str(raw_id or "")
+            if nid in node_by_id and nid not in seen_order:
+                reordered.append(nid)
+                seen_order.add(nid)
+        for nid in ordered_ids:
+            if nid in node_by_id and nid not in seen_order:
+                reordered.append(nid)
+                seen_order.add(nid)
+        ordered_ids = reordered
+
+    canvas["nodes"] = [node_by_id[nid] for nid in ordered_ids if nid in node_by_id]
+
+    if payload.connections is not None:
+        canvas["connections"] = payload.connections
+    if payload.viewport is not None and canvas["kind"] == "smart":
+        canvas["viewport"] = payload.viewport
+    if payload.settings is not None:
+        canvas["settings"] = payload.settings or {}
+    if payload.logs is not None:
+        canvas["logs"] = payload.logs[-500:]
+    elif payload.append_logs:
+        merged_logs = list(canvas.get("logs") or [])
+        seen_log_ids = {str(item.get("id")) for item in merged_logs if isinstance(item, dict) and item.get("id")}
+        for item in payload.append_logs:
+            if isinstance(item, dict) and item.get("id") and str(item.get("id")) in seen_log_ids:
+                continue
+            merged_logs.append(item)
+        canvas["logs"] = merged_logs[-500:]
+
+    await asyncio.to_thread(save_canvas, canvas)
+    updated_at = int(canvas.get("updated_at") or now_ms())
+    await manager.broadcast_canvas_updated(canvas_id, updated_at, payload.client_id)
+    if compact:
+        return {"canvas": {"id": canvas.get("id") or canvas_id, "updated_at": updated_at}, "patched": True}
+    return {"canvas": canvas, "patched": True}
+
+
+def collect_local_media_urls(value: Any) -> List[str]:
+    urls: List[str] = []
+    seen: set = set()
+
+    def _walk(item: Any):
+        if isinstance(item, str):
+            text = item.strip()
+            if text.startswith(("/assets/", "/output/", "/api/storage-files/")) and text not in seen:
+                seen.add(text)
+                urls.append(text)
+            return
+        if isinstance(item, list):
+            for child in item:
+                _walk(child)
+            return
+        if isinstance(item, dict):
+            for child in item.values():
+                _walk(child)
+
+    _walk(value)
+    return urls
+
+
+def generated_media_path_from_url(url: str) -> Optional[str]:
+    text = str(url or "").strip()
+    if not text:
+        return None
+    clean = urllib.parse.unquote(text.split("?", 1)[0]).replace("\\", "/")
+    if clean.startswith("/assets/input/") or clean.startswith("/api/storage-files/upload/"):
+        return None
+    if clean.startswith("/output/"):
+        rel = clean[len("/output/"):].lstrip("/")
+        if not rel:
+            return None
+        for root in (OUTPUT_DIR, OUTPUT_OUTPUT_DIR):
+            root_real = os.path.realpath(root)
+            candidate = os.path.realpath(os.path.join(root_real, rel))
+            if os.path.commonpath([root_real, candidate]) == root_real and os.path.isfile(candidate):
+                return candidate
+        return None
+    if clean.startswith("/assets/output/"):
+        rel = clean[len("/assets/output/"):].lstrip("/")
+        if not rel:
+            return None
+        root_real = os.path.realpath(OUTPUT_OUTPUT_DIR)
+        candidate = os.path.realpath(os.path.join(root_real, rel))
+        if os.path.commonpath([root_real, candidate]) == root_real and os.path.isfile(candidate):
+            return candidate
+        return None
+    if clean.startswith("/api/storage-files/generated/"):
+        rel = clean[len("/api/storage-files/generated/"):].lstrip("/")
+        if not rel:
+            return None
+        root_real = os.path.realpath(OUTPUT_OUTPUT_DIR)
+        candidate = os.path.realpath(os.path.join(root_real, rel))
+        if os.path.commonpath([root_real, candidate]) == root_real and os.path.isfile(candidate):
+            return candidate
+        return None
+    return None
+
+
+def _collect_all_referenced_media_paths(
+    exclude_canvas_id: str = "",
+    extra_canvases: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[set, bool]:
+    """Scan all canvases and asset_library for referenced generated media paths.
+    Returns (referenced_abs_paths, has_unreadable_json).
+    """
+    referenced: set = set()
+    has_unreadable = False
+
+    if os.path.isdir(CANVAS_DIR):
+        for fn in os.listdir(CANVAS_DIR):
+            if not fn.endswith(".json"):
+                continue
+            cid = fn[:-5]
+            if exclude_canvas_id and cid == exclude_canvas_id:
+                continue
+            path = os.path.join(CANVAS_DIR, fn)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                has_unreadable = True
+                continue
+            for u in collect_local_media_urls(data):
+                resolved = generated_media_path_from_url(u)
+                if resolved:
+                    referenced.add(resolved)
+
+    if extra_canvases:
+        for data in extra_canvases.values():
+            for u in collect_local_media_urls(data):
+                resolved = generated_media_path_from_url(u)
+                if resolved:
+                    referenced.add(resolved)
+
+    try:
+        lib = load_asset_library()
+        for u in collect_local_media_urls(lib):
+            resolved = generated_media_path_from_url(u)
+            if resolved:
+                referenced.add(resolved)
+    except Exception:
+        pass
+
+    return referenced, has_unreadable
+
+
+def _remove_previews_for_path(abs_path: str) -> int:
+    removed = 0
+    if not os.path.isdir(MEDIA_PREVIEW_DIR):
+        return 0
+    try:
+        if os.path.exists(abs_path):
+            stat = os.stat(abs_path)
+            candidates = {os.path.abspath(abs_path), os.path.realpath(abs_path)}
+            if abs_path.startswith("/private/var/"):
+                candidates.add(abs_path[len("/private"):])
+            for cand in candidates:
+                for width in (64, 128, 256, 384, 512, 768, 1024, 1536, 2048):
+                    key = hashlib.sha1(
+                        f"{cand}|{stat.st_mtime_ns}|{stat.st_size}|{width}".encode("utf-8", "ignore")
+                    ).hexdigest()
+                    for ext in (".webp", ".png"):
+                        p = os.path.join(MEDIA_PREVIEW_DIR, f"{key}{ext}")
+                        if os.path.isfile(p):
+                            os.remove(p)
+                            removed += 1
+    except Exception:
+        pass
+    return removed
+
+
+def _prune_history_urls(removed_urls: set) -> int:
+    if not removed_urls or not os.path.exists(HISTORY_FILE):
+        return 0
+    removed_paths = {generated_media_path_from_url(u) for u in removed_urls}
+    removed_paths.discard(None)
+    with HISTORY_LOCK:
+        items = list(_read_history_unlocked(HISTORY_FILE))
+        if not items:
+            return 0
+        kept = []
+        pruned = 0
+        for item in items:
+            item_urls = set(collect_local_media_urls(item))
+            item_paths = {generated_media_path_from_url(u) for u in item_urls}
+            item_paths.discard(None)
+            if (item_urls & removed_urls) or (item_paths & removed_paths):
+                pruned += 1
+                continue
+            kept.append(item)
+        if pruned:
+            _HISTORY_MEM_CACHE["path"] = HISTORY_FILE
+            _HISTORY_MEM_CACHE["items"] = kept
+            _write_history_file_atomic(HISTORY_FILE, kept)
+        return pruned
+
+
+@app.post("/api/canvases/{canvas_id}/logs/delete")
+async def delete_canvas_log(canvas_id: str, payload: DeleteCanvasLogRequest):
+    canvas = await asyncio.to_thread(load_canvas, canvas_id)
+    current_updated_at = int(canvas.get("updated_at") or 0)
+    if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
+        raise HTTPException(status_code=409, detail={
+            "message": "画布已被其他页面更新，已拒绝旧版本日志删除。",
+            "canvas": canvas,
+            "updated_at": current_updated_at,
+        })
+
+    logs = list(canvas.get("logs") or [])
+    target_id = str(payload.log_id or "").strip()
+    target_logs = [entry for entry in logs if isinstance(entry, dict) and str(entry.get("id") or "") == target_id]
+    if not target_logs:
+        raise HTTPException(status_code=404, detail="未找到指定生成日志")
+
+    remaining_logs = [entry for entry in logs if not (isinstance(entry, dict) and str(entry.get("id") or "") == target_id)]
+    canvas["logs"] = remaining_logs
+
+    candidate_urls = collect_local_media_urls(target_logs)
+    candidate_paths_by_url: Dict[str, str] = {}
+    for u in candidate_urls:
+        p = generated_media_path_from_url(u)
+        if p:
+            candidate_paths_by_url[u] = p
+    target_paths = set(candidate_paths_by_url.values())
+
+    reset_node_ids: List[str] = []
+    if payload.reset_referencing_nodes and target_paths:
+        for node in canvas.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            node_changed = False
+            # Classic generator node
+            if isinstance(node.get("generatedOutputs"), list):
+                kept_gen = [
+                    u for u in node["generatedOutputs"]
+                    if generated_media_path_from_url(canvas_asset_url_value(u)) not in target_paths
+                ]
+                if len(kept_gen) != len(node["generatedOutputs"]):
+                    node["generatedOutputs"] = kept_gen
+                    node_changed = True
+            # Classic output node
+            if node.get("type") == "output":
+                if isinstance(node.get("images"), list):
+                    kept_imgs = [
+                        img for img in node["images"]
+                        if generated_media_path_from_url(canvas_asset_url_value(img)) not in target_paths
+                    ]
+                    if len(kept_imgs) != len(node["images"]):
+                        node["images"] = kept_imgs
+                        node_changed = True
+                if isinstance(node.get("_pending"), list):
+                    kept_pend = [
+                        img for img in node["_pending"]
+                        if generated_media_path_from_url(canvas_asset_url_value(img)) not in target_paths
+                    ]
+                    if len(kept_pend) != len(node["_pending"]):
+                        node["_pending"] = kept_pend
+                        node_changed = True
+                if isinstance(node.get("imageComparisons"), dict):
+                    cleaned_cmp = {
+                        k: v for k, v in node["imageComparisons"].items()
+                        if generated_media_path_from_url(canvas_asset_url_value(v)) not in target_paths
+                    }
+                    if len(cleaned_cmp) != len(node["imageComparisons"]):
+                        node["imageComparisons"] = cleaned_cmp
+                        node_changed = True
+            # Smart image node
+            elif isinstance(node.get("images"), list):
+                has_generated_target = any(
+                    isinstance(img, dict)
+                    and not img.get("loopInputPreview")
+                    and generated_media_path_from_url(canvas_asset_url_value(img)) in target_paths
+                    for img in node["images"]
+                ) or any(
+                    isinstance(img, str) and generated_media_path_from_url(img) in target_paths
+                    for img in node["images"]
+                )
+                if has_generated_target:
+                    kept_images = []
+                    for img in node["images"]:
+                        if isinstance(img, dict) and img.get("loopInputPreview"):
+                            kept_images.append(img)
+                            continue
+                        if isinstance(img, dict) and img.get("generatedResult"):
+                            p = generated_media_path_from_url(canvas_asset_url_value(img))
+                            if p:
+                                target_paths.add(p)
+                            node_changed = True
+                            continue
+                        p = generated_media_path_from_url(canvas_asset_url_value(img))
+                        if p in target_paths:
+                            node_changed = True
+                            continue
+                        kept_images.append(img)
+                    node["images"] = kept_images
+                    node["pending"] = 0
+                    node["running"] = False
+                    node.pop("runFinishedAt", None)
+                    node.pop("runElapsedMs", None)
+            if node_changed and node.get("id"):
+                reset_node_ids.append(str(node["id"]))
+
+    removed_files: List[str] = []
+    skipped_referenced: List[str] = []
+    removed_previews = 0
+
+    if payload.delete_unreferenced_media and target_paths:
+        other_refs, has_unreadable = await asyncio.to_thread(
+            _collect_all_referenced_media_paths,
+            canvas_id,
+            {canvas_id: canvas},
+        )
+        # Also check remaining URLs inside the current canvas itself
+        current_canvas_refs = {
+            generated_media_path_from_url(u) for u in collect_local_media_urls(canvas)
+        }
+        current_canvas_refs.discard(None)
+        all_refs = other_refs | current_canvas_refs
+
+        removed_url_set: set = set()
+        for p in sorted(target_paths):
+            if has_unreadable or p in all_refs:
+                skipped_referenced.append(os.path.basename(p))
+                continue
+            removed_previews += _remove_previews_for_path(p)
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed_files.append(os.path.basename(p))
+                    for u, mp in candidate_paths_by_url.items():
+                        if mp == p:
+                            removed_url_set.add(u)
+            except OSError:
+                skipped_referenced.append(os.path.basename(p))
+        if removed_url_set:
+            await asyncio.to_thread(_prune_history_urls, removed_url_set)
+
+    await asyncio.to_thread(save_canvas, canvas)
+    updated_at = int(canvas.get("updated_at") or now_ms())
+    await manager.broadcast_canvas_updated(canvas_id, updated_at, payload.client_id)
+    return {
+        "canvas": canvas,
+        "removed_files": removed_files,
+        "skipped_referenced": skipped_referenced,
+        "removed_previews": removed_previews,
+        "reset_node_ids": reset_node_ids,
+    }
+
+
+@app.post("/api/storage/gc-orphans")
+async def gc_storage_orphans(payload: StorageGcOrphansRequest = StorageGcOrphansRequest()):
+    referenced, has_unreadable = await asyncio.to_thread(_collect_all_referenced_media_paths)
+    if has_unreadable and not payload.dry_run:
+        raise HTTPException(status_code=409, detail="检测到有画布文件正在写入或无法解析，已取消清理以保护媒体安全")
+    orphan_files: List[Dict[str, Any]] = []
+    reclaimed_bytes = 0
+    removed_previews = 0
+
+    for root in (OUTPUT_OUTPUT_DIR, OUTPUT_DIR):
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _, filenames in os.walk(root):
+            for fn in filenames:
+                abs_path = os.path.realpath(os.path.join(dirpath, fn))
+                if abs_path in referenced:
+                    continue
+                try:
+                    sz = os.path.getsize(abs_path)
+                except OSError:
+                    sz = 0
+                orphan_files.append({"path": abs_path, "name": fn, "bytes": sz})
+                reclaimed_bytes += sz
+                if not payload.dry_run:
+                    if payload.include_previews:
+                        removed_previews += _remove_previews_for_path(abs_path)
+                    try:
+                        os.remove(abs_path)
+                    except OSError:
+                        pass
+
+    return {
+        "dry_run": bool(payload.dry_run),
+        "has_unreadable_canvas": has_unreadable,
+        "orphan_count": len(orphan_files),
+        "reclaimed_bytes": reclaimed_bytes,
+        "removed_previews": removed_previews,
+        "sample_files": [item["name"] for item in orphan_files[:50]],
+    }
+
 @app.delete("/api/canvases/{canvas_id}")
 async def delete_canvas(canvas_id: str):
     canvas = load_canvas_any(canvas_id)
@@ -21395,6 +22636,10 @@ async def purge_canvas(canvas_id: str):
     path = canvas_path(canvas_id)
     if os.path.exists(path):
         os.remove(path)
+    try:
+        storage_db.delete_canvas_meta(_studio_db_path(), canvas_id)
+    except Exception:
+        pass
     return {"ok": True}
 
 # --- GPT 对话 ---

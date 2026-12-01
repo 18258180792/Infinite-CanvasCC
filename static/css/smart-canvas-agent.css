@@ -1536,9 +1536,24 @@ html body.sa-panel-docked-open .workflow-transfer-panel {
     color: #0284c7;
 }
 
+.sa-created-line.is-queued {
+    border-color: rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.09);
+    color: #b45309;
+}
+
+.sa-status-dot.is-queued {
+    background: #f59e0b;
+}
+
 html.theme-dark .sa-created-line.is-generating,
 html.studio-theme-dark .sa-created-line.is-generating {
     color: #bae6fd;
+}
+
+html.theme-dark .sa-created-line.is-queued,
+html.studio-theme-dark .sa-created-line.is-queued {
+    color: #fde68a;
 }
 
 .sa-created-line.is-done {
@@ -1595,6 +1610,66 @@ html.studio-theme-dark .sa-created-line.is-done {
 
 .sa-created-rerun:hover {
     opacity: 0.88;
+}
+
+.sa-created-critique {
+    margin-left: 4px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--sa-border-strong);
+    background: var(--sa-surface);
+    color: var(--sa-text);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.sa-created-critique:hover {
+    border-color: var(--sa-accent, #3b82f6);
+}
+
+.sa-critique-card {
+    margin-top: 4px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--sa-border-strong);
+    background: var(--sa-surface);
+    font-size: 11.5px;
+    line-height: 1.45;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.sa-critique-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.sa-critique-score {
+    font-weight: 700;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+}
+
+.sa-critique-score.pass {
+    background: rgba(16, 185, 129, 0.14);
+    color: #10b981;
+}
+
+.sa-critique-score.warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: #f59e0b;
+}
+
+.sa-critique-issues {
+    margin: 0;
+    padding-left: 16px;
+    opacity: 0.86;
 }
 
 /* --- Preset Capsules Section inside System Prompt Drawer --- */
