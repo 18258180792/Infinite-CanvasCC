@@ -16,14 +16,14 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.01.1.1794902612"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.12.01.1.1794902611"></script>
-    <script src="/static/js/theme.js?v=2026.12.01.1.1795234217"></script>
-    <script src="/static/js/i18n.js?v=2026.12.01.1.1794902556"></script>
-    <script src="/static/js/image-preview.js?v=2026.12.01.1.1794902564"></script>
-    <script src="/static/js/history-bulk-manager.js?v=2026.12.01.1.1794902553"></script>
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.01.2.1794902612"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.12.01.2.1794902611"></script>
+    <script src="/static/js/theme.js?v=2026.12.01.2.1795234217"></script>
+    <script src="/static/js/i18n.js?v=2026.12.01.2.1794902556"></script>
+    <script src="/static/js/image-preview.js?v=2026.12.01.2.1794902564"></script>
+    <script src="/static/js/history-bulk-manager.js?v=2026.12.01.2.1794902553"></script>
     <style>
-        @import url('/static/vendor/css/fonts.css?v=2026.12.01.1.1794902588');
+        @import url('/static/vendor/css/fonts.css?v=2026.12.01.2.1794902588');
         :root { --accent:#111827; --bg:#f9fafb; --card:#fff; --easing:cubic-bezier(0.4,0,0.2,1); }
         body { background:var(--bg); font-family:'Inter',-apple-system,sans-serif; color:var(--accent); -webkit-font-smoothing:antialiased; }
         .container-box { max-width:1280px; margin:0 auto; padding:0 40px; margin-top:50px; }
@@ -81,7 +81,7 @@
         .gallery-lightbox { background:rgba(255,255,255,.99); backdrop-filter:blur(22px) saturate(1.05); }
         @keyframes fadeIn { from{opacity:0} to{opacity:1} }
     </style>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.01.1.1795232862">
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.01.2.1795232862">
     <style>
         html:not(.studio-theme-dark) body:not(.studio-theme-dark) #lightbox.gallery-lightbox {
             background: rgba(255,255,255,.99) !important;
@@ -89,7 +89,7 @@
             -webkit-backdrop-filter: blur(22px) saturate(1.05) !important;
         }
     </style>
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.01.1.1795276495">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.01.2.1795276495">
 </head>
 <body>
     <div class="container-box min-h-screen flex flex-col">
@@ -304,59 +304,68 @@
                 ['1024x1024', '1k'],
                 ['1536x1536', '1.5k'],
                 ['2048x2048', '2k'],
+                ['2496x2496', '3k'],
                 ['2880x2880', '4k']
             ],
             portrait: [
                 ['1024x1536', '1k'],
                 ['1152x1728', '1.5k'],
                 ['1360x2048', '2k'],
+                ['2032x3040', '3k'],
                 ['2352x3520', '4k']
             ],
             portrait43: [
                 ['1008x1344', '1k'],
                 ['1296x1728', '1.5k'],
                 ['1536x2048', '2k'],
+                ['2160x2880', '3k'],
                 ['2448x3264', '4k']
             ],
             landscape43: [
                 ['1344x1008', '1k'],
                 ['1728x1296', '1.5k'],
                 ['2048x1536', '2k'],
+                ['2880x2160', '3k'],
                 ['3264x2448', '4k']
             ],
             landscape: [
                 ['1536x1024', '1k'],
                 ['1728x1152', '1.5k'],
                 ['2048x1360', '2k'],
+                ['3040x2032', '3k'],
                 ['3520x2352', '4k']
             ],
             story: [
                 ['720x1280', '1k'],
                 ['960x1712', '1.5k'],
                 ['1152x2048', '2k'],
+                ['1616x2880', '3k'],
                 ['2160x3840', '4k']
             ],
             wide: [
                 ['1280x720', '1k'],
                 ['1712x960', '1.5k'],
                 ['2048x1152', '2k'],
+                ['2880x1616', '3k'],
                 ['3840x2160', '4k']
             ],
             cinema: [
                 ['1344x576', '1k'],
                 ['1792x768', '1.5k'],
                 ['2240x960', '2k'],
+                ['2880x1232', '3k'],
                 ['3840x1648', '4k']
             ],
             tall: [
                 ['576x1344', '1k'],
                 ['768x1792', '1.5k'],
                 ['960x2240', '2k'],
+                ['1232x2880', '3k'],
                 ['1648x3840', '4k']
             ]
         };
-        const RES_LONG_SIDE = { '1k': 1536, '1.5k': 1792, '2k': 2048, '4k': 3840 };
-        const RES_PIXEL_LIMIT = { '1k': 1572864, '1.5k': 2621440, '2k': 4194304, '4k': 8294400 };
+        const RES_LONG_SIDE = { '1k': 1536, '1.5k': 1792, '2k': 2048, '3k': 2880, '4k': 3840 };
+        const RES_PIXEL_LIMIT = { '1k': 1572864, '1.5k': 2621440, '2k': 4194304, '3k': 6220800, '4k': 8294400 };
 
         function uniqueModels(list){
             const seen = new Set();
@@ -444,9 +453,13 @@
             else if(proto === 'apimart') endpointTag = 'APIMart /v1/images/generations';
             else if(isGpt2 || isGpt1 || isDalle2) endpointTag = '文生图 /generations · 改图 /edits';
 
+            const isExtendedGptQuality = isGpt2 && /(sunburst|flare|vip)/i.test(ml);
+            const isSoonStudioGpt26Ratio = isSoonStudio && ml === 'gpt-image-2.6';
             const maxRefs = isPureT2I ? 0 : (isSingleRef ? 1 : (reqMode === 'openai-video-proxy' ? 6 : MAX_REFERENCE_SLOTS));
             let qualityMode = 'none';
             if(isDalle3) qualityMode = 'dalle3';
+            else if(isExtendedGptQuality) qualityMode = 'gpt-extended';
+            else if(isSoonStudioGpt26Ratio) qualityMode = 'none';
             else if((proto === 'api' || proto === 'apimart') && !isDalle2 && !isChatImage && !(isSoonStudio && isSeedream) && reqMode !== 'grsai' && reqMode !== 'openai-json' && reqMode !== 'openai-video-proxy') {
                 qualityMode = 'gpt';
             }
@@ -457,8 +470,13 @@
                 resolutions = ['1k', '1.5k', '2k'];
                 defaultRes = '2k';
             } else if(isSoonStudio && isSeedream){
-                resolutions = ml.includes('4k') || ml.includes('v5.5') ? ['1k', '2k', '4k'] : ['1k', '2k'];
+                if(ml.includes('v5.5')) resolutions = ['1k', '1.5k', '2k', '3k', '4k'];
+                else if(ml.includes('4k')) resolutions = ['1k', '2k', '4k'];
+                else resolutions = ['1k', '2k'];
                 defaultRes = '2k';
+            } else if(isSoonStudioGpt26Ratio){
+                resolutions = ['auto', '1k'];
+                defaultRes = '1k';
             } else if(proto === 'volcengine' && isSeedream){
                 resolutions = ['2k', '4k', 'custom'];
                 defaultRes = '2k';
@@ -562,6 +580,16 @@
                             `<option value="standard">${escapeHtml(uiText('标准 Standard', 'Standard'))}</option>`,
                             `<option value="hd">${escapeHtml(uiText('高清 HD', 'HD'))}</option>`
                         ].join('');
+                    } else if(profile.qualityMode === 'gpt-extended'){
+                        if(!['auto', 'low', 'medium', 'high', 'xhigh', 'max'].includes(quality)) quality = 'auto';
+                        qs.innerHTML = [
+                            `<option value="auto">${escapeHtml(tr('online.qualityAuto'))}</option>`,
+                            `<option value="low">${escapeHtml(tr('online.qualityLow'))}</option>`,
+                            `<option value="medium">${escapeHtml(tr('online.qualityMedium'))}</option>`,
+                            `<option value="high">${escapeHtml(tr('online.qualityHigh'))}</option>`,
+                            `<option value="xhigh">${escapeHtml(uiText('极高 (xHigh)', 'xHigh'))}</option>`,
+                            `<option value="max">${escapeHtml(uiText('最高 (Max)', 'Max'))}</option>`
+                        ].join('');
                     } else {
                         if(!['auto', 'low', 'medium', 'high'].includes(quality)) quality = 'auto';
                         qs.innerHTML = [
@@ -598,6 +626,7 @@
                     '1k': '1K',
                     '1.5k': '1.5K',
                     '2k': '2K',
+                    '3k': '3K',
                     '4k': '4K',
                     custom: tr('online.customSize'),
                 };

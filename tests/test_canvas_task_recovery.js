@@ -5,7 +5,6 @@ const vm = require('node:vm');
 const {test} = require('node:test');
 
 const smartSrc = fs.readFileSync(path.join(__dirname, '../static/js/smart-canvas.js'), 'utf8');
-const canvasSrc = fs.readFileSync(path.join(__dirname, '../static/js/canvas.js'), 'utf8');
 
 function extractDecl(src, kindAndName){
     const start = src.indexOf(kindAndName);
@@ -179,33 +178,4 @@ test('nodeBodyHtml renders accepted task id pill while running and recovery stri
     assert.ok(partialHtml.includes('data-image-task-query="n-partial"'));
     assert.ok(partialHtml.includes('data-task-id="local-fail"'));
     assert.ok(partialHtml.includes('data-copy-task-id="upstream-recover-99"'));
-});
-
-test('canvas.js failCanvasImageTask preserves recoverable pending slot via pre-bound pending.recoverTaskId', () => {
-    const pending = {
-        id: 'p-1',
-        canvasTaskId: 'canvas_img_1',
-        canvasTaskType: 'online-image',
-        providerId: 'soonstudio',
-        recoverTaskId: 'soon-prebound-555',
-        startedAt: 100,
-        run: {node: {id: 'gen-1'}},
-    };
-    const out = {id: 'out-1', type: 'output', _pending: [pending]};
-    const gen = {id: 'gen-1'};
-    const ctx = vm.createContext({
-        nodes: [out, gen],
-        nowMs: () => 500,
-        tr: k => k,
-        addGenerationLog: () => {},
-        refreshRunNodes: () => {},
-        scheduleSave: () => {},
-    });
-    for(const decl of ['function findPendingTask(', 'function extractUpstreamTaskId(', 'function providerIdForPending(', 'function failCanvasImageTask(']){
-        vm.runInContext(extractDecl(canvasSrc, decl), ctx);
-    }
-    ctx.failCanvasImageTask('canvas_img_1', '后端已重启，任务状态已丢失', {});
-    assert.equal(out._pending.length, 1);
-    assert.equal(out._pending[0].failed, true);
-    assert.equal(out._pending[0].recoverTaskId, 'soon-prebound-555');
 });

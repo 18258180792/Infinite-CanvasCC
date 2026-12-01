@@ -1,22 +1,18 @@
 {
-  "version": "2026.12.01.1",
-  "updated_at": "2026-12-01T14:40:00+08:00",
+  "version": "2026.12.01.2",
+  "updated_at": "2026-12-01T17:18:00+08:00",
   "items": [
     {
       "type": "feature",
-      "text": "智能画布 Agent 升级 step_id 真·多步拓扑级联执行（下游节点自动排队等待前序步骤产出图片后再刷新行内 @图片 引用接力生图）、多轮追问焦点工作记忆（自动衔接上一轮焦点节点与最初高清参考源防失真），以及全画布轻量语义地图与全图批量多分组/重命名/定稿标星/定位选中能力。"
-    },
-    {
-      "type": "feature",
-      "text": "图布局引擎升级从左往右「源 -> R1 -> R2」横向分镜故事板排版、紧凑 4 列子矩阵落位、外层创作泳道标识与选中节点全链路上下游血统高亮，配套对齐与等距分布工具栏。"
+      "text": "Grsai 原生生图接口升级为 replyType=async 异步提交与 /v1/api/result 轮询找回，兼容带 /v1 后缀的 Base URL、HTTP 400 失败/违规信息解析，以及 GPT-Image-2 系列画质透传与尺寸规范化。"
     },
     {
       "type": "improve",
-      "text": "引入 SQLite WAL 持久化引擎、增量 PATCH 同步与视口独立轻量保存；升级视口虚拟化 160 节点 LRU DOM 保活、远景 LOD 降级、缩略图 ETag/304 缓存与后台批量预热，200+ 节点大画布缩放平移丝滑流畅且异常微缩视口自动自愈恢复。"
+      "text": "前后端生图参数自动适配升级：前端统一展示比例与分辨率（补全 1.5K/3K 与 xHigh/Max 扩展画质档位），后台按所选平台与模型自动转换 Grsai（nano-banana / gpt-image-2*）及 SoonStudio（seedream-v5.5 / gpt-image-2.6 / gpt-image-2.6-sunburst）的上游请求格式。"
     },
     {
-      "type": "fix",
-      "text": "修复含 % 或路径分隔符的图片名称触发 URIError 导致画布加载失败的问题。"
+      "type": "improve",
+      "text": "彻底移除旧版普通画布（canvas.html / canvas.js / canvas.css），统一使用智能画布，并保留 /static/canvas.html 到智能画布与画布列表的 302 自动跳转兼容。"
     }
   ]
 }

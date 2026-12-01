@@ -16,14 +16,12 @@ class GeneratedImageContextTests(unittest.TestCase):
         )
 
     def test_same_origin_canvas_pages_supply_missing_id(self):
-        for page in ("canvas", "smart-canvas"):
-            with self.subTest(page=page):
-                payload = main.OnlineImageRequest(prompt="cover")
-                main.populate_image_canvas_context(
-                    payload,
-                    self.request(f"http://127.0.0.1:3000/static/{page}.html?id=canvas_cat-123"),
-                )
-                self.assertEqual(payload.canvas_id, "canvas_cat-123")
+        payload = main.OnlineImageRequest(prompt="cover")
+        main.populate_image_canvas_context(
+            payload,
+            self.request("http://127.0.0.1:3000/static/smart-canvas.html?id=canvas_cat-123"),
+        )
+        self.assertEqual(payload.canvas_id, "canvas_cat-123")
 
     def test_explicit_canvas_id_is_not_overwritten(self):
         payload = main.OnlineImageRequest(prompt="cover", canvas_id="captured-project")
@@ -35,13 +33,14 @@ class GeneratedImageContextTests(unittest.TestCase):
 
     def test_untrusted_or_invalid_referer_does_not_supply_id(self):
         urls = (
-            "https://example.test/static/canvas.html?id=canvas_123",
-            "http://127.0.0.1:3001/static/canvas.html?id=canvas_123",
-            "http://127.0.0.1:3000/static/canvas.html",
+            "https://example.test/static/smart-canvas.html?id=canvas_123",
+            "http://127.0.0.1:3001/static/smart-canvas.html?id=canvas_123",
+            "http://127.0.0.1:3000/static/smart-canvas.html",
+            "http://127.0.0.1:3000/static/canvas.html?id=canvas_123",
             "http://127.0.0.1:3000/static/other.html?id=canvas_123",
-            "http://127.0.0.1:3000/static/canvas.html?id=../unsafe",
-            "http://127.0.0.1:3000/static/canvas.html?id=",
-            "http://127.0.0.1:3000/static/canvas.html?id=" + "a" * 121,
+            "http://127.0.0.1:3000/static/smart-canvas.html?id=../unsafe",
+            "http://127.0.0.1:3000/static/smart-canvas.html?id=",
+            "http://127.0.0.1:3000/static/smart-canvas.html?id=" + "a" * 121,
             "",
         )
         for url in urls:

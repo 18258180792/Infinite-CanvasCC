@@ -66,7 +66,7 @@ from io import BytesIO
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, Response, StreamingResponse, JSONResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -223,7 +223,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.01.1"
+APP_VERSION = "2026.12.01.2"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -2062,6 +2062,12 @@ os.makedirs(STATIC_DIR, exist_ok=True)
 os.makedirs(WORKFLOW_DIR, exist_ok=True)
 os.makedirs(CONVERSATION_DIR, exist_ok=True)
 os.makedirs(CANVAS_DIR, exist_ok=True)
+
+@app.get("/static/canvas.html")
+async def redirect_legacy_canvas_page(request: Request):
+    query = f"?{request.url.query}" if request.url.query else ""
+    target = f"/static/smart-canvas.html{query}" if request.query_params.get("id") else f"/static/canvas-list.html{query}"
+    return RedirectResponse(url=target, status_code=302)
 
 @app.get("/static/{page_name}.html")
 async def serve_versioned_static_html(page_name: str):
@@ -11450,7 +11456,7 @@ def populate_image_canvas_context(payload, request):
     origin = urllib.parse.urlsplit(str(request.base_url))
     if (referer.scheme, referer.netloc) != (origin.scheme, origin.netloc):
         return
-    if referer.path not in ("/static/canvas.html", "/static/smart-canvas.html"):
+    if referer.path != "/static/smart-canvas.html":
         return
     canvas_id = urllib.parse.parse_qs(referer.query).get("id", [""])[0]
     if re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", canvas_id):
@@ -13780,23 +13786,67 @@ def grsai_image_size(resolution="", model="", size=""):
         return "2K"
     return "1K"
 
-def grsai_aspect_ratio(size="", aspect_ratio=""):
-    ratio = str(aspect_ratio or "").strip()
-    if re.fullmatch(r"\d+\s*:\s*\d+", ratio):
-        return ratio.replace(" ", "")
-    width, height = parse_size_pair(size)
-    if width and height:
-        return f"{width}:{height}"
+GRSAI_BASE_ASPECT_RATIOS = ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5", "21:9")
+GRSAI_NANO_BANANA_2_ASPECT_RATIOS = GRSAI_BASE_ASPECT_RATIOS + ("1:4", "4:1", "1:8", "8:1")
+SOONSTUDIO_GPT_IMAGE_26_RATIOS = ("1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "21:9", "9:21", "1:3", "3:1")
+
+def _snap_ratio_to_allowed(size="", aspect_ratio="", allowed=(), allow_auto=True):
+    raw_ratio = str(aspect_ratio or "").strip()
+    raw_size = str(size or "").strip()
+    if allow_auto and (raw_ratio.lower() == "auto" or (not raw_ratio and raw_size.lower() == "auto")):
+        return "auto"
+    w, h = 0, 0
+    if re.fullmatch(r"\d+\s*:\s*\d+", raw_ratio):
+        clean_ratio = re.sub(r"\s+", "", raw_ratio)
+        if clean_ratio in allowed:
+            return clean_ratio
+        parts = clean_ratio.split(":")
+        w, h = int(parts[0]), int(parts[1])
+    else:
+        w, h = parse_size_pair(size)
+    if w and h and w > 0 and h > 0 and allowed:
+        target = w / h
+        best_ratio = allowed[0]
+        best_diff = float("inf")
+        for cand in allowed:
+            cw, ch = (int(x) for x in cand.split(":"))
+            diff = abs(math.log(target / (cw / ch)))
+            if diff < best_diff:
+                best_diff = diff
+                best_ratio = cand
+        return best_ratio
     return "1:1"
 
-async def generate_grsai_provider_image(prompt, size, model, reference_images=None, provider=None, aspect_ratio="", resolution=""):
+def grsai_aspect_ratio(size="", aspect_ratio="", model=""):
+    allowed = GRSAI_NANO_BANANA_2_ASPECT_RATIOS if "nano-banana-2" in str(model or "").strip().lower() else GRSAI_BASE_ASPECT_RATIOS
+    return _snap_ratio_to_allowed(size, aspect_ratio, allowed, allow_auto=True)
+
+def soonstudio_gpt_image_26_ratio(size="", aspect_ratio=""):
+    return _snap_ratio_to_allowed(size, aspect_ratio, SOONSTUDIO_GPT_IMAGE_26_RATIOS, allow_auto=True)
+
+def grsai_result_url(provider):
+    return provider_endpoint_url(provider, "image_result_endpoint", "/v1/api/result")
+
+def _grsai_error_payload(response):
+    try:
+        data = response.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    status = str(data.get("status") or "").strip().lower()
+    if status in {"failed", "failure", "violation", "error"} or data.get("error"):
+        return data
+    return None
+
+async def generate_grsai_provider_image(prompt, size, model, reference_images=None, provider=None, aspect_ratio="", resolution="", quality=""):
     """Use Grsai's native /v1/api/generate contract."""
     provider = provider or {}
     base_url = (provider.get("base_url") or "").rstrip("/")
     if not base_url:
         raise HTTPException(status_code=400, detail="Grsai 未配置 Base URL")
     generate_url = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/api/generate")
-    result_url = f"{base_url}/v1/api/result"
+    result_url = grsai_result_url(provider)
     images = []
     for ref in (reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX]:
         value = str(ref.get("url") or "").strip()
@@ -13808,11 +13858,22 @@ async def generate_grsai_provider_image(prompt, size, model, reference_images=No
                 images.append(data_url)
     model_value = str(model or "").strip()
     is_gpt = model_value.lower().startswith("gpt-image-2")
-    body = {"model": model_value, "prompt": prompt, "images": images, "replyType": "json"}
+    body = {"model": model_value, "prompt": prompt, "images": images, "replyType": "async"}
     if is_gpt:
-        body["aspectRatio"] = str(size or "1024x1024")
+        is_gpt_pixel = any(tag in model_value.lower() for tag in ("vip", "flare", "sunburst"))
+        if is_gpt_pixel:
+            size_str = str(size or "").strip()
+            if size_str.lower() in {"", "auto"}:
+                body["aspectRatio"] = "1024x1024"
+            else:
+                body["aspectRatio"] = normalize_gpt_image_2_size(size_str)
+            q = str(quality or "").strip().lower()
+            if q in {"low", "medium", "high", "xhigh", "max"}:
+                body["quality"] = q
+        else:
+            body["aspectRatio"] = grsai_aspect_ratio(size, aspect_ratio, model_value)
     else:
-        body["aspectRatio"] = grsai_aspect_ratio(size, aspect_ratio)
+        body["aspectRatio"] = grsai_aspect_ratio(size, aspect_ratio, model_value)
         body["imageSize"] = grsai_image_size(resolution, model_value, size)
     timeout = httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0)
     async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
@@ -13825,6 +13886,13 @@ async def generate_grsai_provider_image(prompt, size, model, reference_images=No
             headers=api_headers(provider=provider, model=model_value),
             json=body,
         )
+        if response.status_code == 400:
+            err_payload = _grsai_error_payload(response)
+            if err_payload:
+                err = HTTPException(status_code=502, detail=f"Grsai 生图失败：{err_payload.get('error') or err_payload.get('message') or err_payload.get('status')}")
+                if err_payload.get("id"):
+                    setattr(err, "upstream_task_id", str(err_payload["id"]).strip())
+                raise err
         response.raise_for_status()
         raw = response.json()
         status = str(raw.get("status") or "").strip().lower() if isinstance(raw, dict) else ""
@@ -13863,6 +13931,10 @@ async def generate_grsai_provider_image(prompt, size, model, reference_images=No
                         params={"id": task_id},
                         headers=api_headers(provider=provider, model=model_value),
                     )
+                    if poll.status_code == 400:
+                        err_payload = _grsai_error_payload(poll)
+                        if err_payload:
+                            raise HTTPException(status_code=502, detail=f"Grsai 生图失败：{err_payload.get('error') or err_payload.get('message') or err_payload.get('status')}")
                     poll.raise_for_status()
                     consecutive_poll_errors = 0
                 except httpx.HTTPStatusError:
@@ -13984,7 +14056,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
     # provider protocol (for example, a stale Volcengine/Ark selection).
     image_request_mode = effective_image_request_mode(provider, model)
     if image_request_mode == "grsai":
-        return await generate_grsai_provider_image(prompt, size, model, reference_images, provider, aspect_ratio, resolution)
+        return await generate_grsai_provider_image(prompt, size, model, reference_images, provider, aspect_ratio, resolution, quality=quality)
     if effective_protocol(provider, model) == "gemini" and not apimart_gemini_uses_generations(provider, model):
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, aspect_ratio, resolution)
     if is_volcengine_provider(provider):
@@ -14020,8 +14092,9 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
             size = normalize_gpt_image_1_size(size)
         # 不对 GPT-Image-2 尺寸做任何缩小/拦截：用户选什么尺寸就原样发给上游；
         # 若超过 GPT 的最大像素限制被上游拒绝，再由 friendly_image_error_detail 给出友好的像素上限提示。
+        allowed_qualities = {"low", "medium", "high", "xhigh", "max"} if is_gpt2 else {"low", "medium", "high"}
         quality = str(quality or "").strip().lower()
-        if quality not in {"low", "medium", "high"}:
+        if quality not in allowed_qualities:
             quality = ""
     base_url = (provider.get("base_url") or AI_BASE_URL).rstrip("/")
     if not base_url:
@@ -14031,11 +14104,21 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
     is_soonstudio = is_soonstudio_provider(provider)
     model_lower = str(model or "").strip().lower()
     is_soonstudio_seedream = is_soonstudio and ("seedream" in model_lower)
+    is_soonstudio_gpt26_ratio = is_soonstudio and model_lower == "gpt-image-2.6"
     comfly_async = is_comfly_seedream_async_provider(provider, model)
     if is_soonstudio_seedream and mask_refs:
         raise HTTPException(status_code=400, detail="SoonStudio Seedream 的 JSON 接口未声明蒙版支持，已停止提交，避免忽略局部编辑范围。")
     if is_soonstudio_seedream and len(image_refs) > 10:
         raise HTTPException(status_code=400, detail="SoonStudio Seedream 最多支持 10 张参考图，请减少后重试。")
+    if is_soonstudio_gpt26_ratio:
+        if mask_refs:
+            raise HTTPException(status_code=400, detail="SoonStudio gpt-image-2.6 不支持蒙版局部编辑，请改用 gpt-image-2.6-sunburst 或去除蒙版后重试。")
+        if len(image_refs) > 9:
+            raise HTTPException(status_code=400, detail="SoonStudio gpt-image-2.6 最多支持 9 张参考图，请减少后重试。")
+        size = soonstudio_gpt_image_26_ratio(size, aspect_ratio)
+        quality = ""
+    elif is_soonstudio and is_gpt2 and str(size or "").strip().lower() != "auto":
+        size = normalize_gpt_image_2_size(size)
     if comfly_async and mask_refs:
         raise HTTPException(status_code=400, detail="Comfly seedream-v5-pro 的 JSON 接口未声明 mask 支持，已停止提交，避免忽略局部编辑范围。")
     request_timeout = httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0) if (is_gpt_family or is_apimart or is_soonstudio or image_request_mode in {"openai-json", "openai-video-proxy", "openai-responses"}) else AI_REQUEST_TIMEOUT
@@ -14063,10 +14146,26 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
             allowed_resolutions = {"1k", "2k"}
             if model_lower == "dola-seedream-5.0-flash":
                 allowed_resolutions.add("1.5k")
-            if "v5.5" in model_lower or "4k" in model_lower:
+            if "v5.5" in model_lower:
+                allowed_resolutions.update({"1.5k", "3k", "4k"})
+            elif "4k" in model_lower:
                 allowed_resolutions.add("4k")
             if requested_resolution not in allowed_resolutions:
-                requested_resolution = "2k"
+                if not requested_resolution:
+                    w, h = parse_size_pair(size)
+                    edge = max(w or 0, h or 0)
+                    if edge >= 2800 and "3k" in allowed_resolutions:
+                        requested_resolution = "3k"
+                    elif edge >= 2800 and "4k" in allowed_resolutions:
+                        requested_resolution = "4k"
+                    elif 0 < edge <= 1280:
+                        requested_resolution = "1k"
+                    elif 1280 < edge <= 1792 and "1.5k" in allowed_resolutions:
+                        requested_resolution = "1.5k"
+                    else:
+                        requested_resolution = "2k"
+                else:
+                    requested_resolution = "2k"
             body = {
                 "model": model,
                 "prompt": prompt,
@@ -14093,6 +14192,42 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 response = await post_with_safe_proxy_fallback(
                     client,
                     edit_url if image_refs else gen_url,
+                    provider=provider,
+                    timeout=request_timeout,
+                    params={"async": "true"},
+                    headers=headers,
+                    json=body,
+                )
+            except (httpx.ProxyError, httpx.ConnectError) as exc:
+                raise HTTPException(status_code=502, detail="SoonStudio 无法建立连接（请求未送达上游，可检查网络或代理后重试）。") from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=502, detail="SoonStudio 提交连接中断，任务是否已受理无法确认；请先检查上游任务记录，避免直接重复提交。") from exc
+        elif is_soonstudio_gpt26_ratio:
+            body = {
+                "model": model,
+                "prompt": prompt,
+                "size": size,
+                "n": 1,
+            }
+            if image_refs:
+                def _encode_gpt26_refs(ms: int):
+                    return [soonstudio_seedream_reference_url(ref, max_size=ms) for ref in image_refs]
+
+                for max_size in (1536, 1024, 768):
+                    body["images"] = await asyncio.to_thread(_encode_gpt26_refs, max_size)
+                    body_size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    if body_size <= SOONSTUDIO_SEEDREAM_MAX_REQUEST_BYTES:
+                        break
+                else:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="SoonStudio gpt-image-2.6 参考图总量仍过大，请减少图片数量或改用公网图片链接。",
+                    )
+            headers = api_headers(provider=provider, model=model)
+            try:
+                response = await post_with_safe_proxy_fallback(
+                    client,
+                    gen_url,
                     provider=provider,
                     timeout=request_timeout,
                     params={"async": "true"},
@@ -17998,7 +18133,7 @@ async def query_image_task(payload: ImageTaskQueryRequest):
         base_url = (provider.get("base_url") or "").rstrip("/")
         if not base_url:
             raise HTTPException(status_code=400, detail="Grsai 未配置 Base URL")
-        result_url = f"{base_url}/v1/api/result"
+        result_url = grsai_result_url(provider)
         timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
         try:
             async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
@@ -18010,8 +18145,12 @@ async def query_image_task(payload: ImageTaskQueryRequest):
                     params={"id": task_id},
                     headers=api_headers(provider=provider, model=payload.model),
                 )
-                poll.raise_for_status()
-                raw = poll.json()
+                err_payload = _grsai_error_payload(poll) if poll.status_code == 400 else None
+                if err_payload:
+                    raw = err_payload
+                else:
+                    poll.raise_for_status()
+                    raw = poll.json()
         except httpx.HTTPStatusError as exc:
             log_net_error(f"查询 Grsai 任务 HTTP状态错误 provider={provider.get('id')} task_id={task_id}", exc)
             text = exc.response.text or ""
@@ -18020,7 +18159,7 @@ async def query_image_task(payload: ImageTaskQueryRequest):
             log_net_error(f"查询 Grsai 任务 网络/TLS错误 provider={provider.get('id')} task_id={task_id}", exc)
             raise HTTPException(status_code=502, detail=f"查询上游生图任务失败：{exc}") from exc
         poll_status = str(raw.get("status") or "").strip().lower() if isinstance(raw, dict) else ""
-        if poll_status in {"failed", "failure", "violation", "error"}:
+        if poll_status in {"failed", "failure", "violation", "error"} or (isinstance(raw, dict) and raw.get("error")):
             return {
                 "status": "failed",
                 "task_id": task_id,

@@ -376,6 +376,238 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_ms[0].url.path, "/v1/tasks/ms-t1")
         self.assertEqual(seen_ms[0].headers.get("x-modelscope-task-type"), "image_generation")
 
+    async def test_grsai_native_uses_async_reply_type_quality_and_strips_v1_on_result(self):
+        grsai_provider = {
+            "id": "grsai",
+            "name": "Grsai",
+            "base_url": "https://grsai.dakka.com.cn/v1",
+            "protocol": "openai",
+            "image_request_mode": "grsai",
+        }
+        seen_requests = []
+
+        def success_handler(req: httpx.Request):
+            seen_requests.append(req)
+            if req.method == "POST":
+                return httpx.Response(200, json={"id": "grsai-async-1", "status": "running"})
+            return httpx.Response(
+                200,
+                json={"id": "grsai-async-1", "status": "succeeded", "results": [{"url": "https://cdn.example.test/sunburst.png"}]},
+            )
+
+        with (
+            patch.object(main, "get_api_provider", return_value=grsai_provider),
+            patch.object(main, "provider_env_key_value", return_value="sk-grsai"),
+            patch.object(main.urllib.request, "getproxies", return_value={}),
+            patch.object(main.asyncio, "sleep", new=AsyncMock()),
+            patch.object(main, "report_canvas_task_progress", new=AsyncMock()),
+            patch.object(
+                main,
+                "_build_shared_async_client",
+                side_effect=lambda *a, **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(success_handler), trust_env=False),
+            ),
+        ):
+            img, raw = await main.generate_ai_image(
+                "sunburst test",
+                "auto",
+                "max",
+                "gpt-image-2.6-sunburst",
+                [],
+                "grsai",
+            )
+
+        self.assertEqual(img["value"], "https://cdn.example.test/sunburst.png")
+        self.assertEqual(raw["id"], "grsai-async-1")
+        self.assertEqual(len(seen_requests), 2)
+        post_req, get_req = seen_requests
+        self.assertEqual(post_req.url.path, "/v1/api/generate")
+        post_body = json.loads(post_req.content)
+        self.assertEqual(post_body["replyType"], "async")
+        self.assertEqual(post_body["quality"], "max")
+        self.assertEqual(post_body["aspectRatio"], "1024x1024")
+        self.assertEqual(get_req.url.path, "/v1/api/result")
+        self.assertEqual(get_req.url.params.get("id"), "grsai-async-1")
+
+        await main.close_shared_http_clients()
+
+        def poll_400_handler(req: httpx.Request):
+            if req.method == "POST":
+                return httpx.Response(200, json={"id": "t-fail", "status": "running"})
+            return httpx.Response(400, json={"id": "t-fail", "status": "violation", "error": "content policy"})
+
+        with (
+            patch.object(main, "get_api_provider", return_value=grsai_provider),
+            patch.object(main, "provider_env_key_value", return_value="sk-grsai"),
+            patch.object(main.urllib.request, "getproxies", return_value={}),
+            patch.object(main.asyncio, "sleep", new=AsyncMock()),
+            patch.object(main, "report_canvas_task_progress", new=AsyncMock()),
+            patch.object(
+                main,
+                "_build_shared_async_client",
+                side_effect=lambda *a, **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(poll_400_handler), trust_env=False),
+            ),
+        ):
+            with self.assertRaises(main.HTTPException) as ctx:
+                await main.generate_ai_image(
+                    "violation test",
+                    "1024x1024",
+                    "auto",
+                    "nano-banana-2",
+                    [],
+                    "grsai",
+                )
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("Grsai 生图失败：content policy", ctx.exception.detail)
+        self.assertEqual(getattr(ctx.exception, "upstream_task_id", None), "t-fail")
+
+    async def test_grsai_task_query_handles_v1_base_url_and_400_error_payload(self):
+        grsai_provider = {
+            "id": "grsai",
+            "name": "Grsai",
+            "base_url": "https://grsai.dakka.com.cn/v1",
+            "protocol": "openai",
+            "image_request_mode": "grsai",
+        }
+        seen_grsai = []
+
+        def grsai_400_handler(req: httpx.Request):
+            seen_grsai.append(req)
+            return httpx.Response(
+                400,
+                json={"id": "grsai-t400", "status": "failed", "error": "generate failed"},
+            )
+
+        with (
+            patch.object(main, "get_api_provider", return_value=grsai_provider),
+            patch.object(main, "provider_env_key_value", return_value="sk-grsai"),
+            patch.object(main.urllib.request, "getproxies", return_value={}),
+            patch.object(
+                main,
+                "_build_shared_async_client",
+                side_effect=lambda *a, **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(grsai_400_handler), trust_env=False),
+            ),
+        ):
+            res = await main.query_image_task(
+                main.ImageTaskQueryRequest(
+                    provider_id="grsai",
+                    task_id="grsai-t400",
+                    model="nano-banana-2",
+                )
+            )
+        self.assertEqual(seen_grsai[0].url.path, "/v1/api/result")
+        self.assertEqual(seen_grsai[0].url.params.get("id"), "grsai-t400")
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["error"], "Grsai 生图失败：generate failed")
+
+    async def test_grsai_auto_converts_ratios_sizes_and_gpt_tiers(self):
+        grsai_provider = {
+            "id": "grsai",
+            "name": "Grsai",
+            "base_url": "https://grsai.dakka.com.cn",
+            "protocol": "openai",
+            "image_request_mode": "grsai",
+        }
+        seen_bodies = []
+
+        def handler(req: httpx.Request):
+            if req.method == "POST":
+                seen_bodies.append(json.loads(req.content))
+                return httpx.Response(200, json={"status": "succeeded", "results": [{"url": "https://cdn.example.test/ok.png"}]})
+            return httpx.Response(200, json={"status": "succeeded", "results": [{"url": "https://cdn.example.test/ok.png"}]})
+
+        with (
+            patch.object(main, "get_api_provider", return_value=grsai_provider),
+            patch.object(main, "provider_env_key_value", return_value="sk-grsai"),
+            patch.object(main.urllib.request, "getproxies", return_value={}),
+            patch.object(
+                main,
+                "_build_shared_async_client",
+                side_effect=lambda *a, **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler), trust_env=False),
+            ),
+        ):
+            # 1) nano-banana-2 with non-standard pixel size 1584x2816 snaps to "9:16"
+            await main.generate_ai_image("cat", "1584x2816", "auto", "nano-banana-2", [], "grsai", resolution="2k")
+            # 2) gpt-image-2.6-sunburst with oversized 4096x4096 & quality="xhigh"
+            await main.generate_ai_image("sunburst", "4096x4096", "xhigh", "gpt-image-2.6-sunburst", [], "grsai")
+            # 3) plain gpt-image-2.6 with 3840x2160, aspect_ratio="16:9", quality="high" -> ratio "16:9", no quality
+            await main.generate_ai_image("plain gpt26", "3840x2160", "high", "gpt-image-2.6", [], "grsai", aspect_ratio="16:9")
+
+        self.assertEqual(len(seen_bodies), 3)
+        self.assertEqual(seen_bodies[0]["aspectRatio"], "9:16")
+        self.assertEqual(seen_bodies[0]["imageSize"], "2K")
+
+        sb_w, sb_h = main.parse_size_pair(seen_bodies[1]["aspectRatio"])
+        self.assertTrue(sb_w and sb_h)
+        self.assertLessEqual(max(sb_w, sb_h), main.GPT_IMAGE2_MAX_EDGE)
+        self.assertLessEqual(sb_w * sb_h, main.GPT_IMAGE2_MAX_PIXELS)
+        self.assertEqual(seen_bodies[1]["quality"], "xhigh")
+
+        self.assertEqual(seen_bodies[2]["aspectRatio"], "16:9")
+        self.assertNotIn("quality", seen_bodies[2])
+
+    async def test_soonstudio_auto_converts_seedream_v55_gpt26_and_sunburst(self):
+        soon_provider = {
+            "id": "soonstudio",
+            "name": "SoonStudio",
+            "base_url": "https://api.soonstudio.ai/v1",
+            "protocol": "openai",
+            "image_request_mode": "openai",
+        }
+        seen_requests = []
+
+        def handler(req: httpx.Request):
+            seen_requests.append(req)
+            return httpx.Response(200, json={"data": [{"url": "https://cdn.example.test/soon.png"}]})
+
+        with (
+            patch.object(main, "get_api_provider", return_value=soon_provider),
+            patch.object(main, "provider_env_key_value", return_value="sk-soon"),
+            patch.object(main.urllib.request, "getproxies", return_value={}),
+            patch.object(
+                main,
+                "_build_shared_async_client",
+                side_effect=lambda *a, **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler), trust_env=False),
+            ),
+        ):
+            # 1) seedream-v5.5 with 1.5k and 3k
+            await main.generate_ai_image("sd 1.5k", "1536x1536", "auto", "seedream-v5.5", [], "soonstudio", resolution="1.5k")
+            await main.generate_ai_image("sd 3k", "2496x2496", "auto", "seedream-v5.5", [], "soonstudio", resolution="3k")
+            # 2) gpt-image-2.6 text-to-image and image-to-image
+            await main.generate_ai_image("gpt26 t2i", "2048x1152", "high", "gpt-image-2.6", [], "soonstudio", aspect_ratio="16:9")
+            await main.generate_ai_image(
+                "gpt26 i2i", "2048x1152", "high", "gpt-image-2.6",
+                [{"url": "https://cdn.example.test/ref.png", "kind": "image"}],
+                "soonstudio", aspect_ratio="16:9",
+            )
+            # 3) gpt-image-2.6-sunburst with 4096x4096 and quality="max"
+            await main.generate_ai_image("sunburst max", "4096x4096", "max", "gpt-image-2.6-sunburst", [], "soonstudio")
+
+        self.assertEqual(len(seen_requests), 5)
+        b0 = json.loads(seen_requests[0].content)
+        b1 = json.loads(seen_requests[1].content)
+        b2 = json.loads(seen_requests[2].content)
+        b3 = json.loads(seen_requests[3].content)
+        b4 = json.loads(seen_requests[4].content)
+
+        self.assertEqual(b0["resolution"], "1.5k")
+        self.assertEqual(b1["resolution"], "3k")
+
+        self.assertEqual(seen_requests[2].url.path, "/v1/images/generations")
+        self.assertEqual(b2["size"], "16:9")
+        self.assertNotIn("quality", b2)
+        self.assertNotIn("images", b2)
+
+        self.assertEqual(seen_requests[3].url.path, "/v1/images/generations")
+        self.assertEqual(b3["size"], "16:9")
+        self.assertNotIn("quality", b3)
+        self.assertEqual(b3["images"], ["https://cdn.example.test/ref.png"])
+
+        sb_w, sb_h = main.parse_size_pair(b4["size"])
+        self.assertTrue(sb_w and sb_h)
+        self.assertLessEqual(max(sb_w, sb_h), main.GPT_IMAGE2_MAX_EDGE)
+        self.assertLessEqual(sb_w * sb_h, main.GPT_IMAGE2_MAX_PIXELS)
+        self.assertEqual(b4["quality"], "max")
+
 
 if __name__ == "__main__":
     unittest.main()

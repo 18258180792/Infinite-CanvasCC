@@ -2013,7 +2013,7 @@ function renderWorkflowManager(){
                 <div class="asset-grid">
                     ${renderWorkflowUploadCard(cat)}
                     ${items.map(item => renderWorkflowCard(item)).join('')}
-                    ${items.length ? '' : '<div class="empty-state">当前分组还没有工作流，可以上传 JSON / ZIP，或从传统画布导出到资产库。</div>'}
+                    ${items.length ? '' : '<div class="empty-state">当前分组还没有工作流，可以上传 JSON / ZIP，或从画布导出到资产库。</div>'}
                 </div>
             </div>
         </section>

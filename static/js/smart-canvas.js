@@ -438,15 +438,15 @@ const MS_GEN_MODELS = {
     custom: { label:tr('smart.custom') || '自定义', modelId:'', acceptsImage:true, endpoint:'/api/ms/generate' }
 };
 const SIZE_MAP = {
-    square: {'1k':'1024x1024','2k':'2048x2048','4k':'4096x4096'},
-    portrait: {'1k':'1024x1536','2k':'1360x2048','4k':'2352x3520'},
-    portrait43: {'1k':'1008x1344','2k':'1536x2048','4k':'2448x3264'},
-    landscape43: {'1k':'1344x1008','2k':'2048x1536','4k':'3264x2448'},
-    landscape: {'1k':'1536x1024','2k':'2048x1360','4k':'3520x2352'},
-    story: {'1k':'720x1280','2k':'1152x2048','4k':'2160x3840'},
-    wide: {'1k':'1280x720','2k':'2048x1152','4k':'3840x2160'},
-    ultrawide: {'1k':'1280x544','2k':'2048x880','4k':'3840x1648'},
-    ultratall: {'1k':'544x1280','2k':'880x2048','4k':'1648x3840'}
+    square: {'1k':'1024x1024','1.5k':'1536x1536','2k':'2048x2048','3k':'2496x2496','4k':'4096x4096'},
+    portrait: {'1k':'1024x1536','1.5k':'1152x1728','2k':'1360x2048','3k':'2032x3040','4k':'2352x3520'},
+    portrait43: {'1k':'1008x1344','1.5k':'1296x1728','2k':'1536x2048','3k':'2160x2880','4k':'2448x3264'},
+    landscape43: {'1k':'1344x1008','1.5k':'1728x1296','2k':'2048x1536','3k':'2880x2160','4k':'3264x2448'},
+    landscape: {'1k':'1536x1024','1.5k':'1728x1152','2k':'2048x1360','3k':'3040x2032','4k':'3520x2352'},
+    story: {'1k':'720x1280','1.5k':'960x1712','2k':'1152x2048','3k':'1616x2880','4k':'2160x3840'},
+    wide: {'1k':'1280x720','1.5k':'1712x960','2k':'2048x1152','3k':'2880x1616','4k':'3840x2160'},
+    ultrawide: {'1k':'1280x544','1.5k':'1792x768','2k':'2048x880','3k':'2880x1232','4k':'3840x1648'},
+    ultratall: {'1k':'544x1280','1.5k':'768x1792','2k':'880x2048','3k':'1232x2880','4k':'1648x3840'}
 };
 const API_RATIO_VALUES = {
     square:'1:1',
@@ -459,8 +459,8 @@ const API_RATIO_VALUES = {
     ultrawide:'21:9',
     ultratall:'9:21'
 };
-const RES_LONG_SIDE = { '1k':1536, '2k':2048, '4k':3840 };
-const RES_PIXEL_LIMIT = { '1k':1572864, '2k':4194304, '4k':8294400 };
+const RES_LONG_SIDE = { '1k':1536, '1.5k':1792, '2k':2048, '3k':2880, '4k':3840 };
+const RES_PIXEL_LIMIT = { '1k':1572864, '1.5k':2621440, '2k':4194304, '3k':6220800, '4k':8294400 };
 function tr(key){ return window.StudioI18n?.t ? window.StudioI18n.t(key) : key; }
 function trf(key, values={}){
     return Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), tr(key));
@@ -806,6 +806,15 @@ function isGptImageAutoSizeModel(model){
 }
 function defaultSmartApiResolution(model){
     return isGptImageAutoSizeModel(model) ? '4k' : '1k';
+}
+function smartApiResolutionOptions(providerId, model){
+    const ml = String(model || '').trim().toLowerCase();
+    if(ml === 'dola-seedream-5.0-flash') return ['1k', '1.5k', '2k'];
+    if(ml.includes('seedream') && ml.includes('v5.5')) return ['1k', '1.5k', '2k', '3k', '4k'];
+    return ['1k', '2k', '4k'];
+}
+function supportsExtendedQuality(model){
+    return /gpt-?image-?2(?:\.\d+)?-(?:sunburst|flare|vip)/i.test(String(model || '').trim());
 }
 function mediaItemForStorage(item){
     if(!item || typeof item !== 'object') return item;
@@ -3640,7 +3649,9 @@ function renderSizeControls(prefix='', includeSource=false){
         ...(includeSource ? [['source', tr('canvas.adaptiveRatio') || '适配比例']] : []),
         ['custom', tr('canvas.custom') || '自定义']
     ];
-    const resolutionOptions = (!prefix && settings.engine === 'api') ? ['auto','1k','2k','4k','custom'] : ['1k','2k','4k','custom'];
+    const resolutionOptions = (!prefix && settings.engine === 'api')
+        ? ['auto', ...smartApiResolutionOptions(settings.provider_id, settings.model), 'custom']
+        : ['1k','2k','4k','custom'];
     return `<select data-param="${resKey}">
             ${resolutionOptions.map(v => optionHtml(v, v === 'auto' ? '自动' : (v === 'custom' ? (tr('canvas.custom') || '自定义') : v.toUpperCase()), settings[resKey] || (prefix ? '1k' : defaultSmartApiResolution(settings.model)))).join('')}
         </select>
@@ -3844,7 +3855,9 @@ function renderSizePickerControl(prefix='', includeSource=false){
     const customRatioKey = prefix ? `${prefix}CustomRatio` : 'customRatio';
     if(settings[ratioKey] === 'source') applySourceRatioToSettings(prefix);
     const scope = sizePickerScope(prefix);
-    const options = (!prefix && settings.engine === 'api') ? ['auto','1k','2k','4k'] : ['1k','2k','4k'];
+    const options = (!prefix && settings.engine === 'api')
+        ? ['auto', ...smartApiResolutionOptions(settings.provider_id, settings.model)]
+        : ['1k','2k','4k'];
     const currentRes = settings[resKey] || ((!prefix && settings.engine === 'api') ? defaultSmartApiResolution(settings.model) : '1k');
     const currentRatio = settings[ratioKey] || 'square';
     const currentCustomRatio = settings[customRatioKey] || (currentRatio === 'source' ? sourceImageRatioLabel(prefix) : '');
@@ -3913,6 +3926,10 @@ function renderInlineCustomSizeFields(prefix=''){
 function renderQualityControl(){
     const value = settings.quality || 'auto';
     const labels = {auto:tr('smart.qualityAuto'), low:tr('smart.qualityLow'), medium:tr('smart.qualityMid'), high:tr('smart.qualityHigh')};
+    if(supportsExtendedQuality(settings.model) || value === 'xhigh' || value === 'max'){
+        labels.xhigh = '极高';
+        labels.max = '最高';
+    }
     return `<div class="smart-control quality-control">
         <button class="smart-pill" type="button"><i data-lucide="sliders-horizontal"></i><span>${escapeHtml(labels[value] || value)}</span></button>
         <div class="smart-popover compact-popover">
@@ -17627,8 +17644,8 @@ async function runApiGeneration(prompt, refs, runSettings=settings){
         provider_id:runSettings.provider_id,
         model:runSettings.model,
         size:sizeForRun(runSettings),
-        aspect_ratio:API_RATIO_VALUES[runSettings.ratio] || (runSettings.ratio === 'custom' ? String(runSettings.customRatio || '').trim() : ''),
-        resolution:['1k','2k','4k'].includes(runSettings.resolution) ? runSettings.resolution : '',
+        aspect_ratio:API_RATIO_VALUES[runSettings.ratio] || ((runSettings.ratio === 'custom' || runSettings.ratio === 'source') ? String(runSettings.customRatio || '').trim() : ''),
+        resolution:['1k','1.5k','2k','3k','4k'].includes(runSettings.resolution) ? runSettings.resolution : '',
         quality:runSettings.quality || 'auto',
         n:1,
         reference_images:imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX)
