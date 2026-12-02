@@ -307,6 +307,74 @@ class StorageEngineAndAgentV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done_ev2["plan"]["action"], "organize_canvas")
         self.assertTrue(done_ev2["plan"]["organize"]["arrange"])
 
+        # Case 3: Relay returns HTTP 200 empty stream on `tools`, transparently retries without `tools`
+        call_counter_empty = {"n": 0}
+
+        def responder_empty_200(kind, url, body):
+            call_counter_empty["n"] += 1
+            if call_counter_empty["n"] == 1:
+                return _FakeStreamResponse(
+                    200,
+                    lines=[
+                        'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}]}',
+                        "data: [DONE]",
+                    ],
+                )
+            return _FakeStreamResponse(
+                200,
+                lines=[
+                    'data: {"choices":[{"delta":{"content":"你好！我可以帮你改图。"}}]}',
+                    "data: [DONE]",
+                ],
+            )
+
+        client3 = _FakeAsyncClient(responder_empty_200)
+        with patch.object(main, "resolve_chat_provider", return_value=("https://agent.example.test/v1", {}, "gpt-5.5")), \
+             patch.object(main, "get_api_provider", return_value=provider), \
+             patch.object(main, "shared_async_http_client", return_value=client3):
+            events3 = [ev async for ev in main.iter_smart_canvas_agent_reply(payload)]
+
+        self.assertEqual(len(client3.requests), 2)
+        self.assertIn("tools", client3.requests[0]["json"])
+        self.assertNotIn("tools", client3.requests[1]["json"])
+        done_ev3 = [e for e in events3 if e["type"] == "done"][0]
+        self.assertEqual(done_ev3["text"], "你好！我可以帮你改图。")
+
+        # Case 4: Grsai provider skips native `tools` up front even when enable_native_tools=True
+        grsai_provider = {
+            "id": "grsai",
+            "name": "Grsai API",
+            "protocol": "openai",
+            "image_request_mode": "grsai",
+            "base_url": "https://grsai.dakka.com.cn",
+            "chat_models": ["gemini-3.8-flash"],
+        }
+        grsai_payload = main.SmartCanvasAgentRequest(
+            canvas_id="cv_grsai",
+            message="hi",
+            provider="grsai",
+            model="gemini-3.8-flash",
+            enable_native_tools=True,
+        )
+        client4 = _FakeAsyncClient(
+            lambda kind, url, body: _FakeStreamResponse(
+                200,
+                lines=[
+                    'data: {"choices":[{"delta":{"content":"你好！有什么可以帮你？"}}]}',
+                    "data: [DONE]",
+                ],
+            )
+        )
+        with patch.object(main, "resolve_chat_provider", return_value=("https://grsai.dakka.com.cn/v1", {}, "gemini-3.8-flash")), \
+             patch.object(main, "get_api_provider", return_value=grsai_provider), \
+             patch.object(main, "shared_async_http_client", return_value=client4):
+            events4 = [ev async for ev in main.iter_smart_canvas_agent_reply(grsai_payload)]
+
+        self.assertEqual(len(client4.requests), 1)
+        self.assertNotIn("tools", client4.requests[0]["json"])
+        done_ev4 = [e for e in events4 if e["type"] == "done"][0]
+        self.assertEqual(done_ev4["text"], "你好！有什么可以帮你？")
+
     async def test_agent_thread_persistence_and_critique_endpoint(self):
         saved = await main.save_smart_canvas_agent_threads(
             "cv_threads",

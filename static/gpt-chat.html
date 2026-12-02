@@ -16,16 +16,16 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.02.2.1794902612"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.12.02.2.1794902611"></script>
-    <script src="/static/js/theme.js?v=2026.12.02.2.1795234217"></script>
-    <script src="/static/js/i18n.js?v=2026.12.02.2.1794902556"></script>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.02.2.1795232862">
-    <link rel="stylesheet" href="/static/css/llm-skills.css?v=2026.12.02.2.1794902531">
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.02.2.1795276495">
-    <script src="/static/js/llm-skills.js?v=2026.12.02.2.1794902565"></script>
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.02.3.1794902612"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.12.02.3.1794902611"></script>
+    <script src="/static/js/theme.js?v=2026.12.02.3.1795234217"></script>
+    <script src="/static/js/i18n.js?v=2026.12.02.3.1794902556"></script>
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.02.3.1795232862">
+    <link rel="stylesheet" href="/static/css/llm-skills.css?v=2026.12.02.3.1794902531">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.02.3.1795276495">
+    <script src="/static/js/llm-skills.js?v=2026.12.02.3.1794902565"></script>
     <style>
-        @import url('/static/vendor/css/fonts.css?v=2026.12.02.2.1794902588');
+        @import url('/static/vendor/css/fonts.css?v=2026.12.02.3.1794902588');
         :root {
             --ease:cubic-bezier(.4,0,.2,1);
             --chat-bg:#f8fafc;
@@ -448,8 +448,10 @@
         .message-actions button:hover { background:var(--chat-soft-2); color:var(--chat-text); }
         .message-actions i, .message-actions svg { width:14px; height:14px; }
         .message-model-tag {
-            margin-left:auto; font-size:11px; font-weight:500;
-            color:var(--chat-faint); letter-spacing:.01em;
+            display:inline-block; margin:0 0 6px;
+            font-size:11px; font-weight:500; line-height:1.2;
+            color:var(--chat-faint); opacity:.72;
+            letter-spacing:.02em; user-select:none;
         }
 
         /* ===== Bottom Composer (LibTV Screenshot 1 Exact Layout) ===== */
@@ -2541,6 +2543,12 @@
             }
 
             // Assistant reply (borderless LibTV layout)
+            if(msg.model){
+                const tag = document.createElement('div');
+                tag.className = 'message-model-tag';
+                tag.textContent = shortModelName(msg.model);
+                bubble.appendChild(tag);
+            }
             const text = document.createElement('div');
             text.className = 'bubble-text';
             const isRunningState = msg.status === 'running';
@@ -2624,12 +2632,6 @@
                         button.onclick = () => editMessageDraft(msg, action.image);
                         actions.appendChild(button);
                     });
-                }
-                if(msg.model){
-                    const tag = document.createElement('span');
-                    tag.className = 'message-model-tag';
-                    tag.textContent = shortModelName(msg.model);
-                    actions.appendChild(tag);
                 }
                 bubble.appendChild(actions);
             }

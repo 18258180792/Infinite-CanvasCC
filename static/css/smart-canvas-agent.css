@@ -1347,6 +1347,18 @@ html body.sa-panel-docked-open .workflow-transfer-panel {
     white-space: pre-wrap;
 }
 
+.sa-msg-model-tag {
+    display: inline-block;
+    margin: 0 0 5px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.2;
+    color: var(--sa-text-muted, #94a3b8);
+    opacity: 0.68;
+    letter-spacing: 0.02em;
+    user-select: none;
+}
+
 .sa-msg-status {
     display: flex;
     align-items: center;

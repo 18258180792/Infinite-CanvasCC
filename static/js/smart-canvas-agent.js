@@ -4009,6 +4009,13 @@
             return wrap;
         }
 
+        const modelTagEl = document.createElement('div');
+        modelTagEl.className = 'sa-msg-model-tag';
+        const shortModelLabel = String(msg.model || '').trim().split('/').pop() || '';
+        modelTagEl.hidden = !shortModelLabel;
+        modelTagEl.textContent = shortModelLabel;
+        bubble.appendChild(modelTagEl);
+
         const statusEl = document.createElement('div');
         statusEl.className = 'sa-msg-status';
         statusEl.hidden = !msg.error;
@@ -4099,7 +4106,7 @@
 
         wrap.appendChild(bubble);
         wrap.appendChild(actionsBar);
-        wrap._parts = { bubble, statusEl, reasoningWrap, textEl, createdList, actionsBar, syncActions };
+        wrap._parts = { bubble, modelTagEl, statusEl, reasoningWrap, textEl, createdList, actionsBar, syncActions };
         return wrap;
     }
 
@@ -5392,6 +5399,14 @@
         const cProviders = availableChatProviders();
         const safeProvider = state.chatProvider || cProviders[0]?.id || 'custom-api';
         const safeModel = state.chatModel || cProviders.find(p => p.id === safeProvider)?.models?.[0] || '';
+        if (safeModel) {
+            assistantRecord.model = safeModel;
+            if (assistantDom._parts.modelTagEl) {
+                const shortModelLabel = String(safeModel).trim().split('/').pop() || '';
+                assistantDom._parts.modelTagEl.hidden = !shortModelLabel;
+                assistantDom._parts.modelTagEl.textContent = shortModelLabel;
+            }
+        }
 
         const payload = {
             canvas_id: (typeof canvas !== 'undefined' && canvas?.id) || (typeof canvasId !== 'undefined' && canvasId) || '',
@@ -5482,6 +5497,14 @@
                         } else if (evt.type === 'plan') {
                             receivedPlan = evt.plan;
                         } else if (evt.type === 'done') {
+                            if (evt.model) {
+                                assistantRecord.model = evt.model;
+                                if (assistantDom._parts.modelTagEl) {
+                                    const shortModelLabel = String(evt.model).trim().split('/').pop() || '';
+                                    assistantDom._parts.modelTagEl.hidden = !shortModelLabel;
+                                    assistantDom._parts.modelTagEl.textContent = shortModelLabel;
+                                }
+                            }
                             if (typeof evt.text === 'string') {
                                 assistantRecord.content = evt.text;
                                 renderAgentFormattedText(assistantDom._parts.textEl, evt.text);

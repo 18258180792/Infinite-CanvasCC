@@ -5756,6 +5756,16 @@ def is_apimart_provider(provider):
     base_url = str((provider or {}).get("base_url") or "").lower()
     return provider_protocol(provider) == "apimart" or "apimart.ai" in base_url
 
+def is_grsai_provider(provider):
+    if not isinstance(provider, dict):
+        return False
+    if str(provider.get("id") or "").strip().lower() == "grsai":
+        return True
+    if str(provider.get("image_request_mode") or "").strip().lower() == "grsai":
+        return True
+    base_url = str(provider.get("base_url") or "").strip().lower()
+    return "grsaiapi.com" in base_url or "grsai.dakka.com.cn" in base_url
+
 def is_comfly_image_api_provider(provider):
     """Comfly's APIMART-compatible endpoint uses Generations for Gemini images."""
     base_url = str((provider or {}).get("base_url") or "").lower()
@@ -21388,7 +21398,8 @@ async def iter_smart_canvas_agent_reply(payload: SmartCanvasAgentRequest):
     tool_calls_acc: Dict[int, Dict[str, str]] = {}
     tag_filter = _AgentTagStreamFilter()
     announced_planning = False
-    use_native_tools = bool(getattr(payload, "enable_native_tools", False)) and not _is_apimart
+    _is_grsai = is_grsai_provider(provider_cfg)
+    use_native_tools = bool(getattr(payload, "enable_native_tools", False)) and not _is_apimart and not _is_grsai
 
     yield {"type": "status", "stage": "thinking", "message": "Agent 正在结合系统提示词分析节点…"}
     try:
@@ -21508,6 +21519,19 @@ async def iter_smart_canvas_agent_reply(payload: SmartCanvasAgentRequest):
                             tail = tag_filter.flush()
                             if tail:
                                 yield {"type": "delta", "delta": tail}
+                    if not should_retry_without_tools and try_tools and attempt_idx + 1 < len(attempts):
+                        has_valid_tool_call = any(
+                            tc.get("name") == "plan_canvas_operations" and str(tc.get("arguments") or "").strip()
+                            for tc in tool_calls_acc.values()
+                        )
+                        if not "".join(full_parts).strip() and not has_valid_tool_call:
+                            LOG.info("smart_canvas_agent_native_tools_empty_fallback model=%s provider=%s", model, payload.provider)
+                            full_parts.clear()
+                            reasoning_parts.clear()
+                            tool_calls_acc.clear()
+                            tag_filter = _AgentTagStreamFilter()
+                            announced_planning = False
+                            should_retry_without_tools = True
                     if not should_retry_without_tools:
                         break
     except httpx.HTTPError as exc:

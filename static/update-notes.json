@@ -1,18 +1,14 @@
 {
-  "version": "2026.12.02.2",
-  "updated_at": "2026-12-02T16:00:00+08:00",
+  "version": "2026.12.02.3",
+  "updated_at": "2026-12-02T16:50:00+08:00",
   "items": [
     {
-      "type": "feature",
-      "text": "无限画布快捷键体系全面升级：新增运行/一键级联运行（Cmd/Ctrl+Enter）、适应全画布与聚焦选中（Shift+1/2）、缩放重置与步进（0/=/−）、原地复制（Cmd/Ctrl+D）、全选（Cmd/Ctrl+A）、Shift+点击加选、方向键微调、快速新建节点与面板切换（T/U/L/M/W/G/S/F2/?/Cmd+K）、多选对齐（Alt+A/H/D/W/V/S 与 Shift+G），以及图片编辑器内切模式（1~7）、调笔刷（[/]）与预览对比（C）。"
-    },
-    {
-      "type": "feature",
-      "text": "全新居中 4 栏宽屏快捷键总览面板：常用高频快捷键 4 栏一屏直出，进阶与专项快捷键默认折叠收纳并支持一键展开；内置自定义鼠标/滚轮高亮小图标，并支持 Windows / macOS 键位自动识别与随时切换。"
-    },
-    {
       "type": "fix",
-      "text": "修复无限画布 Shift+A 整理排布被单键 A（资产库）截胡的冲突，以及图片编辑弹窗内按 Cmd/Ctrl+Z 误撤销背景画布的问题，并让 Ctrl/Cmd+拖动节点自动连线兼容 macOS。"
+      "text": "修复 Grsai 文本模型（如 gpt-6.2-sol、gpt-6.1-sol、gemini-3.8-flash 等）在无限画布 Agent 中因携带原生 tools 返回 HTTP 200 空回复的问题：Grsai 线路直走 <agent_plan> 协议，并为所有中转线路增加「携带 tools 返回 HTTP 200 空流时自动不带 tools 重试」的通用兜底机制。"
+    },
+    {
+      "type": "improve",
+      "text": "优化 Agent 智能改图与无限画布右侧 Agent 的 AI 回复排版：将模型短名称统一移至每条 AI 回复开头上方，以更轻盈淡雅的样式展示。"
     }
   ]
 }
