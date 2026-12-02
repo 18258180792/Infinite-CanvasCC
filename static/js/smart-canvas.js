@@ -35,7 +35,9 @@ const smartSnapGuidesEl = document.getElementById('smartSnapGuides');
 const imageEditModal = document.getElementById('imageEditModal');
 const smartLogModal = document.getElementById('smartLogModal');
 const smartLogList = document.getElementById('smartLogList');
+const smartLogToggle = document.getElementById('smartLogToggle');
 const smartShortcutModal = document.getElementById('smartShortcutModal');
+const smartShortcutToggle = document.getElementById('smartShortcutToggle');
 const smartWorkflowToggle = document.getElementById('smartWorkflowToggle');
 const smartWorkflowTransferModal = document.getElementById('smartWorkflowTransferModal');
 const smartWorkflowTransferSub = document.getElementById('smartWorkflowTransferSub');
@@ -948,6 +950,11 @@ function closeSmartWorkflowTransferModal(){
     smartWorkflowTransferModal?.classList.remove('open');
     smartWorkflowToggle?.classList.remove('active');
     smartWorkflowImportDropZone?.classList.remove('drag-over');
+}
+function toggleSmartWorkflowTransferModal(forceOpen){
+    const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : !smartWorkflowTransferModal?.classList.contains('open');
+    if(shouldOpen) openSmartWorkflowTransferModal();
+    else closeSmartWorkflowTransferModal();
 }
 function updateSmartWorkflowTransferMeta(){
     const payload = selectedSmartWorkflowPayload();
@@ -2751,6 +2758,66 @@ function exitZoomPreviewToNode(nodeId){
 function toggleZoomPreview(){
     if(zoomPreviewState) exitZoomPreview();
     else enterZoomPreview();
+}
+function resetSmartCanvasZoom(){
+    if(!shell) return false;
+    if(zoomPreviewState) exitZoomPreview();
+    const sw = shell.clientWidth || window.innerWidth || 1280;
+    const sh = shell.clientHeight || window.innerHeight || 800;
+    const oldScale = safeScale(viewport.scale);
+    const cx = (sw / 2 - viewport.x) / oldScale;
+    const cy = (sh / 2 - viewport.y) / oldScale;
+    viewport.scale = 1;
+    viewport.x = sw / 2 - cx;
+    viewport.y = sh / 2 - cy;
+    applyViewport();
+    scheduleViewportOnlySave();
+    toast('缩放已重置为 100%');
+    return true;
+}
+function stepSmartCanvasZoom(direction=1){
+    if(!shell) return false;
+    if(zoomPreviewState) exitZoomPreview();
+    const sw = shell.clientWidth || window.innerWidth || 1280;
+    const sh = shell.clientHeight || window.innerHeight || 800;
+    const oldScale = safeScale(viewport.scale);
+    const cx = (sw / 2 - viewport.x) / oldScale;
+    const cy = (sh / 2 - viewport.y) / oldScale;
+    const factor = direction > 0 ? 1.18 : 1 / 1.18;
+    viewport.scale = safeScale(oldScale * factor);
+    viewport.x = sw / 2 - cx * viewport.scale;
+    viewport.y = sh / 2 - cy * viewport.scale;
+    applyViewport();
+    scheduleViewportOnlySave();
+    return true;
+}
+function focusSelectedSmartNodes(){
+    if(!shell) return false;
+    const ids = selectedNodeIds();
+    const targetNodes = ids.map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    if(!targetNodes.length){
+        toast('请先选中至少一个节点');
+        return false;
+    }
+    if(zoomPreviewState) exitZoomPreview();
+    const rects = targetNodes.map(nodeRect);
+    const minX = Math.min(...rects.map(r => r.x));
+    const minY = Math.min(...rects.map(r => r.y));
+    const maxX = Math.max(...rects.map(r => r.x + r.width));
+    const maxY = Math.max(...rects.map(r => r.y + r.height));
+    const sw = shell.clientWidth || window.innerWidth || 1280;
+    const sh = shell.clientHeight || window.innerHeight || 800;
+    const boxW = Math.max(1, maxX - minX);
+    const boxH = Math.max(1, maxY - minY);
+    const nextScale = safeScale(Math.min(1.2, (sw - 160) / boxW, (sh - 180) / boxH));
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    viewport.scale = nextScale;
+    viewport.x = Math.round(sw / 2 - cx * viewport.scale);
+    viewport.y = Math.round(sh / 2 - cy * viewport.scale);
+    applyViewport();
+    scheduleViewportOnlySave();
+    return true;
 }
 function imageProviders(){
     return (apiProviders || []).filter(p => p.enabled !== false && p.id !== 'modelscope' && p.id !== 'volcengine' && (p.image_models || []).length);
@@ -6925,6 +6992,101 @@ function pasteNodes(){
     render();
     scheduleSave();
 }
+function toggleSmartNodeSelection(nodeId){
+    if(!nodeId) return;
+    const current = selectedNodeIds();
+    const exists = current.includes(nodeId);
+    const next = exists ? current.filter(item => item !== nodeId) : [...current, nodeId];
+    if(!next.length){
+        selectedId = '';
+        selectedIds = [];
+    } else if(next.length === 1){
+        selectedId = next[0];
+        selectedIds = [];
+    } else {
+        selectedId = '';
+        selectedIds = next;
+    }
+    selectedImage = {nodeId:'', index:-1};
+    if(smartCascadeAnyRunning()) smartCascadeSilentSelection = false;
+    render();
+}
+function selectAllSmartNodes(){
+    if(!canvas) return false;
+    const allIds = nodes.filter(n => n && n.id !== SMART_LOG_PREVIEW_NODE_ID).map(n => n.id);
+    if(!allIds.length) return false;
+    selectedId = allIds.length === 1 ? allIds[0] : '';
+    selectedIds = allIds.length > 1 ? allIds : [];
+    selectedImage = {nodeId:'', index:-1};
+    render();
+    toast(`已全选 ${allIds.length} 个节点`);
+    return true;
+}
+function duplicateSelectedSmartNodes(){
+    if(!canvas) return false;
+    const ids = selectedNodeIds();
+    const sourceNodes = ids.map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    if(!sourceNodes.length) return false;
+    pushUndo();
+    const idMap = new Map();
+    const copies = sourceNodes.map(n => {
+        const copy = cloneSmartNode(n, 44, 44);
+        idMap.set(n.id, copy.id);
+        return copy;
+    });
+    copies.forEach(copy => {
+        if(Array.isArray(copy.inputNodeIds)){
+            copy.inputNodeIds = copy.inputNodeIds.map(id => idMap.get(id)).filter(Boolean);
+        }
+        if(copy.sourceNodeId) copy.sourceNodeId = idMap.get(copy.sourceNodeId) || '';
+    });
+    const idSet = new Set(sourceNodes.map(n => n.id));
+    const newConnections = (canvas.connections || [])
+        .filter(conn => idSet.has(conn.from) && idSet.has(conn.to))
+        .map(conn => ({...conn, from:idMap.get(conn.from), to:idMap.get(conn.to)}))
+        .filter(conn => conn.from && conn.to && conn.from !== conn.to);
+    canvas.connections = [...(canvas.connections || []), ...newConnections];
+    nodes.push(...copies);
+    selectedId = copies.length === 1 ? copies[0].id : '';
+    selectedIds = copies.length > 1 ? copies.map(n => n.id) : [];
+    selectedImage = {nodeId:'', index:-1};
+    render();
+    scheduleSave();
+    toast(`已复制 ${copies.length} 个节点`);
+    return true;
+}
+let smartNudgeUndoActive = false;
+let smartNudgeUndoTimer = null;
+function nudgeSelectedSmartNodes(dx=0, dy=0){
+    if(!canvas || (!dx && !dy)) return false;
+    const ids = selectedNodeIds();
+    if(!ids.length) return false;
+    const expanded = new Set();
+    ids.forEach(id => {
+        const node = nodes.find(n => n.id === id);
+        if(!node) return;
+        expanded.add(node.id);
+        if(isSmartGroupNode(node)){
+            smartGroupMembers(node).forEach(member => expanded.add(member.id));
+        }
+    });
+    const targets = [...expanded].map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    if(!targets.length) return false;
+    if(!smartNudgeUndoActive){
+        pushUndo();
+        smartNudgeUndoActive = true;
+    }
+    clearTimeout(smartNudgeUndoTimer);
+    smartNudgeUndoTimer = setTimeout(() => { smartNudgeUndoActive = false; }, 400);
+    targets.forEach(node => {
+        node.x = Math.round((Number(node.x) || 0) + dx);
+        node.y = Math.round((Number(node.y) || 0) + dy);
+    });
+    render();
+    scheduleSave();
+    scheduleConnectionLayerRefresh();
+    return true;
+}
 // 跨页"素材库 → 画布"剪贴板：素材库管理页把所选素材写进这个 localStorage key，
 // 画布里按 Ctrl+V 读取并批量生成图片节点（网格平铺），用完即清空（一次性）。
 const SMART_CANVAS_ASSET_INBOX_KEY = 'smart_canvas_asset_inbox';
@@ -8037,16 +8199,300 @@ function openSmartCanvasLog(){
     if(!canvas) return;
     renderSmartCanvasLog();
     smartLogModal.classList.add('open');
+    smartLogToggle?.classList.add('active');
 }
 function closeSmartCanvasLog(){
     smartLogModal.classList.remove('open');
+    smartLogToggle?.classList.remove('active');
+}
+function toggleSmartCanvasLog(forceOpen){
+    const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : !smartLogModal?.classList.contains('open');
+    if(shouldOpen) openSmartCanvasLog();
+    else closeSmartCanvasLog();
+}
+const SMART_SHORTCUT_OS_KEY = 'smart_canvas_shortcut_os';
+function detectDefaultShortcutOs(){
+    try {
+        const nav = typeof navigator !== 'undefined' ? navigator : null;
+        const platform = `${nav?.platform || ''} ${nav?.userAgent || ''}`;
+        return /mac|iphone|ipad|ipod/i.test(platform) ? 'mac' : 'win';
+    } catch {
+        return 'win';
+    }
+}
+function loadShortcutOsMode(){
+    try {
+        const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(SMART_SHORTCUT_OS_KEY) : '';
+        if(saved === 'win' || saved === 'mac') return saved;
+    } catch {}
+    return detectDefaultShortcutOs();
+}
+let shortcutOsMode = loadShortcutOsMode();
+let shortcutAdvancedCollapsed = true;
+const SMART_SHORTCUT_COLUMNS = [
+    {
+        id:'create-edit',
+        title:'创作与编辑',
+        icon:'sparkles',
+        items:[
+            { desc:'合并分组', combos:[['mod', 'G']] },
+            { desc:'释放分组', combos:[['mod', 'shift', 'G']] },
+            { desc:'复制 / 粘贴', combos:[['mod', 'C'], ['V']] },
+            { desc:'原地快速复制', combos:[['mod', 'D']] },
+            { desc:'拖动复制节点', combos:[['alt', 'mouse-left']] },
+            { desc:'复制并保留连线', combos:[['alt', 'shift', 'mouse-left']] },
+            { desc:'运行当前节点', combos:[['mod', 'enter']] },
+            { desc:'一键级联运行', combos:[['mod', 'shift', 'enter']] }
+        ]
+    },
+    {
+        id:'zoom-view',
+        title:'缩放与视图',
+        icon:'zoom-in',
+        items:[
+            { desc:'滚轮缩放', combos:[['mouse-wheel']] },
+            { desc:'放大画布', combos:[['mod', '+']] },
+            { desc:'缩小画布', combos:[['mod', '-']] },
+            { desc:'重置为 100%', combos:[['mod', '0']] },
+            { desc:'适应全画布', combos:[['shift', '1']] },
+            { desc:'聚焦选中节点', combos:[['shift', '2']] },
+            { desc:'全景缩小预览', combos:[['Z']] }
+        ]
+    },
+    {
+        id:'pan-select',
+        title:'画布移动与选择',
+        icon:'hand',
+        items:[
+            { desc:'空格平移画布', combos:[['space', 'mouse-left']] },
+            { desc:'空白处拖动画布', combos:[['mouse-left', '空白']] },
+            { desc:'中键拖动画布', combos:[['mouse-middle']] },
+            { desc:'框选多个节点', combos:[['mod', 'mouse-left']] },
+            { desc:'加选 / 取消选中', combos:[['shift', 'mouse-left']] },
+            { desc:'快捷创建菜单', combos:[['mouse-dbl']] },
+            { desc:'右键快捷菜单', combos:[['mouse-right']] }
+        ]
+    },
+    {
+        id:'control-search',
+        title:'常用控制与搜索',
+        icon:'sliders-horizontal',
+        items:[
+            { desc:'撤销上一步', combos:[['mod', 'Z']] },
+            { desc:'恢复 / 重做', combos:[['mod', 'shift', 'Z']] },
+            { desc:'画布搜索 / 大纲', combos:[['mod', 'F']] },
+            { desc:'AI Agent 助手', combos:[['mod', 'K']] },
+            { desc:'打开 / 关闭资产库', combos:[['A']] },
+            { desc:'整理迭代故事板', combos:[['shift', 'A']] },
+            { desc:'删除选中节点', combos:[['del']] }
+        ]
+    }
+];
+const SMART_SHORTCUT_ADVANCED_COLUMNS = [
+    {
+        id:'quick-create',
+        title:'快速新建与面板',
+        icon:'plus-circle',
+        items:[
+            { desc:'新建提示词节点', combos:[['T']] },
+            { desc:'快速上传媒体', combos:[['U']] },
+            { desc:'新建循环节点', combos:[['L']] },
+            { desc:'新建 MiniMax 节点', combos:[['M']] },
+            { desc:'工作流导入导出', combos:[['W']] },
+            { desc:'生成日志面板', combos:[['G']] },
+            { desc:'标星 / 取消定稿', combos:[['S']] },
+            { desc:'行内重命名节点', combos:[['F2']] },
+            { desc:'关闭弹窗或面板', combos:[['esc']] }
+        ]
+    },
+    {
+        id:'align-connect',
+        title:'对齐、连线与微调',
+        icon:'align-left',
+        items:[
+            { desc:'全选画布节点', combos:[['mod', 'A']] },
+            { desc:'微调位置（10px）', combos:[['↑↓←→']] },
+            { desc:'大步微调（40px）', combos:[['shift', '↑↓←→']] },
+            { desc:'单手框选节点', combos:[['R', 'mouse-left']] },
+            { desc:'拖动自动连线/入组', combos:[['mod', 'mouse-left']] },
+            { desc:'划断 / 双击断线', combos:[['shift', 'mouse-left'], ['mouse-dbl']] },
+            { desc:'左 / 水平居中 / 右对齐', combos:[['alt', 'A'], ['H'], ['D']] },
+            { desc:'顶 / 垂直居中 / 底对齐', combos:[['alt', 'W'], ['V'], ['S']] },
+            { desc:'网格整齐排列', combos:[['shift', 'G']] }
+        ]
+    },
+    {
+        id:'editor-timeline',
+        title:'图片编辑与时间轴',
+        icon:'image',
+        items:[
+            { desc:'预览切图 / 逐帧', combos:[['←'], ['→']] },
+            { desc:'预览对比原图', combos:[['C']] },
+            { desc:'切换编辑模式', combos:[['1~7']] },
+            { desc:'缩小 / 放大笔刷', combos:[['['], [']']] },
+            { desc:'撤销 / 重做涂鸦', combos:[['mod', 'Z'], ['mod', 'shift', 'Z']] },
+            { desc:'重置预览缩放', combos:[['mouse-dbl']] },
+            { desc:'时间轴播放 / 暂停', combos:[['space']] },
+            { desc:'缩放时间轴', combos:[['mod', 'mouse-wheel']] },
+            { desc:'Agent 发送 / 换行', combos:[['enter'], ['shift', 'enter']] }
+        ]
+    }
+];
+function shortcutVisualIconSvg(token){
+    if(token === 'mouse-left'){
+        return `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="1.75" width="9" height="12.5" rx="4.5" stroke="currentColor" stroke-width="1.25"/><path d="M4.1 6.4V5.6A3.9 3.9 0 0 1 7.8 2.3V6.4H4.1Z" fill="#0284c7"/><path d="M8 2V6.5M3.8 6.5H12.2" stroke="currentColor" stroke-width="1.1"/></svg>`;
+    }
+    if(token === 'mouse-right'){
+        return `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="1.75" width="9" height="12.5" rx="4.5" stroke="currentColor" stroke-width="1.25"/><path d="M8.2 2.3A3.9 3.9 0 0 1 11.9 5.6V6.4H8.2V2.3Z" fill="#0284c7"/><path d="M8 2V6.5M3.8 6.5H12.2" stroke="currentColor" stroke-width="1.1"/></svg>`;
+    }
+    if(token === 'mouse-middle'){
+        return `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="1.75" width="9" height="12.5" rx="4.5" stroke="currentColor" stroke-width="1.25"/><path d="M8 2V6.5M3.8 6.5H12.2" stroke="currentColor" stroke-width="1.1"/><rect x="6.9" y="3.1" width="2.2" height="3" rx="1.1" fill="#0284c7"/></svg>`;
+    }
+    if(token === 'mouse-wheel'){
+        return `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="2.4" width="9" height="11.6" rx="4.5" stroke="currentColor" stroke-width="1.25"/><path d="M3.8 6.8H12.2" stroke="currentColor" stroke-width="1.1"/><rect x="7" y="3.5" width="2" height="2.6" rx="1" fill="#0284c7"/><path d="M6.4 1.4L8 0.4L9.6 1.4M6.4 14.6L8 15.6L9.6 14.6" stroke="#0284c7" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    if(token === 'mouse-dbl'){
+        return `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="2.2" width="9" height="12" rx="4.5" stroke="currentColor" stroke-width="1.25"/><path d="M4.1 6.7V5.9A3.9 3.9 0 0 1 7.8 2.7V6.7H4.1Z" fill="#0284c7"/><path d="M8 2.4V6.8M3.8 6.8H12.2" stroke="currentColor" stroke-width="1.1"/><path d="M1.9 3.6C2.4 2.2 3.4 1.3 4.8 0.9" stroke="#0284c7" stroke-width="1.25" stroke-linecap="round"/></svg>`;
+    }
+    return '';
+}
+function formatShortcutKeyToken(token, os=shortcutOsMode){
+    const isMac = os === 'mac';
+    const raw = String(token || '');
+    const lower = raw.toLowerCase();
+    if(lower === 'mod') return isMac ? '⌘' : 'Ctrl';
+    if(lower === 'alt') return isMac ? '⌥' : 'Alt';
+    if(lower === 'shift') return isMac ? '⇧' : 'Shift';
+    if(lower === 'enter') return isMac ? '↵' : 'Enter';
+    if(lower === 'del') return isMac ? '⌫' : 'Del';
+    if(lower === 'space') return 'Space';
+    if(lower === 'esc') return 'Esc';
+    return raw;
+}
+function shortcutLegendText(os=shortcutOsMode){
+    return os === 'mac'
+        ? 'Mac 键位：⌘ Command · ⌥ Option · ⇧ Shift · ↵ Return · ⌫ Delete'
+        : 'Win 键位：Ctrl / Alt / Shift · 右上角可切换 Mac';
+}
+function renderShortcutTokenHtml(token, os){
+    const svg = shortcutVisualIconSvg(token);
+    if(svg){
+        const titles = {
+            'mouse-left':'左键拖动或点击',
+            'mouse-right':'鼠标右键',
+            'mouse-middle':'鼠标中键拖动',
+            'mouse-wheel':'鼠标滚轮',
+            'mouse-dbl':'鼠标左键双击'
+        };
+        return `<span class="shortcut-icon-chip" title="${escapeHtml(titles[token] || '')}">${svg}</span>`;
+    }
+    return `<kbd>${escapeHtml(formatShortcutKeyToken(token, os))}</kbd>`;
+}
+function renderShortcutItemHtml(item, os){
+    const combosHtml = (item.combos || []).map(combo => combo.map(tok => renderShortcutTokenHtml(tok, os)).join('')).join('<span class="shortcut-sep">/</span>');
+    return `<div class="shortcut-row"><span class="shortcut-desc">${escapeHtml(item.desc)}</span><span class="shortcut-keys">${combosHtml}</span></div>`;
+}
+function renderShortcutColumnHtml(col, os){
+    const rowsHtml = (col.items || []).map(item => renderShortcutItemHtml(item, os)).join('');
+    const iconHtml = col.icon ? `<i data-lucide="${escapeHtml(col.icon)}"></i>` : '';
+    return `<div class="shortcut-col" data-shortcut-col="${escapeHtml(col.id)}">
+        <div class="shortcut-col-title">${iconHtml}<span>${escapeHtml(col.title)}</span></div>
+        ${rowsHtml}
+    </div>`;
+}
+function syncShortcutExpandAllButton(){
+    const btn = document.getElementById('shortcutExpandAllBtn');
+    if(!btn) return;
+    btn.textContent = shortcutAdvancedCollapsed ? '展开更多' : '收起更多';
+}
+function renderSmartCanvasShortcuts(){
+    const os = shortcutOsMode === 'mac' ? 'mac' : 'win';
+    const winBtn = document.getElementById('shortcutOsWin');
+    const macBtn = document.getElementById('shortcutOsMac');
+    if(winBtn){
+        winBtn.classList.toggle('active', os === 'win');
+        winBtn.setAttribute('aria-selected', os === 'win' ? 'true' : 'false');
+    }
+    if(macBtn){
+        macBtn.classList.toggle('active', os === 'mac');
+        macBtn.setAttribute('aria-selected', os === 'mac' ? 'true' : 'false');
+    }
+    const legendEl = document.getElementById('smartShortcutLegend');
+    if(legendEl) legendEl.textContent = shortcutLegendText(os);
+    const bodyEl = document.getElementById('smartShortcutBody');
+    if(bodyEl){
+        const mainGridHtml = `<div class="shortcut-cols-4">${SMART_SHORTCUT_COLUMNS.map(col => renderShortcutColumnHtml(col, os)).join('')}</div>`;
+        const advCount = SMART_SHORTCUT_ADVANCED_COLUMNS.reduce((acc, col) => acc + (col.items?.length || 0), 0);
+        const advGridHtml = `<div class="shortcut-cols-3">${SMART_SHORTCUT_ADVANCED_COLUMNS.map(col => renderShortcutColumnHtml(col, os)).join('')}</div>`;
+        const advDrawerHtml = `<section class="shortcut-advanced-drawer${shortcutAdvancedCollapsed ? ' collapsed' : ''}" id="smartShortcutAdvancedDrawer">
+            <button class="shortcut-advanced-head" type="button" data-shortcut-advanced-toggle="1" aria-expanded="${shortcutAdvancedCollapsed ? 'false' : 'true'}">
+                <span class="shortcut-advanced-title">
+                    <span>进阶与专项快捷键</span>
+                    <span class="shortcut-advanced-sub">快速新建 · 对齐连线 · 图片编辑与时间轴</span>
+                </span>
+                <span class="shortcut-group-meta">
+                    <span class="shortcut-group-count">${advCount}</span>
+                    <i data-lucide="chevron-down" class="shortcut-group-chevron"></i>
+                </span>
+            </button>
+            <div class="shortcut-advanced-body">${advGridHtml}</div>
+        </section>`;
+        bodyEl.innerHTML = mainGridHtml + advDrawerHtml;
+    }
+    syncShortcutExpandAllButton();
+    try { refreshIcons(); } catch {}
+}
+function setShortcutOsMode(nextOs){
+    shortcutOsMode = nextOs === 'mac' ? 'mac' : 'win';
+    try { localStorage.setItem(SMART_SHORTCUT_OS_KEY, shortcutOsMode); } catch {}
+    renderSmartCanvasShortcuts();
+}
+function toggleShortcutAdvancedDrawer(forceCollapsed){
+    shortcutAdvancedCollapsed = typeof forceCollapsed === 'boolean' ? forceCollapsed : !shortcutAdvancedCollapsed;
+    const drawer = document.getElementById('smartShortcutAdvancedDrawer');
+    const toggleBtn = drawer?.querySelector?.('[data-shortcut-advanced-toggle]');
+    if(drawer) drawer.classList.toggle('collapsed', shortcutAdvancedCollapsed);
+    if(toggleBtn) toggleBtn.setAttribute('aria-expanded', shortcutAdvancedCollapsed ? 'false' : 'true');
+    syncShortcutExpandAllButton();
+    if(!shortcutAdvancedCollapsed && drawer?.scrollIntoView){
+        drawer.scrollIntoView({block:'nearest', behavior:'smooth'});
+    }
+}
+let smartShortcutEventsBound = false;
+function bindSmartShortcutPanelEvents(){
+    if(smartShortcutEventsBound || !smartShortcutModal) return;
+    smartShortcutEventsBound = true;
+    const target = smartShortcutModal.querySelector?.('.shortcut-panel') || smartShortcutModal;
+    target.addEventListener('click', e => {
+        e.stopPropagation();
+        const osBtn = e.target.closest?.('[data-shortcut-os]');
+        if(osBtn){
+            e.preventDefault();
+            setShortcutOsMode(osBtn.dataset.shortcutOs);
+            return;
+        }
+        if(e.target.closest?.('#shortcutExpandAllBtn') || e.target.closest?.('[data-shortcut-advanced-toggle]')){
+            e.preventDefault();
+            toggleShortcutAdvancedDrawer();
+        }
+    });
 }
 function openSmartCanvasShortcuts(){
     smartShortcutModal?.classList.add('open');
-    refreshIcons();
+    smartShortcutToggle?.classList.add('active');
+    bindSmartShortcutPanelEvents();
+    renderSmartCanvasShortcuts();
+    const bodyEl = document.getElementById('smartShortcutBody');
+    if(bodyEl) bodyEl.scrollTop = 0;
 }
 function closeSmartCanvasShortcuts(){
     smartShortcutModal?.classList.remove('open');
+    smartShortcutToggle?.classList.remove('active');
+}
+function toggleSmartCanvasShortcuts(forceOpen){
+    const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : !smartShortcutModal?.classList.contains('open');
+    if(shouldOpen) openSmartCanvasShortcuts();
+    else closeSmartCanvasShortcuts();
 }
 function promptNodeBodyHtml(node){
     node.llmProvider = resolveChatProviderId(node.llmProvider || '');
@@ -10699,6 +11145,10 @@ function bindSingleNodeEvents(el){
             if(Date.now() < suppressNodeClickUntil) return;
             const node = nodes.find(n => n.id === id);
             hideRunTimerForNode(node);
+            if(e.shiftKey){
+                toggleSmartNodeSelection(id);
+                return;
+            }
             const alreadySelected = selectedId === id && selectedIds.length === 0 && selectedImage.nodeId === '';
             selectedId = id;
             selectedIds = [];
@@ -10872,6 +11322,11 @@ function bindSingleNodeEvents(el){
                 e.stopPropagation();
                 e.stopImmediatePropagation();
                 if(Date.now() < suppressImageClickUntil) return;
+                if(e.shiftKey){
+                    clearImageClickTimer();
+                    toggleSmartNodeSelection(id);
+                    return;
+                }
                 const target = thumbTarget();
                 const owner = nodes.find(n => n.id === id);
                 if(mediaKindForItem(target.image || {}) === 'video'){
@@ -10985,7 +11440,7 @@ function bindSingleNodeEvents(el){
                 const n = nodes.find(x => x.id === dragId);
                 return n ? {id:n.id, ox:Number(n.x) || 0, oy:Number(n.y) || 0} : null;
             }).filter(Boolean);
-            dragState = {id:node.id, startX:e.clientX, startY:e.clientY, ox:node.x || 0, oy:node.y || 0, group, groupIds:group.map(item => item.id), ctrlGroup:Boolean(e.ctrlKey)};
+            dragState = {id:node.id, startX:e.clientX, startY:e.clientY, ox:node.x || 0, oy:node.y || 0, group, groupIds:group.map(item => item.id), ctrlGroup:Boolean(e.ctrlKey || e.metaKey)};
             document.body.classList.add('smart-node-drag');
             capturePendingUndo();
         };
@@ -12499,6 +12954,19 @@ function redoEditDrawing(){
     editDrawUndoStack.push(editDrawSnapshot());
     restoreEditDrawSnapshot(editDrawRedoStack.pop());
     syncEditDrawingHistoryButtons();
+}
+function adjustImageEditBrushSize(delta){
+    const inputId = imageEditMode === 'mask' ? 'maskBrushSize' : (imageEditMode === 'brush' ? 'paintBrushSize' : '');
+    if(!inputId) return false;
+    const input = document.getElementById(inputId);
+    if(!input) return false;
+    const min = Number(input.min || 2);
+    const max = Number(input.max || 160);
+    const next = Math.max(min, Math.min(max, Number(input.value || 14) + delta));
+    input.value = String(next);
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+    toast(`笔刷尺寸：${next}px`);
+    return true;
 }
 function editCanvasHasPixels(){
     if(editTextHasContent()) return true;
@@ -18979,6 +19447,23 @@ function createNodeFromMenu(type){
     createMenuGroupId = '';
     return created;
 }
+function createSmartNodeAtCursor(type){
+    if(!canvas) return null;
+    const p = lastMouseWorld || viewportCenter();
+    closeCreateMenu();
+    if(type === 'prompt') return createPromptNode(p.x - 158, p.y - 97);
+    if(type === 'loop') return createLoopNode(p.x - 135, p.y - 95);
+    if(type === 'minimax') return createMinimaxNode(p.x - 520, p.y - 320);
+    return null;
+}
+function triggerSmartQuickUpload(){
+    if(!canvas) return false;
+    closeCreateMenu();
+    pendingGroupUploadPoint = lastMouseWorld || viewportCenter();
+    uploadTargetId = '';
+    fileInput?.click();
+    return true;
+}
 const SMART_CANVAS_PAN_OVERLAY_SELECTOR = '.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop';
 const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.node-drop,.mini-x,.smart-node-floating-menu,.node-resize-handle,.thumb-item,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,.image-name-badge,.image-delete,.smart-group-member-grab';
 const SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR = '.mini-x,.smart-node-floating-menu,.node-resize-handle,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,[contenteditable="true"],.image-name-badge,.image-delete,.smart-group-member-grab';
@@ -19715,8 +20200,92 @@ window.addEventListener('paste', e => {
 });
 window.addEventListener('keydown', e => {
     const key = String(e.key || '').toLowerCase();
-    if((e.code === 'Space' || e.key === ' ') && !isEditableTarget(e.target)) isSpaceKeyDown = true;
-    if((e.code === 'Space' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableTarget(e.target)){
+    const editable = isEditableTarget(e.target);
+    if((e.code === 'Space' || e.key === ' ') && !editable) isSpaceKeyDown = true;
+    if(key === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey && !editable) isRKeyDown = true;
+
+    if((e.key === '?' || (e.shiftKey && e.code === 'Slash')) && !e.ctrlKey && !e.metaKey && !e.altKey && !editable){
+        e.preventDefault();
+        toggleSmartCanvasShortcuts();
+        return;
+    }
+
+    if((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === 'k' && !imageEditModal.classList.contains('open')){
+        e.preventDefault();
+        window.SmartCanvasAgentApi?.toggleOpen?.();
+        return;
+    }
+
+    const inComposerPrompt = Boolean(e.target?.closest?.('#promptInput'));
+    if((e.ctrlKey || e.metaKey) && !e.altKey && e.key === 'Enter' && !e.isComposing && !imageEditModal.classList.contains('open') && (!editable || inComposerPrompt)){
+        e.preventDefault();
+        if(e.shiftKey){
+            if(cascadeRunBtn && cascadeRunBtn.style.display !== 'none' && !cascadeRunBtn.disabled) cascadeRunBtn.click();
+        } else {
+            if(runBtn && !runBtn.disabled) runGeneration();
+        }
+        return;
+    }
+
+    if(imageEditModal.classList.contains('open')){
+        if(e.key === 'Escape'){
+            e.preventDefault();
+            closeImageEditor();
+            return;
+        }
+        if(editable) return;
+        if((e.ctrlKey || e.metaKey) && !e.altKey && ((e.shiftKey && key === 'z') || (!e.shiftKey && key === 'y'))){
+            e.preventDefault();
+            if(imageEditMode === 'mask' || imageEditMode === 'brush') redoEditDrawing();
+            return;
+        }
+        if((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === 'z'){
+            e.preventDefault();
+            if(imageEditMode === 'mask' || imageEditMode === 'brush') undoEditDrawing();
+            else if(imageEditMode === 'grid' && gridCustomMode) undoGridCustomLine();
+            return;
+        }
+        if(imageEditMode === 'preview'){
+            if(e.key === 'ArrowLeft' || e.key === 'ArrowRight'){
+                e.preventDefault();
+                if(!seekPreviewVideoFrames(e.key === 'ArrowLeft' ? -1 : 1)){
+                    navigatePreviewImage(e.key === 'ArrowLeft' ? -1 : 1);
+                }
+                return;
+            }
+            if(!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && key === 'c'){
+                const compareBtn = document.getElementById('compareToggleBtn');
+                if(compareBtn && compareBtn.style.display !== 'none'){
+                    e.preventDefault();
+                    togglePreviewCompare();
+                }
+                return;
+            }
+        }
+        if(!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey){
+            if(e.key === '['){
+                e.preventDefault();
+                adjustImageEditBrushSize(-6);
+                return;
+            }
+            if(e.key === ']'){
+                e.preventDefault();
+                adjustImageEditBrushSize(6);
+                return;
+            }
+            const modeMap = {'1':'preview','2':'crop','3':'outpaint','4':'mask','5':'brush','6':'resize','7':'grid'};
+            if(modeMap[e.key]){
+                e.preventDefault();
+                setImageEditMode(modeMap[e.key], true);
+                return;
+            }
+        }
+        return;
+    }
+
+    if(editable) return;
+
+    if((e.code === 'Space' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey){
         const active = selectedNode();
         if(active?.type === 'smart-minimax'){
             const nodeEl = [...(world?.querySelectorAll?.('.image-node') || [])].find(item => item.dataset.id === active.id);
@@ -19728,17 +20297,114 @@ window.addEventListener('keydown', e => {
             }
         }
     }
-    if(key === 'r' && !isEditableTarget(e.target)) isRKeyDown = true;
-    if(imageEditModal.classList.contains('open') && imageEditMode === 'preview' && !isEditableTarget(e.target)){
-        if(e.key === 'ArrowLeft' || e.key === 'ArrowRight'){
+
+    if(!e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey){
+        if(e.code === 'Digit1'){
             e.preventDefault();
-            if(!seekPreviewVideoFrames(e.key === 'ArrowLeft' ? -1 : 1)){
-                navigatePreviewImage(e.key === 'ArrowLeft' ? -1 : 1);
-            }
+            if(zoomPreviewState) exitZoomPreview();
+            fitAllNodesViewport();
+            return;
+        }
+        if(e.code === 'Digit2'){
+            e.preventDefault();
+            focusSelectedSmartNodes();
+            return;
+        }
+        if(key === 'a'){
+            e.preventDefault();
+            arrangeSelectedSmartNodes();
+            return;
+        }
+        if(key === 'g'){
+            e.preventDefault();
+            alignSelectedSmartNodes('pack-grid');
             return;
         }
     }
-    if(!e.ctrlKey && !e.metaKey && !e.altKey && !isEditableTarget(e.target)){
+
+    if(e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey){
+        const altAlignMap = {
+            KeyA:'align-left',
+            KeyH:'align-center-x',
+            KeyD:'align-right',
+            KeyW:'align-top',
+            KeyV:'align-center-y',
+            KeyS:'align-bottom'
+        };
+        const alignMode = altAlignMap[e.code];
+        if(alignMode && selectedNodeIds().length >= 2){
+            e.preventDefault();
+            alignSelectedSmartNodes(alignMode);
+            return;
+        }
+    }
+
+    if((e.ctrlKey || e.metaKey) && !e.altKey){
+        if(key === '0'){
+            e.preventDefault();
+            resetSmartCanvasZoom();
+            return;
+        }
+        if(key === '=' || key === '+'){
+            e.preventDefault();
+            stepSmartCanvasZoom(1);
+            return;
+        }
+        if(key === '-'){
+            e.preventDefault();
+            stepSmartCanvasZoom(-1);
+            return;
+        }
+        if(key === 'a' && !e.shiftKey){
+            e.preventDefault();
+            selectAllSmartNodes();
+            return;
+        }
+        if(key === 'd' && !e.shiftKey){
+            e.preventDefault();
+            duplicateSelectedSmartNodes();
+            return;
+        }
+        if(key === 'c'){
+            const selectionText = window.getSelection?.().toString() || '';
+            if(selectionText) return;
+            e.preventDefault();
+            copySelectedNodes();
+            return;
+        }
+        if(key === 'v' && nodeClipboard?.nodes?.length){
+            const requestedAt = Date.now();
+            setTimeout(() => {
+                if(lastImagePasteAt >= requestedAt) return;
+                if(lastNodePasteAt >= requestedAt) return;
+                pasteNodes();
+            }, 90);
+            return;
+        }
+        if((e.shiftKey && key === 'z') || (!e.shiftKey && key === 'y')){
+            e.preventDefault();
+            performRedo();
+            return;
+        }
+        if(!e.shiftKey && key === 'z'){
+            e.preventDefault();
+            performUndo();
+            return;
+        }
+        if(e.shiftKey && key === 'g'){
+            e.preventDefault();
+            const ids = selectedIds.length ? selectedIds.slice() : (selectedId ? [selectedId] : []);
+            const ok = ids.map(id => ungroupNode(id)).some(Boolean);
+            if(ok) return;
+        }
+        if(key === 'g' && !e.shiftKey){
+            e.preventDefault();
+            groupSelectedNodes();
+            return;
+        }
+    }
+
+    if(!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey){
         if(key === 'z'){
             if(e.repeat) return;
             e.preventDefault();
@@ -19751,58 +20417,94 @@ window.addEventListener('keydown', e => {
             toggleAssetLibrary();
             return;
         }
+        if(key === '0'){
+            e.preventDefault();
+            resetSmartCanvasZoom();
+            return;
+        }
+        if(e.key === '=' || e.key === '+'){
+            e.preventDefault();
+            stepSmartCanvasZoom(1);
+            return;
+        }
+        if(e.key === '-'){
+            e.preventDefault();
+            stepSmartCanvasZoom(-1);
+            return;
+        }
+        if(key === 't'){
+            if(e.repeat) return;
+            e.preventDefault();
+            createSmartNodeAtCursor('prompt');
+            return;
+        }
+        if(key === 'u'){
+            if(e.repeat) return;
+            e.preventDefault();
+            triggerSmartQuickUpload();
+            return;
+        }
+        if(key === 'l'){
+            if(e.repeat) return;
+            e.preventDefault();
+            createSmartNodeAtCursor('loop');
+            return;
+        }
+        if(key === 'm'){
+            if(e.repeat) return;
+            e.preventDefault();
+            createSmartNodeAtCursor('minimax');
+            return;
+        }
+        if(key === 'w'){
+            if(e.repeat) return;
+            e.preventDefault();
+            toggleSmartWorkflowTransferModal();
+            return;
+        }
+        if(key === 'g'){
+            if(e.repeat) return;
+            e.preventDefault();
+            toggleSmartCanvasLog();
+            return;
+        }
+        if(key === 's'){
+            if(e.repeat) return;
+            const ids = selectedNodeIds();
+            if(ids.length && window.SmartCanvasAgentApi?.toggleNodeStarred){
+                e.preventDefault();
+                ids.forEach(id => window.SmartCanvasAgentApi.toggleNodeStarred(id));
+            }
+            return;
+        }
+        if(e.key === 'F2'){
+            const ids = selectedNodeIds();
+            if(ids.length === 1 && window.SmartCanvasAgentApi?.startRenameNode){
+                e.preventDefault();
+                window.SmartCanvasAgentApi.startRenameNode(ids[0]);
+            }
+            return;
+        }
     }
-    if((e.ctrlKey || e.metaKey) && key === 'c' && !isEditableTarget(e.target)){
-        const selectionText = window.getSelection?.().toString() || '';
-        if(selectionText) return;
-        e.preventDefault();
-        copySelectedNodes();
-        return;
+
+    if(!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight')){
+        if(selectedNodeIds().length){
+            e.preventDefault();
+            const step = e.shiftKey ? 40 : 10;
+            const dx = e.key === 'ArrowLeft' ? -step : (e.key === 'ArrowRight' ? step : 0);
+            const dy = e.key === 'ArrowUp' ? -step : (e.key === 'ArrowDown' ? step : 0);
+            nudgeSelectedSmartNodes(dx, dy);
+            return;
+        }
     }
-    if((e.ctrlKey || e.metaKey) && key === 'v' && !isEditableTarget(e.target) && nodeClipboard?.nodes?.length){
-        const requestedAt = Date.now();
-        setTimeout(() => {
-            if(lastImagePasteAt >= requestedAt) return;
-            if(lastNodePasteAt >= requestedAt) return;
-            pasteNodes();
-        }, 90);
-    }
-    if(!e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey && key === 'a' && !isEditableTarget(e.target)){
-        e.preventDefault();
-        arrangeSelectedSmartNodes();
-        return;
-    }
-    if(e.key === 'Escape' && imageEditModal.classList.contains('open')){
-        closeImageEditor();
-        return;
-    }
-    if((e.ctrlKey || e.metaKey) && ((e.shiftKey && key === 'z') || (!e.shiftKey && key === 'y')) && !isEditableTarget(e.target)){
-        e.preventDefault();
-        performRedo();
-        return;
-    }
-    if((e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'z' && !isEditableTarget(e.target)){
-        e.preventDefault();
-        performUndo();
-        return;
-    }
-    if((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedIds.length) && !isEditableTarget(e.target)){
+
+    if((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedIds.length)){
         e.preventDefault();
         const ids = selectedIds.length ? selectedIds.slice() : [selectedId];
         pushUndo();
         ids.forEach(id => { undoSuppressed = true; deleteNode(id); undoSuppressed = false; });
         render();
         scheduleSave();
-    }
-    if((e.ctrlKey || e.metaKey) && e.shiftKey && key === 'g' && !isEditableTarget(e.target)){
-        e.preventDefault();
-        const ids = selectedIds.length ? selectedIds.slice() : (selectedId ? [selectedId] : []);
-        const ok = ids.map(id => ungroupNode(id)).some(Boolean);
-        if(ok) return;
-    }
-    if((e.ctrlKey || e.metaKey) && key === 'g' && !e.shiftKey && !isEditableTarget(e.target)){
-        e.preventDefault();
-        groupSelectedNodes();
     }
 });
 window.addEventListener('keyup', e => {

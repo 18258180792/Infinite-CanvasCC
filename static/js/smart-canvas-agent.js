@@ -5604,6 +5604,21 @@
         }
         if (typeof window !== 'undefined') {
             window.__onSmartCanvasViewportVirtualSync = syncLineageHighlight;
+            window.SmartCanvasAgentApi = {
+                isOpen: () => Boolean(state.open),
+                setOpen: open => setAgentOpen(Boolean(open)),
+                toggleOpen: () => setAgentOpen(!state.open),
+                toggleNodeStarred: nodeId => toggleNodeStarred(nodeId),
+                startRenameNode: nodeId => {
+                    if (!nodeId || typeof world === 'undefined' || !world) return false;
+                    const safeId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(nodeId)) : String(nodeId).replace(/"/g, '\\"');
+                    const titleEl = world.querySelector(`[data-rename-node="${safeId}"]`);
+                    if (!titleEl) return false;
+                    startInlineNodeRename(nodeId, titleEl);
+                    return true;
+                },
+                focusNodeById: (nodeId, selectAndOpenComposer = false) => focusCanvasNodeById(nodeId, selectAndOpenComposer)
+            };
         }
     }
 
