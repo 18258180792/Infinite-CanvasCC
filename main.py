@@ -11899,14 +11899,8 @@ CHAT_RATIO_SIZE_OPTIONS = {
     "16:9": ("1280x720", "1920x1080", "2560x1440"),
 }
 
-def chat_prompt_size_override(message, current_size=""):
+def chat_prompt_aspect_ratio_override(message):
     text = str(message or "")
-    direct = re.search(r"(?<!\d)([1-9]\d{2,4})\s*[xX×*]\s*([1-9]\d{2,4})(?!\d)", text)
-    if direct:
-        width, height = int(direct.group(1)), int(direct.group(2))
-        if width >= 256 and height >= 256:
-            return f"{width}x{height}"
-
     normalized = (
         text.replace("：", ":")
         .replace("﹕", ":")
@@ -11915,10 +11909,24 @@ def chat_prompt_size_override(message, current_size=""):
         .replace("／", "/")
         .replace("/", ":")
     )
-    ratio_match = re.search(r"(?<!\d)(1|2|3|4|9|16)\s*:\s*(1|2|3|4|9|16)(?!\d)", normalized)
+    ratio_match = re.search(r"(?<!\d)(1|2|3|4|9|16|21)\s*:\s*(1|2|3|4|9|16|21)(?!\d)", normalized)
     if not ratio_match:
         return ""
     ratio = f"{int(ratio_match.group(1))}:{int(ratio_match.group(2))}"
+    return ratio if ratio in CHAT_RATIO_SIZE_OPTIONS else ""
+
+
+def chat_prompt_size_override(message, current_size=""):
+    text = str(message or "")
+    direct = re.search(r"(?<!\d)([1-9]\d{2,4})\s*[xX×*]\s*([1-9]\d{2,4})(?!\d)", text)
+    if direct:
+        width, height = int(direct.group(1)), int(direct.group(2))
+        if width >= 256 and height >= 256:
+            return f"{width}x{height}"
+
+    ratio = chat_prompt_aspect_ratio_override(text)
+    if not ratio:
+        return ""
     options = CHAT_RATIO_SIZE_OPTIONS.get(ratio)
     if not options:
         return ""
@@ -14560,10 +14568,26 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
 
 def upstream_message_from_record(item, include_images: bool = True, max_image_size: int = 1280):
     role = item.get("role")
-    if role not in {"user", "assistant"} or item.get("type") == "image":
+    if role not in {"user", "assistant"}:
         return None
     if role == "assistant" and item.get("status") in {"running", "failed", "interrupted"}:
         return None
+    if role == "assistant" and item.get("type") == "image":
+        prompt_text = str(item.get("content") or "").strip()
+        has_img = bool(item.get("image_url") or item.get("image_urls"))
+        if not prompt_text and not has_img:
+            return None
+        used_refs = item.get("used_references") or []
+        ref_note = f"使用参考图 {len(used_refs)} 张" if used_refs else "未携带参考图"
+        size_val = str(item.get("size") or "").strip()
+        size_note = f" | 尺寸: {size_val}" if size_val else ""
+        reply_note = str(item.get("agent_reply") or "").strip()
+        parts = [f"[上一轮图片生成记录 | {ref_note}{size_note}]"]
+        if reply_note:
+            parts.append(f"方案说明：{reply_note[:400]}")
+        if prompt_text:
+            parts.append(f"生图提示词：{prompt_text[:2000]}")
+        return {"role": "assistant", "content": "\n".join(parts)}
     attachments = item.get("attachments") or []
     if attachments and role == "user":
         text = item.get("content", "")
@@ -14625,10 +14649,114 @@ AGENT_IMAGE_KEYWORDS = [
 AGENT_EDIT_KEYWORDS = [
     "修改", "改成", "换成", "调整", "优化", "编辑", "重绘", "上一张", "刚才",
     "这张", "那张", "参考图", "改图", "edit", "modify", "change", "revise",
+    "比例", "尺寸", "细节", "补上", "加上", "去掉", "删除", "保留", "背景",
+    "光影", "光线", "色调", "颜色", "风格", "构图", "清晰", "太暗", "太亮",
+    "偏色", "变形", "拉伸", "裁切", "扩图", "重新", "再来", "再试", "重做",
+    "没带", "带上", "没参考", "不准确", "不对", "加强", "减弱", "亮一点", "暗一点",
+    "换", "改", "调", "补", "扩", "修",
 ]
+AGENT_NO_GEN_HINTS = (
+    "不要生图", "不生图", "不要出图", "不出图", "别出图", "别生图",
+    "仅反推", "只反推", "只要提示词", "只写提示词", "只给提示词",
+)
+AGENT_REDO_SOURCE_PATTERN = re.compile(
+    r"没带|带上|参考图|图\s*[1-9]|比例不对|比例错了|变形|拉伸|重做|重新生成|原图|底图"
+)
 CN_NUMERAL_MAP = {
     "一": 1, "二": 2, "两": 2, "俩": 2, "三": 3, "四": 4,
 }
+
+
+def collect_conversation_image_catalog(conversation, current_refs=None):
+    catalog = []
+    seen_urls = set()
+    latest_prompt = ""
+
+    def add_item(url, name, source_type):
+        clean_url = str(url or "").strip()
+        if not clean_url or clean_url in seen_urls:
+            return
+        seen_urls.add(clean_url)
+        ref_id = f"ref_{len(catalog) + 1}"
+        catalog.append({
+            "ref_id": ref_id,
+            "url": clean_url,
+            "name": str(name or "参考图").strip() or "参考图",
+            "source_type": source_type,
+        })
+
+    for ref in (current_refs or []):
+        if isinstance(ref, dict) and ref.get("url"):
+            add_item(ref.get("url"), ref.get("name") or "本轮上传图", "current_upload")
+
+    messages = list((conversation or {}).get("messages") or [])
+    for item in reversed(messages):
+        if not isinstance(item, dict):
+            continue
+        if (
+            not latest_prompt
+            and item.get("role") == "assistant"
+            and item.get("type") == "image"
+            and item.get("status") not in {"running", "failed", "interrupted"}
+        ):
+            latest_prompt = str(item.get("content") or "").strip()
+            for r in (item.get("used_references") or []):
+                if isinstance(r, dict) and r.get("url"):
+                    add_item(r.get("url"), r.get("name") or "上轮参考图", "history_upload")
+        if item.get("role") == "user":
+            img_atts = image_references(item.get("attachments") or [])
+            if img_atts:
+                for idx, att in enumerate(img_atts, 1):
+                    add_item(att.get("url"), att.get("name") or f"历史图{idx}", "history_upload")
+                break
+
+    gen_added = 0
+    for item in reversed(messages):
+        if not isinstance(item, dict) or item.get("role") != "assistant":
+            continue
+        if item.get("status") in {"running", "failed", "interrupted"}:
+            continue
+        urls = [u for u in (item.get("image_urls") or []) if isinstance(u, str) and u.strip()]
+        if not urls and item.get("image_url"):
+            urls = [item.get("image_url")]
+        for u in urls:
+            if gen_added >= 2:
+                break
+            add_item(u, "上一轮生成图", "last_generated")
+            gen_added += 1
+        if gen_added > 0:
+            break
+
+    return catalog, latest_prompt
+
+
+def select_fallback_agent_refs(message, current_refs, catalog):
+    if current_refs:
+        return list(current_refs)
+    history_uploads = [
+        {"url": c["url"], "name": c["name"], "role": "source"}
+        for c in (catalog or [])
+        if c.get("source_type") == "history_upload"
+    ]
+    last_generated = [
+        {"url": c["url"], "name": c["name"], "role": "source"}
+        for c in (catalog or [])
+        if c.get("source_type") == "last_generated"
+    ]
+    text = str(message or "").strip()
+    if AGENT_REDO_SOURCE_PATTERN.search(text) and history_uploads:
+        return history_uploads[:CHAT_ATTACHMENT_MAX]
+    if last_generated:
+        combined = [last_generated[0]]
+        seen = {last_generated[0]["url"]}
+        for h in history_uploads:
+            if h["url"] not in seen and len(combined) < 4:
+                seen.add(h["url"])
+                combined.append(h)
+        return combined
+    if history_uploads:
+        return history_uploads[:CHAT_ATTACHMENT_MAX]
+    return []
 
 def latest_chat_image_refs(conversation, limit=1):
     refs = []
@@ -14708,19 +14836,26 @@ def pick_chat_image_provider(provider_id="", fallback_id=""):
     except HTTPException:
         raise HTTPException(status_code=400, detail="当前没有可用的生图线路，请先在 API 设置中配置生图模型。")
 
-def heuristic_agent_decision(message, refs, has_previous_image):
-    text = str(message or "").strip().lower()
+def heuristic_agent_decision(message, refs, has_context_images, latest_prompt=""):
+    raw_msg = str(message or "").strip()
+    text = raw_msg.lower()
+    if any(hint in text for hint in AGENT_NO_GEN_HINTS):
+        return {"action": "chat", "prompt": raw_msg, "reply": ""}
     has_image_word = any(key.lower() in text for key in AGENT_IMAGE_KEYWORDS)
     has_edit_word = any(key.lower() in text for key in AGENT_EDIT_KEYWORDS)
-    if refs and (has_edit_word or has_image_word):
-        return {"action": "edit_image", "prompt": message, "reply": ""}
-    if has_previous_image and has_edit_word:
-        return {"action": "edit_image", "prompt": message, "reply": ""}
+    composed_prompt = raw_msg
+    if latest_prompt and len(raw_msg) < 120:
+        composed_prompt = f"{latest_prompt}\n修改要求：{raw_msg}"
+    if refs:
+        return {"action": "edit_image", "prompt": composed_prompt if not has_image_word and latest_prompt else raw_msg, "reply": ""}
+    if has_context_images and (has_edit_word or has_image_word):
+        return {"action": "edit_image", "prompt": composed_prompt, "reply": ""}
     if has_image_word and not has_edit_word:
-        return {"action": "generate_image", "prompt": message, "reply": ""}
-    return {"action": "chat", "prompt": message, "reply": ""}
+        return {"action": "generate_image", "prompt": raw_msg, "reply": ""}
+    return {"action": "chat", "prompt": raw_msg, "reply": ""}
 
-def parse_agent_decision(raw_text, message, refs, has_previous_image):
+
+def parse_agent_decision(raw_text, message, refs, has_context_images, latest_prompt=""):
     text = str(raw_text or "").strip()
     data = None
     if text:
@@ -14730,19 +14865,32 @@ def parse_agent_decision(raw_text, message, refs, has_previous_image):
             data = json.loads(candidate)
         except Exception:
             data = None
-    heuristic = heuristic_agent_decision(message, refs, has_previous_image)
+    heuristic = heuristic_agent_decision(message, refs, has_context_images, latest_prompt=latest_prompt)
     if not isinstance(data, dict):
         return heuristic
     action = str(data.get("action") or "").strip()
     if action not in AGENT_ACTIONS:
         action = heuristic["action"]
-    prompt = str(data.get("prompt") or message).strip() or message
+    prompt = str(data.get("prompt") or heuristic.get("prompt") or message).strip() or message
     reply = str(data.get("reply") or "").strip()
-    if action == "edit_image" and not (refs or has_previous_image):
+    raw_ref_ids = data.get("ref_ids")
+    ref_ids = [str(r).strip() for r in raw_ref_ids if str(r or "").strip()] if isinstance(raw_ref_ids, list) else []
+    aspect_ratio = str(data.get("aspect_ratio") or "").strip()
+    if aspect_ratio not in SMART_CANVAS_VALID_ASPECTS:
+        aspect_ratio = ""
+    if action == "generate_image" and ref_ids and has_context_images:
+        action = "edit_image"
+    if action == "edit_image" and not (refs or has_context_images):
         action = "generate_image" if any(key.lower() in str(message).lower() for key in AGENT_IMAGE_KEYWORDS) else "chat"
-    return {"action": action, "prompt": prompt, "reply": reply}
+    out = {"action": action, "prompt": prompt, "reply": reply}
+    if ref_ids:
+        out["ref_ids"] = ref_ids
+    if aspect_ratio:
+        out["aspect_ratio"] = aspect_ratio
+    return out
 
-def message_may_need_image_router(message: str, has_previous_image: bool = False) -> bool:
+
+def message_may_need_image_router(message: str, has_context_images: bool = False) -> bool:
     """快速判断输入是否可能涉及生图/改图：明显纯文本问答/写文案走 0ms 本地直通，跳过第一次阻塞路由大模型请求。"""
     text = str(message or "").strip().lower()
     if not text:
@@ -14750,14 +14898,15 @@ def message_may_need_image_router(message: str, has_previous_image: bool = False
     extra_hints = ("绘制", "作图", "配图", "主图", "详情图", "做一张", "来一张", "设计一张", "换背景", "抠图", "扩图", "poster", "avatar", "wallpaper", "illustration")
     if any(k.lower() in text for k in AGENT_IMAGE_KEYWORDS) or any(h in text for h in extra_hints):
         return True
-    if has_previous_image and any(k.lower() in text for k in AGENT_EDIT_KEYWORDS):
+    if has_context_images and any(k.lower() in text for k in AGENT_EDIT_KEYWORDS):
         return True
     return False
 
 
 async def decide_chat_agent_action(payload, conversation, refs):
-    has_previous_image = bool(latest_chat_image_refs(conversation, 1))
-    fallback = heuristic_agent_decision(payload.message, refs, has_previous_image)
+    catalog, latest_prompt = collect_conversation_image_catalog(conversation, refs)
+    has_context_images = bool(catalog)
+    fallback = heuristic_agent_decision(payload.message, refs, has_context_images, latest_prompt=latest_prompt)
     provider_cfg = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
     if is_codex_provider(provider_cfg):
         fallback["router_model"] = selected_model(payload.model, (provider_cfg.get("chat_models") or CODEX_DEFAULT_CHAT_MODELS)[0])
@@ -14767,35 +14916,51 @@ async def decide_chat_agent_action(payload, conversation, refs):
         return fallback
     chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
     reasoning_opts = chat_reasoning_options(payload, model)
-    # 明确纯文本对话且未附带参考图时，0ms 本地直通进入流式回复，避免串行调两次大模型浪费十几秒首字时间
-    if not refs and not reasoning_opts and not message_may_need_image_router(payload.message, has_previous_image):
+    # 明确纯文本对话且对话内无任何参考图/生成图时，0ms 本地直通进入流式回复
+    if not refs and not has_context_images and not reasoning_opts and not message_may_need_image_router(payload.message, False):
         fallback["router_model"] = model
         return fallback
     history = conversation["messages"][-MAX_HISTORY_MESSAGES:]
     custom_system_prompt = chat_system_prompt(payload)
     system = (
-        "你是图片创作聊天 Agent 的意图路由器。只返回 JSON，不要 Markdown。\n"
+        "你是「Agent 智能改图」的意图与上下文路由器（系统内置了真实可调用的生图/改图工具，当需要出图/改图时由你输出 JSON 触发执行）。只返回 JSON，不要 Markdown。\n"
         "action 只能是 chat、generate_image、edit_image。\n"
-        "chat: 普通问答或不需要调用图片工具。\n"
-        "generate_image: 用户要求生成、绘制、创建新图片。\n"
-        "edit_image: 用户要求修改参考图、上一张图、刚才生成的图，或上传了参考图并要求基于它变化。\n"
-        "prompt 是交给生图/改图工具的完整中文提示词；普通聊天时也填用户原话。\n"
-        "reply 是可选的短状态文本。"
+        "1. chat：仅当用户明确说“不要生图/只要提示词”，或纯粹闲聊/问完全无关的文字问题时使用。\n"
+        "2. generate_image：仅在无任何可用参考图且用户要求从零生成全新图片时使用。\n"
+        "3. edit_image：只要对话中已有可用参考图（本轮上传、历史上传参考图或上一轮生成图），且用户提出改图、修改建议、补全细节、改比例/颜色/光影、重做、或指出上一轮问题（例如“你没带参考图”“比例不对”“补上光影细节”），必须选择 edit_image！\n"
+        "4. ref_ids（字符串数组）：从【当前对话可用参考图清单】中选择本轮要传给改图工具的 ref_id（如 [\"ref_1\", \"ref_2\"]）：\n"
+        "   - 若用户指出“没带参考图/比例不对/变形/重做/按原图重新来”，优先选择所有历史上传参考图（history_upload），按原顺序作为图1、图2；\n"
+        "   - 若用户在上一轮生成图基础上做局部微调，选择上一轮生成图（last_generated）及必要的关键历史上传参考图（history_upload）；\n"
+        "   - 若本轮用户新上传了图（current_upload），优先包含它们。\n"
+        "5. prompt：交给改图/生图工具的**完整独立可用中文提示词**！必须结合【上一轮生图提示词】与用户最新修改意见重新改写完整，不要只填“比例不对”几个字；当选择了多张参考图时，按 ref_ids 顺序用 图1、图2 明确指代各参考图。\n"
+        "6. aspect_ratio：若用户明确提出比例（如 9:16、2:3、16:9、3:4 等），填写对应比例字符串，否则留空 \"\"。\n"
+        "7. reply：给用户的简短中文方案说明（1～2句话）。"
     )
     upstream_messages = [{"role": "system", "content": system}]
-    # 路由阶段仅需轻量文本上下文，不重复上传历史多轮大图 Base64
-    for item in history[-8:]:
+    # 路由阶段使用轻量文本上下文（含上一轮图片生成提示词记录）
+    for item in history[-10:]:
         msg = upstream_message_from_record(item, include_images=False)
         if msg:
             upstream_messages.append(msg)
+    source_labels = {
+        "current_upload": "本轮上传",
+        "history_upload": "历史上传参考图",
+        "last_generated": "上一轮生成图",
+    }
+    catalog_lines = [
+        f"- {c['ref_id']}（{source_labels.get(c['source_type'], c['source_type'])}）：{c['name']}"
+        for c in catalog
+    ]
+    catalog_block = "\n".join(catalog_lines) if catalog_lines else "无"
     upstream_messages.append({
         "role": "user",
         "content": (
             f"当前用户输入：{payload.message}\n"
             f"用户设置的系统提示词：{custom_system_prompt or '无'}\n"
-            f"本次上传参考图数量：{len(refs)}\n"
-            f"对话中是否已有上一张生成图：{'是' if has_previous_image else '否'}\n"
-            "请返回 JSON，例如 {\"action\":\"generate_image\",\"prompt\":\"...\",\"reply\":\"...\"}"
+            f"本次新上传参考图数量：{len(refs)}\n"
+            f"【当前对话可用参考图清单】：\n{catalog_block}\n"
+            f"【上一轮生图提示词】：{latest_prompt[:1200] if latest_prompt else '无'}\n"
+            "请返回 JSON，例如 {\"action\":\"edit_image\",\"ref_ids\":[\"ref_1\",\"ref_2\"],\"aspect_ratio\":\"\",\"prompt\":\"...\",\"reply\":\"...\"}"
         )
     })
     router_timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
@@ -14814,7 +14979,13 @@ async def decide_chat_agent_action(payload, conversation, refs):
             error = chat_response_error(raw)
             if error:
                 raise HTTPException(status_code=502, detail=error)
-            decision = parse_agent_decision(text_from_chat_response(raw), payload.message, refs, has_previous_image)
+            decision = parse_agent_decision(
+                text_from_chat_response(raw),
+                payload.message,
+                refs,
+                has_context_images,
+                latest_prompt=latest_prompt,
+            )
             decision["router_model"] = model
             return decision
     except Exception as exc:
@@ -14961,11 +15132,23 @@ async def iter_chat_agent_reply(payload, conversation, image_refs):
     yield {"type": "status", "stage": "routing", "message": "正在判断本次需要聊天、生图还是改图…"}
     decision = await decide_chat_agent_action(payload, conversation, image_refs)
     action = decision.get("action") or "chat"
-    tool_refs = image_refs[:]
-    inherited_size = ""
-    if action == "edit_image" and not tool_refs:
-        tool_refs = latest_chat_image_refs(conversation, 1)
-        inherited_size = image_size_from_reference(tool_refs[0]) if tool_refs else ""
+    catalog, _ = collect_conversation_image_catalog(conversation, image_refs)
+    catalog_by_id = {c["ref_id"]: c for c in catalog}
+
+    tool_refs = []
+    for rid in (decision.get("ref_ids") or []):
+        item = catalog_by_id.get(str(rid).strip())
+        if item and not any(r.get("url") == item["url"] for r in tool_refs):
+            tool_refs.append({"url": item["url"], "name": item["name"], "role": "source"})
+
+    if not tool_refs:
+        if image_refs:
+            tool_refs = image_refs[:]
+        elif action == "edit_image":
+            tool_refs = select_fallback_agent_refs(payload.message, image_refs, catalog)
+
+    if action == "generate_image" and tool_refs:
+        action = "edit_image"
     if action == "edit_image" and not tool_refs:
         action = "generate_image"
     if action not in AGENT_ACTIONS:
@@ -14984,7 +15167,18 @@ async def iter_chat_agent_reply(payload, conversation, image_refs):
     image_provider = pick_chat_image_provider(payload.image_provider or payload.provider, payload.provider)
     default_model = (image_provider.get("image_models") or [IMAGE_MODEL])[0]
     model = selected_model(payload.image_model or default_model, default_model)
+    explicit_ratio = (
+        str(decision.get("aspect_ratio") or "").strip()
+        or chat_prompt_aspect_ratio_override(payload.message)
+        or chat_prompt_aspect_ratio_override(prompt)
+    )
+    effective_aspect_ratio = explicit_ratio or payload.aspect_ratio
     prompt_size = chat_prompt_size_override(payload.message, payload.size) or chat_prompt_size_override(prompt, payload.size)
+    if not prompt_size and explicit_ratio and explicit_ratio in CHAT_RATIO_SIZE_OPTIONS:
+        prompt_size = CHAT_RATIO_SIZE_OPTIONS[explicit_ratio][0]
+    inherited_size = ""
+    if action == "edit_image" and tool_refs and not prompt_size and not explicit_ratio:
+        inherited_size = image_size_from_reference(tool_refs[0])
     image_size = snap_size_to_multiple(prompt_size or inherited_size or payload.size, 16)
     requested_count = 1 if action == "edit_image" else chat_requested_image_count(payload.message)
     prompts = chat_split_parallel_prompts(prompt, requested_count)
@@ -15019,10 +15213,11 @@ async def iter_chat_agent_reply(payload, conversation, image_refs):
     try:
         for index, item_prompt in enumerate(prompts, 1):
             verb = "修改" if action == "edit_image" else "生成"
-            yield {"type": "status", "stage": "image", "message": f"正在{verb}第 {index}/{len(prompts)} 张图片…"}
+            ref_hint = f"携带 {len(tool_refs)} 张参考图" if tool_refs else ""
+            yield {"type": "status", "stage": "image", "message": f"正在{ref_hint}{verb}第 {index}/{len(prompts)} 张图片…"}
             image_data, raw = await generate_ai_image(
                 item_prompt, image_size, payload.quality, model, tool_refs,
-                image_provider["id"], payload.aspect_ratio, payload.resolution,
+                image_provider["id"], effective_aspect_ratio, payload.resolution,
             )
             local_url = await save_ai_image_to_output(image_data, prefix="chat_")
             local_urls.append(local_url)
@@ -20679,10 +20874,12 @@ def build_smart_canvas_agent_system_prompt(payload: SmartCanvasAgentRequest) -> 
         "2. **多步 `step_id` 拓扑级联与行内「图片 1 / 图片 2」胶囊对齐（极其重要）**：\n"
         "   - 从候选节点或【全画布全局语义索引】中精准挑选真正需要连接的 `node_id` 放入 `source_node_ids`（纯文生图填 `[]`）。\n"
         "   - **多步串行级联**：若下游任务依赖本方案前序新建节点的结果图，请给上游任务设 `step_id`（如 `\"step_1\"`），并在下游任务的 `source_node_ids` 中填入 `\"step_1\"`；系统会自动让下游节点排队等待上游生图完成，并把上游产出的结果图自动注入为下游的 `图片 1`。\n"
-        "   - **多轮追问焦点 & 迭代防失真规则**：若候选节点标注为 `本对话上一轮焦点节点`（用户追问“把背景再调暗一点”或“选刚才第2张继续改”），或附带了 `上游原始参考源节点`，请按需将**目标焦点节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，防止多轮迭代丢细节或偏色！\n"
+        "   - **多轮追问焦点 & 迭代防失真规则（极其重要）**：若候选节点标注为 `本对话上一轮焦点节点` 或附带了 `上游原始参考源节点`，说明当前处于连续多轮对话改图：\n"
+        "     * 当用户提出修改意见（如“比例不对”、“改成 9:16”、“补上细节”、“颜色/光影不对”、“重新生成”）而未重新 `@节点` 或指定“选中”时，**必须继承本对话上一轮的参考图与上下文提示词**，严禁私自去【全画布全局语义索引】抓取不相关的节点！\n"
+        "     * 区分两种改法：(a) **比例不对 / 构图严重跑偏 / 从头重做 / 上轮节点已移除**：直接将**上游原始参考源节点**（保持原参考顺序）放入 `source_node_ids`，结合历史记录里的上轮生图提示词，修正提示词并正确设置 `aspect_ratio`；(b) **在上一轮生成图基础上微调局部细节**：将**当前生成焦点节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，在保留前序提示词要求的基础上补全/修改细节。\n"
         "   - 下游生图节点严格按 `source_node_ids` 顺序映射为 `图片 1`、`图片 2`、`图片 3`……并自动渲染为带缩略图的行内胶囊。因此当 `source_node_ids` 非空时，请在 `prompt` 正文中显式使用 `图片 1`、`图片 2` 指代各参考图。\n"
         "3. **全画布语义地图（`【全画布全局语义索引】`）**：\n"
-        "   - 若消息开头附带了【全画布全局语义索引】，它概括了画布上的所有泳道（`源 / R1 / R2`）及独立节点的 `#序号`、`node_id`、标题与 `⭐定稿` 状态；你可以直接在 `source_node_ids` 或 `organize`（`groups` / `renames` / `stars` / `select_node_ids` / `focus_node_id`）中使用地图里的任意 `node_id`。\n"
+        "   - 若消息开头附带了【全画布全局语义索引】，它概括了画布上的所有泳道（`源 / R1 / R2`）及独立节点的 `#序号`、`node_id`、标题与 `⭐定稿` 状态；你可以直接在 `organize`（`groups` / `renames` / `stars` / `select_node_ids` / `focus_node_id`）中使用地图里的任意 `node_id`。但生图任务的 `source_node_ids` 应优先从下方【候选图】中选取，不要把全局索引里的 `#1` 误当作本轮参考图！\n"
         "4. **简洁回复风格与执行输出方式**：\n"
         "   - 对话框正文请保持像专业导演助手一样简洁自然（1～4 句话讲清修改或整理方案即可，勿声称“已生成完成”）。\n"
         "   - 为每个新建节点起一个有辨识度的中文短标题 `title`（6～16 字，如 `瑞梦迪4合1浅蓝包装替换`）。\n"
@@ -20729,8 +20926,8 @@ async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest
         enumerate(nodes),
         key=lambda pair: (
             0 if pair[1].mentioned else (
-                1 if pair[1].selected else (
-                    2 if pair[1].is_thread_focus else (3 if pair[1].is_upstream_origin else 4)
+                1 if pair[1].is_thread_focus else (
+                    2 if pair[1].is_upstream_origin else (3 if pair[1].selected else 4)
                 )
             ),
             pair[0],
@@ -20778,7 +20975,7 @@ async def build_smart_canvas_agent_user_message(payload: SmartCanvasAgentRequest
                 flags.append("画布已有节点")
             size_label = f" | 尺寸: {node.width}x{node.height}" if node.width > 0 and node.height > 0 else ""
             header = (
-                f"【画布节点 #{display_idx}（默认称图{display_idx}） | node_id: {node.id} | "
+                f"【候选图 {display_idx}（本轮称图{display_idx}） | node_id: {node.id} | "
                 f"类型: {node.type} | 标题: {node.title or '未命名'} | 状态: {'/'.join(flags)}{size_label}】"
             )
             if node.text:
@@ -20847,7 +21044,7 @@ def _build_smart_canvas_agent_id_resolver(
 
     step_ids = declared_step_ids or set()
 
-    def resolve_ids(raw_ids, prompt_text: str = "") -> List[str]:
+    def resolve_ids(raw_ids, prompt_text: str = "", prefer_global: bool = False) -> List[str]:
         out: List[str] = []
         for item in (raw_ids or []):
             sid = str(item or "").strip()
@@ -20865,18 +21062,18 @@ def _build_smart_canvas_agent_id_resolver(
             if len(base_matches) == 1 and base_matches[0] not in out:
                 out.append(base_matches[0])
                 continue
-            num_match = re.match(r"^(#|节点\s*|图\s*)?(\d+)$", sid)
+            num_match = re.match(r"^(#|节点\s*|图片?\s*)?(\d+)$", sid)
             if num_match:
                 prefix = str(num_match.group(1) or "").strip()
                 num = int(num_match.group(2))
-                if prefix in {"#", "节点"}:
+                if prefer_global or prefix in {"#", "节点"}:
                     mapped = global_index_to_id.get(num) or candidate_index_to_id.get(num)
                 else:
                     mapped = candidate_index_to_id.get(num) or global_index_to_id.get(num)
                 if mapped and mapped in valid_ids and mapped not in out:
                     out.append(mapped)
         if not out and prompt_text and valid_ids:
-            mentioned_nums = [int(m) for m in re.findall(r"图\s*([1-9]\d?)", prompt_text)]
+            mentioned_nums = [int(m) for m in re.findall(r"(?:图片|图)\s*([1-9]\d?)", prompt_text)]
             for num in mentioned_nums:
                 mapped = candidate_index_to_id.get(num)
                 if mapped and mapped in valid_ids and mapped not in out:
@@ -20958,12 +21155,12 @@ def normalize_smart_canvas_agent_plan_obj(parsed_obj: Any, payload: SmartCanvasA
         align_val = str(raw_org.get("align") or "").strip()
         if align_val in SMART_CANVAS_VALID_ALIGNS:
             org_out["align"] = align_val
-        t_ids = normalize_source_ids(raw_org.get("target_node_ids") or [])[:500]
+        t_ids = normalize_source_ids(raw_org.get("target_node_ids") or [], prefer_global=True)[:500]
         if t_ids:
             org_out["target_node_ids"] = t_ids
         grp = raw_org.get("group")
         if isinstance(grp, dict):
-            g_ids = normalize_source_ids(grp.get("node_ids") or [])[:200]
+            g_ids = normalize_source_ids(grp.get("node_ids") or [], prefer_global=True)[:200]
             if g_ids:
                 org_out["group"] = {
                     "title": str(grp.get("title") or "智能分组").strip()[:40],
@@ -20973,7 +21170,7 @@ def normalize_smart_canvas_agent_plan_obj(parsed_obj: Any, payload: SmartCanvasA
         for g in (raw_org.get("groups") or [])[:16]:
             if not isinstance(g, dict):
                 continue
-            g_ids = normalize_source_ids(g.get("node_ids") or [])[:200]
+            g_ids = normalize_source_ids(g.get("node_ids") or [], prefer_global=True)[:200]
             if g_ids:
                 groups_out.append({
                     "title": str(g.get("title") or "智能分组").strip()[:40],
@@ -20985,7 +21182,7 @@ def normalize_smart_canvas_agent_plan_obj(parsed_obj: Any, payload: SmartCanvasA
         for rn in (raw_org.get("renames") or [])[:80]:
             if not isinstance(rn, dict):
                 continue
-            r_ids = normalize_source_ids([rn.get("node_id")])
+            r_ids = normalize_source_ids([rn.get("node_id")], prefer_global=True)
             r_title = str(rn.get("title") or "").strip()[:40]
             if r_ids and r_title:
                 renames.append({"node_id": r_ids[0], "title": r_title})
@@ -20995,16 +21192,16 @@ def normalize_smart_canvas_agent_plan_obj(parsed_obj: Any, payload: SmartCanvasA
         for st in (raw_org.get("stars") or [])[:80]:
             if not isinstance(st, dict):
                 continue
-            s_ids = normalize_source_ids([st.get("node_id")])
+            s_ids = normalize_source_ids([st.get("node_id")], prefer_global=True)
             if s_ids:
                 stars.append({"node_id": s_ids[0], "starred": bool(st.get("starred", True))})
         if stars:
             org_out["stars"] = stars
-        sel_ids = normalize_source_ids(raw_org.get("select_node_ids") or [])[:200]
+        sel_ids = normalize_source_ids(raw_org.get("select_node_ids") or [], prefer_global=True)[:200]
         if sel_ids:
             org_out["select_node_ids"] = sel_ids
         if raw_org.get("focus_node_id"):
-            f_ids = normalize_source_ids([raw_org.get("focus_node_id")])
+            f_ids = normalize_source_ids([raw_org.get("focus_node_id")], prefer_global=True)
             if f_ids:
                 org_out["focus_node_id"] = f_ids[0]
         if org_out:

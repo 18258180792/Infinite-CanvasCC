@@ -421,4 +421,9 @@ test('preset capsules are hidden and gpt-chat uses refresh-safe tasks & skill po
     assert.ok(gptHtml.includes('/api/chat/tasks'), 'gpt-chat should submit to refresh-safe background chat tasks');
     assert.ok(gptHtml.includes('function attachChatTaskStream('), 'gpt-chat should support attaching/re-attaching task SSE stream');
     assert.ok(gptHtml.includes('function retryAssistantMessage('), 'gpt-chat should support retrying failed or interrupted replies');
+    assert.ok(gptHtml.includes('user-msg-actions'), 'gpt-chat should render user-msg-actions container below user bubble');
+    assert.ok(gptHtml.includes('dataset.userCopy'), 'gpt-chat should render copy button below user bubble');
+    assert.ok(gptHtml.includes('dataset.userRefill'), 'gpt-chat should render refill-to-edit button below user bubble');
+    assert.ok(gptHtml.includes('corner-up-left'), 'gpt-chat should use corner-up-left icon for refill button');
+    assert.ok(gptHtml.includes('function refillUserMessageToComposer('), 'gpt-chat should define refillUserMessageToComposer');
 });

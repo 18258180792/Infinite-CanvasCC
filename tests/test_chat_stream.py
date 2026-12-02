@@ -549,6 +549,7 @@ class ChatTaskTests(unittest.IsolatedAsyncioTestCase):
             "server": ("localhost", 3000),
             "client": ("127.0.0.1", 12345),
         })
+        self.requests = []
         self.stack.enter_context(patch.object(main, "CONVERSATION_DIR", self.temp.name))
         self.stack.enter_context(patch.object(main, "CHAT_TASKS", {}))
         self.stack.enter_context(patch.object(main, "safe_user_id", return_value="test-user"))
@@ -585,6 +586,19 @@ class ChatTaskTests(unittest.IsolatedAsyncioTestCase):
                     if line.startswith("data:"):
                         result.append(json.loads(line[5:].strip()))
         return result
+
+    def upstream(self, response):
+        def handler(request):
+            self.requests.append(json.loads(request.content))
+            return response
+
+        return patch.object(
+            main.httpx,
+            "AsyncClient",
+            side_effect=lambda **kwargs: REAL_ASYNC_CLIENT(
+                transport=httpx.MockTransport(handler), **kwargs
+            ),
+        )
 
     async def test_chat_task_survives_stream_disconnect_and_persists_reply(self):
         started_generate = asyncio.Event()
@@ -683,6 +697,140 @@ class ChatTaskTests(unittest.IsolatedAsyncioTestCase):
             "content": "ok text",
             "status": "done",
         }))
+        img_summary = main.upstream_message_from_record({
+            "role": "assistant",
+            "type": "image",
+            "content": "以图1为编辑基准保留五官细节",
+            "image_url": "/output/prev.png",
+            "size": "1024x1536",
+            "used_references": [{"url": "/assets/input/ref1.png", "name": "ref1.png"}],
+            "status": "done",
+        })
+        self.assertIsNotNone(img_summary)
+        self.assertIn("使用参考图 1 张", img_summary["content"])
+        self.assertIn("以图1为编辑基准保留五官细节", img_summary["content"])
+
+    async def test_agent_followup_inherits_history_refs_and_revises_prompt_and_ratio(self):
+        conversation = {
+            "id": "conv_followup",
+            "title": "精灵改图",
+            "messages": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "content": "把图1的眼睛加上图2的强光光影",
+                    "attachments": [
+                        {"url": "/assets/input/elf_3d.png", "name": "3D精灵.png", "kind": "image"},
+                        {"url": "/assets/input/elf_light.png", "name": "光影参考.png", "kind": "image"},
+                    ],
+                },
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "type": "image",
+                    "content": "以图1为编辑基准，参考图2的眼睛强光效果调整面部光影。",
+                    "image_url": "/output/round1.png",
+                    "image_urls": ["/output/round1.png"],
+                    "size": "1024x1536",
+                    "used_references": [
+                        {"url": "/assets/input/elf_3d.png", "name": "3D精灵.png", "role": "source"},
+                        {"url": "/assets/input/elf_light.png", "name": "光影参考.png", "role": "source"},
+                    ],
+                    "status": "done",
+                },
+            ],
+        }
+
+        router_reply = {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "action": "edit_image",
+                        "ref_ids": ["ref_1", "ref_2"],
+                        "aspect_ratio": "9:16",
+                        "prompt": "以图1为编辑基准保留五官和服饰，参考图2的局部强光打在眼睛区域，保持9:16竖图构图。",
+                        "reply": "已重新携带图1和图2参考图并按9:16重新生成。",
+                    }, ensure_ascii=False)
+                }
+            }]
+        }
+        generate = AsyncMock(return_value=({"url": "/fake-round2"}, {}))
+        save_image = AsyncMock(return_value="/output/round2.png")
+
+        with self.upstream(httpx.Response(200, json=router_reply)), \
+             patch.object(main, "generate_ai_image", generate), \
+             patch.object(main, "save_ai_image_to_output", save_image):
+            events = [
+                ev async for ev in main.iter_chat_agent_reply(
+                    self.payload(mode="agent", message="你没带参考图，比例不对改成9:16", aspect_ratio="2:3"),
+                    conversation,
+                    [],
+                )
+            ]
+
+        self.assertEqual(len(self.requests), 1)
+        router_msgs = self.requests[0]["messages"]
+        self.assertTrue(any("以图1为编辑基准" in m.get("content", "") for m in router_msgs if m.get("role") == "assistant"))
+        self.assertIn("ref_1", router_msgs[-1]["content"])
+        self.assertIn("ref_2", router_msgs[-1]["content"])
+        self.assertIn("ref_3", router_msgs[-1]["content"])
+
+        generate.assert_awaited_once()
+        gen_args = generate.await_args.args
+        self.assertEqual(gen_args[0], "以图1为编辑基准保留五官和服饰，参考图2的局部强光打在眼睛区域，保持9:16竖图构图。")
+        self.assertEqual(
+            [r["url"] for r in gen_args[4]],
+            ["/assets/input/elf_3d.png", "/assets/input/elf_light.png"],
+        )
+        self.assertEqual(gen_args[6], "9:16")
+        done_ev = [e for e in events if e["type"] == "message"][0]
+        self.assertEqual(done_ev["message"]["agent_action"], "edit_image")
+        self.assertEqual(len(done_ev["message"]["used_references"]), 2)
+
+    async def test_heuristic_fallback_on_followup_complaint_inherits_refs(self):
+        conversation = {
+            "id": "conv_fallback",
+            "title": "海报改图",
+            "messages": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "content": "生成海报",
+                    "attachments": [
+                        {"url": "/assets/input/base.png", "name": "底图.png", "kind": "image"},
+                        {"url": "/assets/input/style.png", "name": "风格.png", "kind": "image"},
+                    ],
+                },
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "type": "image",
+                    "content": "以图1为底图参考图2文字质感排入双十二文案。",
+                    "image_url": "/output/p1.png",
+                    "status": "done",
+                },
+            ],
+        }
+        generate = AsyncMock(return_value=({"url": "/fake-p2"}, {}))
+        save_image = AsyncMock(return_value="/output/p2.png")
+
+        with self.upstream(httpx.Response(503, json={"error": {"message": "Router unavailable"}})), \
+             patch.object(main, "generate_ai_image", generate), \
+             patch.object(main, "save_ai_image_to_output", save_image):
+            events = [
+                ev async for ev in main.iter_chat_agent_reply(
+                    self.payload(mode="agent", message="你没带参考图，细节补上"),
+                    conversation,
+                    [],
+                )
+            ]
+
+        generate.assert_awaited_once()
+        gen_args = generate.await_args.args
+        self.assertIn("以图1为底图参考图2文字质感排入双十二文案。", gen_args[0])
+        self.assertIn("修改要求：你没带参考图，细节补上", gen_args[0])
+        self.assertEqual([r["url"] for r in gen_args[4]], ["/assets/input/base.png", "/assets/input/style.png"])
+        self.assertEqual(events[-1]["agent"]["action"], "edit_image")
 
     async def test_chat_task_image_mode_completes_in_background(self):
         with patch.object(main, "generate_ai_image", AsyncMock(return_value=({"url": "/fake"}, {}))), \

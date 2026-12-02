@@ -1,18 +1,18 @@
 {
-  "version": "2026.12.01.2",
-  "updated_at": "2026-12-01T17:18:00+08:00",
+  "version": "2026.12.02.1",
+  "updated_at": "2026-12-02T14:30:00+08:00",
   "items": [
     {
+      "type": "improve",
+      "text": "无限画布 Agent 多轮连续改图上下文升级：持久化上轮参考图顺序、比例与完整提示词记录，多轮追问优先继承本对话上下文与原始参考源（即使删除上轮失败节点也能自动找回原图），并修复候选图序号与全画布语义索引冲突及 preset 比例覆盖问题。"
+    },
+    {
+      "type": "improve",
+      "text": "Agent 智能改图多轮对话修复：保留历史生图记录与可用参考图清单，后续提修改建议（如改比例、补细节、指出未带参考图）自动改写完整提示词并携带对应参考图与新比例重新出图，不再误回纯文本。"
+    },
+    {
       "type": "feature",
-      "text": "Grsai 原生生图接口升级为 replyType=async 异步提交与 /v1/api/result 轮询找回，兼容带 /v1 后缀的 Base URL、HTTP 400 失败/违规信息解析，以及 GPT-Image-2 系列画质透传与尺寸规范化。"
-    },
-    {
-      "type": "improve",
-      "text": "前后端生图参数自动适配升级：前端统一展示比例与分辨率（补全 1.5K/3K 与 xHigh/Max 扩展画质档位），后台按所选平台与模型自动转换 Grsai（nano-banana / gpt-image-2*）及 SoonStudio（seedream-v5.5 / gpt-image-2.6 / gpt-image-2.6-sunburst）的上游请求格式。"
-    },
-    {
-      "type": "improve",
-      "text": "彻底移除旧版普通画布（canvas.html / canvas.js / canvas.css），统一使用智能画布，并保留 /static/canvas.html 到智能画布与画布列表的 302 自动跳转兼容。"
+      "text": "Agent 智能改图用户消息气泡下方新增「复制提问内容」与「返回重新编辑」快捷按钮，一键回填原提问文案与当时的参考图附件。"
     }
   ]
 }

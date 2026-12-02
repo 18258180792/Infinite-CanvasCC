@@ -45,10 +45,10 @@
         '   - 当用户只是打招呼、询问角色、要求「仅反推提示词不要生图」、或关键信息严重缺失必须先提问澄清时，使用 `action: "chat"`（`tasks` 为 `[]`）。',
         '2. **多步 `step_id` 拓扑级联与行内「图片 1 / 图片 2」胶囊对齐（极其重要）**：',
         '   - 从候选节点或【全画布全局语义索引】中精准挑选真正需要连接的 `node_id` 放入 `source_node_ids`（纯文生图填 `[]`；下游步骤可引用前序任务的 `step_id` 如 `"step_1"`，系统会自动排队等待上游生图完成并自动注入其结果图）。',
-        '   - **多轮追问焦点 & 迭代防失真规则**：若候选节点标注为 `本对话上一轮焦点节点` 或附带了 `上游原始参考源节点`，请按需将**当前生成节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，防止多轮改图丢细节或偏色。',
+        '   - **多轮追问焦点 & 迭代防失真规则**：若候选节点标注为 `本对话上一轮焦点节点` 或附带了 `上游原始参考源节点`，请按需将**当前生成节点 + 关键上游原始参考源节点**一并放入 `source_node_ids`，防止多轮改图丢细节或偏色。当用户未在输入句中重新 `@节点` 或指定“选中”时，严禁私自从全局索引抓无关节点替代上下文！若用户指出“比例不对 / 重新生成 / 漏了参考图”或上一轮节点已移除，请直接连接 `上游原始参考源节点`（或历史提及的原图）并结合对话历史中的上轮提示词修正提示词与 `aspect_ratio`。',
         '   - 下游生图节点严格按 `source_node_ids` 顺序映射为 `图片 1`、`图片 2`、`图片 3`……并自动渲染为行内缩略图胶囊。因此当 `source_node_ids` 非空时，必须在 `prompt` 正文中显式用 `图片 1`、`图片 2` 指代对应参考图！',
         '3. **全画布语义地图与末尾 `<agent_plan>` 输出格式**：',
-        '   - 若消息开头附带【全画布全局语义索引】，可在 `source_node_ids` 或 `organize`（`groups` / `renames` / `stars` / `select_node_ids` / `focus_node_id` / `arrange` / `align`）中直接使用任意 `node_id`。',
+        '   - 若消息开头附带【全画布全局语义索引】，它只用于全局整理/对齐/建组/重命名（`organize`）；若用户在句子中仅写“图1”“图2”或未 `@节点`，生成任务的 `source_node_ids` 必须从【候选图】中选取（不要拿全局索引的 `#1` 替代候选图！）。',
         '   - 对话框正文保持像专业导演助手一样简洁自然（1～4 句话讲清方案即可；勿声称“已生成完成”）。',
         '   - 为每个新建节点起一个有辨识度的中文短标题 `title`（6～16 字）。',
         '   - 在回复**最末尾**输出且仅输出一个 `<agent_plan>...</agent_plan>` 标签包裹的合法 JSON：',
@@ -477,6 +477,173 @@
         };
 
         return Promise.all(list.map(r => runOne(r, new Set())));
+    }
+
+    function messageExplicitlyTargetsSelection(text) {
+        return /选中|当前选|框选|我选的|选的这/.test(String(text || '').trim());
+    }
+
+    function collectThreadWorkingMemoryRefs(thread, resolveRefFn) {
+        const msgs = Array.isArray(thread?.messages) ? thread.messages : [];
+        if (!msgs.length || typeof resolveRefFn !== 'function') return [];
+
+        const collected = [];
+        const byId = new Map();
+        const pushDetail = (refKey, flags = {}) => {
+            if (!refKey || collected.length >= 6) return null;
+            const detail = resolveRefFn(refKey, collected.length + 1);
+            if (!detail) return null;
+            const hasContent = Boolean((detail.image_urls && detail.image_urls.length) || (detail.video_urls && detail.video_urls.length) || detail.text);
+            if (!hasContent) return null;
+            if (byId.has(detail.id)) {
+                const existing = byId.get(detail.id);
+                if (flags.is_thread_focus) existing.is_thread_focus = true;
+                return existing;
+            }
+            const entry = {
+                ...detail,
+                selected: false,
+                mentioned: false,
+                is_thread_focus: true,
+                is_upstream_origin: Boolean(flags.is_upstream_origin),
+                origin_for_id: flags.origin_for_id || ''
+            };
+            byId.set(entry.id, entry);
+            collected.push(entry);
+            return entry;
+        };
+
+        let foundTaskTurn = false;
+        let hasLiveGeneratedImage = false;
+        let primaryGeneratedId = '';
+
+        for (let i = msgs.length - 1; i >= 0 && collected.length < 6; i--) {
+            const m = msgs[i];
+            if (!m) continue;
+            if (m.role === 'assistant' && Array.isArray(m.createdTasks) && m.createdTasks.length) {
+                foundTaskTurn = true;
+                m.createdTasks.forEach(ct => {
+                    if (ct?.targetNodeId) {
+                        const targetEntry = pushDetail(ct.targetNodeId, { is_upstream_origin: false });
+                        if (targetEntry && targetEntry.image_urls && targetEntry.image_urls.length) {
+                            hasLiveGeneratedImage = true;
+                            if (!primaryGeneratedId) primaryGeneratedId = targetEntry.id;
+                        }
+                    }
+                });
+                m.createdTasks.forEach(ct => {
+                    const srcIds = Array.isArray(ct?.sourceNodeIds) ? ct.sourceNodeIds : [];
+                    srcIds.forEach(sid => {
+                        if (!sid) return;
+                        pushDetail(sid, hasLiveGeneratedImage
+                            ? { is_upstream_origin: true, origin_for_id: ct.targetNodeId || primaryGeneratedId }
+                            : { is_upstream_origin: false });
+                    });
+                });
+                continue;
+            }
+            if (m.role === 'user' && Array.isArray(m.segments) && m.segments.length) {
+                const hasTokens = m.segments.some(seg => seg?.type === 'token' && (seg.refKey || seg.baseNodeId));
+                if (hasTokens) {
+                    m.segments.forEach(seg => {
+                        if (seg?.type === 'token') {
+                            const rk = seg.refKey || seg.baseNodeId;
+                            pushDetail(rk, hasLiveGeneratedImage
+                                ? { is_upstream_origin: true, origin_for_id: primaryGeneratedId }
+                                : { is_upstream_origin: false });
+                        }
+                    });
+                    if (collected.length) break;
+                }
+            }
+            if (foundTaskTurn && collected.length) break;
+        }
+        return collected;
+    }
+
+    function buildAgentHistoryForApi(messages, resolveRefFn) {
+        const list = Array.isArray(messages) ? messages.slice(-12) : [];
+        return list.map(m => {
+            let content = String(m?.llmContent || m?.content || '').trim();
+            if (m?.role === 'assistant' && Array.isArray(m.createdTasks) && m.createdTasks.length) {
+                const perTaskCap = Math.max(360, Math.floor(2600 / m.createdTasks.length));
+                const summary = m.createdTasks.map(ct => {
+                    const detail = typeof resolveRefFn === 'function' && ct?.targetNodeId ? resolveRefFn(ct.targetNodeId, 1) : null;
+                    let statusStr = '节点已移除';
+                    if (detail) {
+                        statusStr = (detail.image_urls && detail.image_urls.length) ? '已生成图片' : '未生成完成';
+                    }
+                    const ratioPart = ct?.aspectRatio ? ` | 比例: ${ct.aspectRatio}` : '';
+                    const srcIds = Array.isArray(ct?.sourceNodeIds) ? ct.sourceNodeIds.filter(Boolean) : [];
+                    const srcPart = srcIds.length
+                        ? ` | 参考图顺序: ${srcIds.map((sid, idx) => {
+                            const sd = typeof resolveRefFn === 'function' ? resolveRefFn(sid, idx + 1) : null;
+                            const label = sd?.title ? `${sid}(${sd.title})` : sid;
+                            return `图片 ${idx + 1}=${label}`;
+                        }).join('、')}`
+                        : '';
+                    const promptText = String(ct?.prompt || '').replace(/\s+/g, ' ').trim();
+                    const promptPart = promptText ? ` | 上轮生图提示词：${promptText.slice(0, Math.min(1200, perTaskCap))}` : '';
+                    return `[上轮执行记录 | 节点 ${ct?.targetNodeId || ''}（${ct?.title || '生图节点'}，${statusStr}）${ratioPart}${srcPart}${promptPart}]`;
+                }).join('\n');
+                content = [content, summary].filter(Boolean).join('\n');
+            }
+            return { role: m?.role, content: content.slice(0, 3800) };
+        }).filter(item => item.role && item.content);
+    }
+
+    function selectFollowupCandidateItems({ selectedDetails = [], threadFocus = [], messageText = '', collectUpstreamFn = null }) {
+        const selList = Array.isArray(selectedDetails) ? selectedDetails : [];
+        const focusList = Array.isArray(threadFocus) ? threadFocus : [];
+        const preferThread = focusList.length > 0 && !messageExplicitlyTargetsSelection(messageText);
+
+        const primaryFocus = [];
+        const byId = new Map();
+        const mergeItem = (item, fromFocus) => {
+            if (!item || !item.id) return;
+            if (byId.has(item.id)) {
+                const existing = byId.get(item.id);
+                if (item.selected) existing.selected = true;
+                if (item.is_thread_focus || fromFocus) existing.is_thread_focus = true;
+                return;
+            }
+            if (primaryFocus.length >= 8) return;
+            const copy = { ...item };
+            if (fromFocus) copy.is_thread_focus = true;
+            byId.set(copy.id, copy);
+            primaryFocus.push(copy);
+        };
+
+        if (preferThread) {
+            focusList.forEach(tf => mergeItem(tf, true));
+            selList.forEach(sd => mergeItem(sd, false));
+        } else {
+            selList.forEach(sd => mergeItem(sd, false));
+            focusList.forEach(tf => mergeItem(tf, true));
+        }
+
+        primaryFocus.forEach((item, i) => { item.index = i + 1; });
+
+        let upstreamOrigins = [];
+        if (typeof collectUpstreamFn === 'function' && primaryFocus.length) {
+            const seenIds = primaryFocus.map(d => d.id);
+            if (preferThread && focusList.length) {
+                const focusOrigins = collectUpstreamFn(focusList, seenIds) || [];
+                const afterFocusSeen = [...seenIds, ...focusOrigins.map(o => o.id)];
+                const remainingPrimary = primaryFocus.filter(p => !focusList.some(f => f.id === p.id));
+                const extraOrigins = remainingPrimary.length ? (collectUpstreamFn(remainingPrimary, afterFocusSeen) || []) : [];
+                upstreamOrigins = [...focusOrigins, ...extraOrigins];
+            } else {
+                upstreamOrigins = collectUpstreamFn(primaryFocus, seenIds) || [];
+            }
+        }
+
+        const combined = [
+            ...primaryFocus,
+            ...upstreamOrigins.map((orig, i) => ({ ...orig, index: primaryFocus.length + i + 1 }))
+        ];
+        combined.forEach((item, i) => { item.index = i + 1; });
+        return combined;
     }
     /* ===== End Pure Agent Helpers ===== */
 
@@ -1002,41 +1169,8 @@
     }
 
     function collectThreadWorkingMemoryDetails(thread) {
-        const msgs = Array.isArray(thread?.messages) ? thread.messages : [];
-        if (!msgs.length || typeof nodes === 'undefined' || !Array.isArray(nodes)) return [];
-
-        const collected = [];
-        const seenBaseIds = new Set();
-        const pushRefKey = refKey => {
-            if (!refKey || collected.length >= 6) return;
-            const detail = resolveRefItemDetails(refKey, collected.length + 1);
-            if (!detail || seenBaseIds.has(detail.id)) return;
-            seenBaseIds.add(detail.id);
-            collected.push({
-                ...detail,
-                selected: false,
-                mentioned: false,
-                is_thread_focus: true
-            });
-        };
-
-        for (let i = msgs.length - 1; i >= 0 && collected.length < 6; i--) {
-            const m = msgs[i];
-            if (!m) continue;
-            if (m.role === 'assistant' && Array.isArray(m.createdTasks) && m.createdTasks.length) {
-                m.createdTasks.forEach(ct => {
-                    if (ct?.targetNodeId) pushRefKey(ct.targetNodeId);
-                });
-                if (collected.length) break;
-            }
-            if (m.role === 'user' && Array.isArray(m.segments) && m.segments.length) {
-                m.segments.forEach(seg => {
-                    if (seg?.type === 'token') pushRefKey(seg.refKey || seg.baseNodeId);
-                });
-                if (collected.length) break;
-            }
-        }
-        return collected;
+        if (typeof nodes === 'undefined' || !Array.isArray(nodes)) return [];
+        return collectThreadWorkingMemoryRefs(thread, (rk, idx) => resolveRefItemDetails(rk, idx));
     }
 
     function isPureGlobalOrganizeOrFreshTextToImage(text) {
@@ -4230,7 +4364,7 @@
             'distribute-h', 'distribute-v', 'pack-grid', 'arrange-topo'
         ]);
 
-        const buildResolveFn = declaredStepIds => (rawIds, promptText = '') => {
+        const buildResolveFn = (declaredStepIds, preferGlobal = false) => (rawIds, promptText = '') => {
             const out = [];
             (rawIds || []).forEach(item => {
                 const sid = String(item || '').trim();
@@ -4246,7 +4380,7 @@
                 if (numMatch) {
                     const prefix = String(numMatch[1] || '').trim();
                     const num = Number(numMatch[2]);
-                    const mapped = (prefix === '#' || prefix === '节点')
+                    const mapped = (preferGlobal || prefix === '#' || prefix === '节点')
                         ? (globalIndexToId.get(num) || candidateIndexToId.get(num))
                         : (candidateIndexToId.get(num) || globalIndexToId.get(num));
                     if (mapped && validIds.has(mapped) && !out.includes(mapped)) out.push(mapped);
@@ -4278,7 +4412,8 @@
                     rawTasks.forEach(t => {
                         if (t?.step_id) declaredStepIds.add(String(t.step_id).trim());
                     });
-                    const resolveSourceIds = buildResolveFn(declaredStepIds);
+                    const resolveSourceIds = buildResolveFn(declaredStepIds, false);
+                    const resolveOrganizeIds = buildResolveFn(declaredStepIds, true);
 
                     const tasks = [];
                     rawTasks.slice(0, 9).forEach(t => {
@@ -4318,10 +4453,10 @@
                         if (ro.arrange) orgOut.arrange = true;
                         const alignVal = String(ro.align || '').trim();
                         if (VALID_ORGANIZE_ALIGNS.has(alignVal)) orgOut.align = alignVal;
-                        const tIds = resolveSourceIds(ro.target_node_ids || []).slice(0, 500);
+                        const tIds = resolveOrganizeIds(ro.target_node_ids || []).slice(0, 500);
                         if (tIds.length) orgOut.target_node_ids = tIds;
                         if (ro.group && typeof ro.group === 'object') {
-                            const gIds = resolveSourceIds(ro.group.node_ids || []).slice(0, 200);
+                            const gIds = resolveOrganizeIds(ro.group.node_ids || []).slice(0, 200);
                             if (gIds.length) {
                                 orgOut.group = { title: String(ro.group.title || '智能分组').trim().slice(0, 40), node_ids: gIds };
                             }
@@ -4329,7 +4464,7 @@
                         if (Array.isArray(ro.groups)) {
                             const groups = [];
                             ro.groups.slice(0, 16).forEach(g => {
-                                const gIds = resolveSourceIds(g?.node_ids || []).slice(0, 200);
+                                const gIds = resolveOrganizeIds(g?.node_ids || []).slice(0, 200);
                                 if (gIds.length) groups.push({ title: String(g?.title || '智能分组').trim().slice(0, 40), node_ids: gIds });
                             });
                             if (groups.length) orgOut.groups = groups;
@@ -4337,7 +4472,7 @@
                         if (Array.isArray(ro.renames)) {
                             const renames = [];
                             ro.renames.slice(0, 80).forEach(rn => {
-                                const rIds = resolveSourceIds([rn?.node_id]);
+                                const rIds = resolveOrganizeIds([rn?.node_id]);
                                 const rTitle = String(rn?.title || '').trim().slice(0, 40);
                                 if (rIds.length && rTitle) renames.push({ node_id: rIds[0], title: rTitle });
                             });
@@ -4346,15 +4481,15 @@
                         if (Array.isArray(ro.stars)) {
                             const stars = [];
                             ro.stars.slice(0, 80).forEach(st => {
-                                const sIds = resolveSourceIds([st?.node_id]);
+                                const sIds = resolveOrganizeIds([st?.node_id]);
                                 if (sIds.length) stars.push({ node_id: sIds[0], starred: st?.starred !== false });
                             });
                             if (stars.length) orgOut.stars = stars;
                         }
-                        const selIds = resolveSourceIds(ro.select_node_ids || []).slice(0, 200);
+                        const selIds = resolveOrganizeIds(ro.select_node_ids || []).slice(0, 200);
                         if (selIds.length) orgOut.select_node_ids = selIds;
                         if (ro.focus_node_id) {
-                            const fIds = resolveSourceIds([ro.focus_node_id]);
+                            const fIds = resolveOrganizeIds([ro.focus_node_id]);
                             if (fIds.length) orgOut.focus_node_id = fIds[0];
                         }
                         if (Object.keys(orgOut).length) organize = orgOut;
@@ -4478,7 +4613,9 @@
             customHeight = state.customH;
             customSize = `${state.customW}x${state.customH}`;
         } else if (state.sizeMode === 'preset') {
-            ratio = state.ratioKey || 'square';
+            ratio = (task?.aspect_ratio && LABEL_TO_RATIO_KEY[task.aspect_ratio])
+                ? LABEL_TO_RATIO_KEY[task.aspect_ratio]
+                : (state.ratioKey || 'square');
             resolution = state.resTier || '2k';
         } else {
             if (task?.aspect_ratio && LABEL_TO_RATIO_KEY[task.aspect_ratio]) {
@@ -4889,6 +5026,8 @@
                     targetNodeId: genNode.id,
                     title: genNode.title,
                     prompt: task.prompt,
+                    sourceNodeIds: (resolvedRawRefs || []).filter(Boolean),
+                    aspectRatio: String(task.aspect_ratio || RATIO_KEY_TO_LABEL[nodeRunSettings?.ratio] || '').trim(),
                     composerHtml: composerTokenData.html,
                     promptRefs: composerTokenData.promptRefs,
                     autoRan: Boolean(state.autoRun),
@@ -5031,7 +5170,7 @@
                         ? '本对话上一轮焦点节点'
                         : (node.is_upstream_origin ? `衍生出节点 ${node.origin_for_id} 的上游原始参考源节点` : (node.selected ? '画布已选中' : '画布已有节点')));
                 const sizePart = node.width > 0 && node.height > 0 ? ` | 尺寸: ${node.width}x${node.height}` : '';
-                let line = `【画布节点 #${dispIdx}（图片 ${dispIdx}） | node_id: ${node.id} | 类型: ${node.type} | 标题: ${node.title} | 状态: ${statusLabel}${sizePart}】`;
+                let line = `【候选图 ${dispIdx}（本轮称图${dispIdx}） | node_id: ${node.id} | 类型: ${node.type} | 标题: ${node.title} | 状态: ${statusLabel}${sizePart}】`;
                 if (node.text) line += `\n节点文本/提示词内容：${node.text}`;
                 nodeLines.push(line);
 
@@ -5172,18 +5311,12 @@
             const threadFocus = skipThreadFocus ? [] : collectThreadWorkingMemoryDetails(thread);
 
             if (selectedDetails.length || threadFocus.length) {
-                const primaryFocus = [...selectedDetails];
-                const seenIds = new Set(primaryFocus.map(d => d.id));
-                threadFocus.forEach(tf => {
-                    if (!seenIds.has(tf.id) && primaryFocus.length < 8) {
-                        seenIds.add(tf.id);
-                        primaryFocus.push(tf);
-                    }
+                candidateItems = selectFollowupCandidateItems({
+                    selectedDetails,
+                    threadFocus,
+                    messageText: extracted.messageForLlm,
+                    collectUpstreamFn: collectUpstreamOriginDetails
                 });
-                primaryFocus.forEach((item, i) => { item.index = i + 1; });
-                const upstreamOrigins = collectUpstreamOriginDetails(primaryFocus, primaryFocus.map(d => d.id))
-                    .map((orig, i) => ({ ...orig, index: primaryFocus.length + i + 1 }));
-                candidateItems = [...primaryFocus, ...upstreamOrigins];
             } else {
                 const needBgVision = messageReferencesCanvasVisuals(extracted.messageForLlm);
                 candidateItems = sortedAllCanvasNodes()
@@ -5210,14 +5343,7 @@
 
         els.messages.querySelector('.sa-empty')?.remove();
 
-        const historyForApi = thread.messages.slice(-12).map(m => {
-            let content = String(m.llmContent || m.content || '');
-            if (Array.isArray(m.createdTasks) && m.createdTasks.length) {
-                const summary = m.createdTasks.map(ct => `[已在画布新建生图节点 ${ct.targetNodeId}（${ct.title}）]`).join('\n');
-                content = [content, summary].filter(Boolean).join('\n');
-            }
-            return { role: m.role, content };
-        });
+        const historyForApi = buildAgentHistoryForApi(thread.messages, rk => resolveRefItemDetails(rk, 1));
 
         const userMsg = {
             id: 'm_' + Date.now(),

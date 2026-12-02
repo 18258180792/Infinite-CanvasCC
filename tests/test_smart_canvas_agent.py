@@ -143,6 +143,74 @@ class SmartCanvasAgentTests(unittest.IsolatedAsyncioTestCase):
         _, text_msg = await main.build_smart_canvas_agent_user_message(payload)
         self.assertIn("用户在输入句中直接引用", text_msg)
         self.assertIn("衍生出节点 smart_gen_1 的上游原始参考源节点", text_msg)
+        self.assertIn("【候选图 1（本轮称图1）", text_msg)
+
+    def test_candidate_index_beats_global_index_for_generation_and_organize_prefers_global(self):
+        payload = main.SmartCanvasAgentRequest(
+            message="比例不对，改成9:16",
+            all_node_ids=["global_first", "cand_a", "cand_b"],
+            canvas_nodes=[
+                main.SmartCanvasAgentNodeInput(id="cand_a", index=1, title="猫砂主图", is_thread_focus=True),
+                main.SmartCanvasAgentNodeInput(id="cand_b", index=2, title="排版参考", is_upstream_origin=True, origin_for_id="cand_a"),
+            ],
+        )
+        raw = (
+            "已修正比例并保留原参考图。\n"
+            "<agent_plan>\n"
+            "{\n"
+            '  "action": "create_generation_node",\n'
+            '  "reply": "按 9:16 重新生成",\n'
+            '  "tasks": [{\n'
+            '    "title": "9:16双旦海报",\n'
+            '    "source_node_ids": ["1", "图2"],\n'
+            '    "prompt": "以图片 1 为底图，参考图片 2 的文字排版",\n'
+            '    "aspect_ratio": "9:16"\n'
+            "  }],\n"
+            '  "organize": {"select_node_ids": ["#1"], "focus_node_id": "1"}\n'
+            "}\n"
+            "</agent_plan>"
+        )
+        _, plan = main.parse_smart_canvas_agent_plan(raw, payload)
+        self.assertEqual(plan["tasks"][0]["source_node_ids"], ["cand_a", "cand_b"])
+        self.assertEqual(plan["tasks"][0]["aspect_ratio"], "9:16")
+        self.assertEqual(plan["organize"]["select_node_ids"], ["global_first"])
+        self.assertEqual(plan["organize"]["focus_node_id"], "global_first")
+
+    async def test_vision_priority_prefers_thread_focus_and_upstream_before_selected(self):
+        payload = main.SmartCanvasAgentRequest(
+            message="把细节补全",
+            canvas_nodes=[
+                main.SmartCanvasAgentNodeInput(
+                    id=f"sel_{i}", index=i, title=f"误选中_{i}", selected=True,
+                    image_urls=[f"/assets/output/sel_{i}.png", f"/assets/output/sel_{i}_b.png"],
+                )
+                for i in range(1, 5)
+            ] + [
+                main.SmartCanvasAgentNodeInput(
+                    id="thread_gen", index=5, title="上轮生成", is_thread_focus=True,
+                    image_urls=["/assets/output/thread_gen.png", "/assets/output/thread_gen_2.png"],
+                ),
+                main.SmartCanvasAgentNodeInput(
+                    id="thread_orig", index=6, title="原始参考", is_upstream_origin=True, origin_for_id="thread_gen",
+                    image_urls=["/assets/output/thread_orig.png", "/assets/output/thread_orig_2.png"],
+                ),
+            ],
+        )
+        seen_urls = []
+
+        def fake_encode(url, max_image_size=1024, max_frames=4):
+            seen_urls.append(url)
+            return [f"data:image/png;base64,fake_{Path(url).stem}"]
+
+        with patch.object(main, "is_image_reference_value", return_value=True), \
+             patch.object(main, "vision_image_urls_for_reference", side_effect=fake_encode):
+            _, text_msg = await main.build_smart_canvas_agent_user_message(payload)
+
+        self.assertIn("【候选图 5（本轮称图5）", text_msg)
+        self.assertIn("/assets/output/thread_gen.png", seen_urls)
+        self.assertIn("/assets/output/thread_orig.png", seen_urls)
+        self.assertNotIn("/assets/output/sel_3.png", seen_urls)
+        self.assertNotIn("/assets/output/sel_4.png", seen_urls)
 
     async def test_smart_canvas_agent_stream_sse_end_to_end(self):
         provider = {

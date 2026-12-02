@@ -173,3 +173,76 @@ test('formatCompactCanvasSemanticMap summarizes 210 nodes with swimlane stages a
     assert.ok(out.mapText.includes('⭐'));
     assert.ok(out.mapText.length <= 10800);
 });
+
+test('multi-turn working memory prioritizes thread lineage over unrelated selection and recovers deleted nodes', () => {
+    const sb = loadAgentPureHelpers();
+    const nodeDetails = new Map([
+        ['orig_1', { id: 'orig_1', baseNodeId: 'orig_1', title: '原底图', image_urls: ['/img/orig_1.png'], text: '' }],
+        ['orig_2', { id: 'orig_2', baseNodeId: 'orig_2', title: '风格图', image_urls: ['/img/orig_2.png'], text: '' }],
+        ['gen_1', { id: 'gen_1', baseNodeId: 'gen_1', title: '第1轮生成', image_urls: ['/img/gen_1.png'], text: '以图片 1 为底图参考图片 2 配色' }],
+        ['other_x', { id: 'other_x', baseNodeId: 'other_x', title: '无关节点X', image_urls: ['/img/other_x.png'], text: '' }]
+    ]);
+    const resolveRef = rk => nodeDetails.get(rk) || null;
+
+    // Case A: Round 1 generated node exists, user accidentally clicked other_x and says "比例不对，改成9:16"
+    const threadA = {
+        messages: [
+            {
+                role: 'user',
+                content: '让图1参考图2的颜色生成',
+                segments: [
+                    { type: 'token', refKey: 'orig_1', baseNodeId: 'orig_1', name: '原底图' },
+                    { type: 'token', refKey: 'orig_2', baseNodeId: 'orig_2', name: '风格图' }
+                ]
+            },
+            {
+                role: 'assistant',
+                content: '已生成第1版',
+                createdTasks: [{
+                    targetNodeId: 'gen_1',
+                    title: '第1轮生成',
+                    sourceNodeIds: ['orig_1', 'orig_2'],
+                    aspectRatio: '1:1',
+                    prompt: '以图片 1 为底图，参考图片 2 的风格与配色生成海报'
+                }]
+            }
+        ]
+    };
+
+    const focusA = sb.collectThreadWorkingMemoryRefs(threadA, resolveRef);
+    assert.deepEqual(Array.from(focusA.map(f => f.id)), ['gen_1', 'orig_1', 'orig_2']);
+    assert.equal(focusA[0].is_upstream_origin, false);
+    assert.equal(focusA[1].is_upstream_origin, true);
+    assert.equal(focusA[2].is_upstream_origin, true);
+
+    const candsA = sb.selectFollowupCandidateItems({
+        selectedDetails: [{ ...nodeDetails.get('other_x'), selected: true, mentioned: false }],
+        threadFocus: focusA,
+        messageText: '比例不对，改成9:16并补上细节'
+    });
+    assert.deepEqual(Array.from(candsA.map(c => c.id)), ['gen_1', 'orig_1', 'orig_2', 'other_x']);
+    assert.equal(candsA[0].index, 1);
+
+    const histA = sb.buildAgentHistoryForApi(threadA.messages, resolveRef);
+    assert.ok(histA[1].content.includes('已生成图片'));
+    assert.ok(histA[1].content.includes('比例: 1:1'));
+    assert.ok(histA[1].content.includes('图片 1=orig_1(原底图)'));
+    assert.ok(histA[1].content.includes('以图片 1 为底图，参考图片 2 的风格与配色生成海报'));
+
+    // Case B: User deleted gen_1 before complaining -> orig_1 & orig_2 become primary non-upstream focus
+    nodeDetails.delete('gen_1');
+    const focusB = sb.collectThreadWorkingMemoryRefs(threadA, resolveRef);
+    assert.deepEqual(Array.from(focusB.map(f => f.id)), ['orig_1', 'orig_2']);
+    assert.equal(focusB[0].is_upstream_origin, false);
+    assert.equal(focusB[1].is_upstream_origin, false);
+    const histB = sb.buildAgentHistoryForApi(threadA.messages, resolveRef);
+    assert.ok(histB[1].content.includes('节点已移除'));
+
+    // Case C: User explicitly says "用我选中的节点" -> selectedDetails takes priority
+    const candsC = sb.selectFollowupCandidateItems({
+        selectedDetails: [{ ...nodeDetails.get('other_x'), selected: true, mentioned: false }],
+        threadFocus: focusB,
+        messageText: '改成用我当前选中的这张图做'
+    });
+    assert.deepEqual(Array.from(candsC.map(c => c.id)), ['other_x', 'orig_1', 'orig_2']);
+});
