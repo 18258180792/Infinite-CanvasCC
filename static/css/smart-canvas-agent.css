@@ -107,6 +107,12 @@ body.studio-theme-dark {
     outline: none;
 }
 
+html:not(.theme-dark):not(.studio-theme-dark) .sa-node-rename-input {
+    border-color: #0284c7;
+    background: #ffffff;
+    color: #141519;
+}
+
 /* --- 2. Recipe Lineage Highlight Mode on Canvas --- */
 .world.sa-lineage-mode .image-node:not(.sa-lineage-node):not(.dragging) {
     opacity: 0.28;
@@ -123,11 +129,23 @@ body.studio-theme-dark {
     transition: opacity 0.18s ease;
 }
 
+.world.sa-lineage-mode svg.connection-layer .conn-flow-pulse:not(.sa-lineage-edge) {
+    opacity: 0.06 !important;
+}
+
 .world.sa-lineage-mode svg.connection-layer .conn-line.sa-lineage-edge {
     stroke: #38bdf8 !important;
     stroke-width: 2.8px !important;
     opacity: 0.96 !important;
     filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.45));
+}
+
+.world.sa-lineage-mode svg.connection-layer .conn-flow-pulse.sa-lineage-edge {
+    stroke: #7dd3fc !important;
+    stroke-width: 2.9px !important;
+    --conn-flow-dur: 1.6s;
+    opacity: 1 !important;
+    filter: drop-shadow(0 0 7px rgba(56, 189, 248, 0.92)) !important;
 }
 
 .world.sa-lineage-mode svg.connection-layer .conn-end.sa-lineage-edge {
@@ -138,11 +156,11 @@ body.studio-theme-dark {
 /* --- 3. Left-Side Node Outline & Cmd+F Global Search Panel --- */
 .sa-outline-toggle {
     position: fixed;
-    left: 142px;
+    left: 156px;
     top: 14px;
     z-index: 44;
     height: 34px;
-    padding: 0 11px;
+    padding: 0 12px;
     border-radius: 10px;
     border: 1px solid rgba(15, 23, 42, 0.09);
     background: rgba(255, 255, 255, 0.9);
@@ -160,8 +178,8 @@ body.studio-theme-dark {
 
 html.theme-dark .sa-outline-toggle,
 html.studio-theme-dark .sa-outline-toggle {
-    background: rgba(22, 23, 28, 0.9);
-    border-color: rgba(255, 255, 255, 0.08);
+    background: rgba(24, 24, 27, 0.9);
+    border-color: rgba(255, 255, 255, 0.085);
     color: #e4e4e7;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
 }
@@ -203,7 +221,7 @@ html.studio-theme-dark .sa-outline-count {
     left: 16px;
     top: 56px;
     width: min(332px, calc(100vw - 32px));
-    max-height: min(640px, calc(100vh - 180px));
+    max-height: min(560px, calc(100vh / var(--studio-ui-scale, 1) - 246px));
     z-index: 55;
     display: none;
     flex-direction: column;
@@ -710,11 +728,9 @@ html.studio-theme-dark .sa-dock-snap-zone {
 }
 
 /* Canvas Right-Side Clearance When Panel Is Docked Open */
-html body.sa-panel-docked-open .smart-minimap,
-html body.sa-panel-docked-open .minimap-arrange-btn,
 html body.sa-panel-docked-open .asset-panel,
 html body.sa-panel-docked-open .workflow-transfer-panel {
-    right: calc(var(--sa-dock-width, 404px) + 22px) !important;
+    right: calc((var(--sa-dock-width, 404px) + 18px) / var(--studio-ui-scale, 1)) !important;
     transition: right 0.22s var(--sa-ease);
 }
 

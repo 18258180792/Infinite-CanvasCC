@@ -79,7 +79,7 @@ test('all 5 canvas optimizations are implemented across JS and CSS', () => {
     assert.ok(smartCanvasHtml.includes('id="promptCopyBtn"'));
     assert.ok(smartCanvasHtml.includes('/static/css/studio-unified.css'));
     assert.ok(indexHtml.includes('/static/css/studio-unified.css'));
-    assert.ok(unifiedCss.includes('--lib-bg-root: #0e0f12'));
+    assert.ok(unifiedCss.includes('--lib-bg-root: #0b0c0f'));
 });
 
 test('smartSemanticNodeTitle and buildGeneratedNodeComposerTokens produce expected semantic titles and inline tokens', () => {
@@ -325,7 +325,7 @@ test('Smart Canvas Agent implements LibTV UI, floating/docked toggle, magnetic s
         '.sa-panel.is-docked',
         '.sa-panel.is-floating',
         '.sa-dock-snap-zone.visible',
-        'body.sa-panel-docked-open .smart-minimap',
+        'body.sa-panel-docked-open .workflow-transfer-panel',
         '.sa-popover-portal',
         '.sa-model-card-row',
         '.sa-skill-row-item',

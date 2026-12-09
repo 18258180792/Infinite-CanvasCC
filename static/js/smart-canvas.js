@@ -6,6 +6,13 @@ const shell = document.getElementById('shell');
 const world = document.getElementById('world');
 const composer = document.getElementById('composer');
 const createMenu = document.getElementById('createMenu');
+const createMenuClipboardBar = document.getElementById('createMenuClipboardBar');
+const nodeContextMenu = document.getElementById('nodeContextMenu');
+const portDropMenu = document.getElementById('portDropMenu');
+const smartLeftDock = document.getElementById('smartLeftDock');
+const smartLeftDockAddBtn = document.getElementById('smartLeftDockAddBtn');
+const smartLeftDockMenu = document.getElementById('smartLeftDockMenu');
+const smartLeftDockClipboard = document.getElementById('smartLeftDockClipboard');
 const promptInput = document.getElementById('promptInput');
 const mentionPicker = document.getElementById('mentionPicker');
 const mentionPreview = document.getElementById('mentionPreview');
@@ -141,7 +148,24 @@ let promptTemplateGroupEditMode = false;
 let promptPresetDeleteArmed = false;
 let createMenuPoint = {x:0, y:0};
 let createMenuGroupId = '';
+let nodeContextMenuPoint = {x:0, y:0};
+let portDropMenuState = null;
+let suppressShellClickUntil = 0;
+const SMART_NODE_CLIPBOARD_KEY = 'smart_canvas_node_clipboard_v1';
+const SMART_NODE_CLIPBOARD_META_KEY = 'smart_canvas_node_clipboard_meta_v1';
+const SMART_NODE_CLIPBOARD_MIME = 'application/x-smart-canvas-node-clip';
+const SMART_NODE_CLIPBOARD_LOCAL_MAX_CHARS = 3500000;
 let nodeClipboard = null;
+let nodeClipboardMeta = null;
+let nodeClipboardLastSyncAt = 0;
+let nodeClipboardSyncPromise = null;
+let nodeClipboardPasteAnchor = null;
+let nodeClipboardCutInFlight = false;
+let nodeClipboardPasteInFlight = false;
+let activeCutPromise = null;
+let activePastePromise = null;
+let nodeClipboardPersistVersion = 0;
+let studioApiChannel = null;
 let imageClickTimer = null;
 let suppressImageClickUntil = 0;
 let lastMouseWorld = null;
@@ -1295,9 +1319,27 @@ function canvasListUrlForProject(projectId){
     const pid = rememberCanvasListProject(projectId);
     return `/static/canvas-list.html?project=${encodeURIComponent(pid)}`;
 }
-function backToCanvasList(){
-    savePromptDraftForCurrent();
-    window.location.href = canvasListUrlForProject(canvas?.project || sourceProjectId || 'default');
+let leavingCanvasToList = false;
+async function backToCanvasList(){
+    if(leavingCanvasToList) return;
+    leavingCanvasToList = true;
+    const targetUrl = canvasListUrlForProject(canvas?.project || sourceProjectId || 'default');
+    try {
+        savePromptDraftForCurrent();
+        await Promise.race([
+            (async () => {
+                if(activeCutPromise){
+                    try { await activeCutPromise; } catch(e) {}
+                }
+                if(activePastePromise){
+                    try { await activePastePromise; } catch(e) {}
+                }
+                await flushCanvasSave();
+            })(),
+            new Promise(resolve => setTimeout(resolve, 2500))
+        ]);
+    } catch(e) {}
+    window.location.href = targetUrl;
 }
 function promptPlainText(){
     return originalPromptTextFromParts(collectPromptParts());
@@ -2667,8 +2709,10 @@ function minimapEventToWorld(event){
     const state = smartMinimapState;
     if(!state) return viewportCenter();
     const rect = minimapContent.getBoundingClientRect();
-    const mx = event.clientX - rect.left;
-    const my = event.clientY - rect.top;
+    const scaleX = rect.width > 0 ? (state.width / rect.width) : 1;
+    const scaleY = rect.height > 0 ? (state.height / rect.height) : 1;
+    const mx = (event.clientX - rect.left) * scaleX;
+    const my = (event.clientY - rect.top) * scaleY;
     return {
         x:state.minX + (mx - state.offsetX) / Math.max(0.0001, state.scale),
         y:state.minY + (my - state.offsetY) / Math.max(0.0001, state.scale)
@@ -5933,7 +5977,9 @@ function syncRunButtonState(node=selectedNode()){
     if(!runBtn) return;
     // 只在“当前选中节点自己”忙时禁用运行：节点正在生成/排队，或它本身是正在跑的循环。
     // 不再因为“画布上有任意循环/级联在跑”就全局禁用——跑循环时仍可对其他节点点生成。
-    runBtn.disabled = !isSmartRunnableNode(node) || smartNodeInFlight(node) || smartCascadeIsLoopRunning(node?.id);
+    const busy = smartNodeInFlight(node) || smartCascadeIsLoopRunning(node?.id);
+    runBtn.disabled = !isSmartRunnableNode(node) || busy;
+    runBtn.classList.toggle('is-running', Boolean(busy));
 }
 function mergeSmartNode(local, remote){
     const images = mergeSmartImageLists(local.images, remote.images);
@@ -6070,6 +6116,7 @@ function connectAssetLibrarySyncSocket(){
                 if(data?.type === 'asset_library_updated') handleAssetLibraryUpdatedMessage(data);
                 if(data?.type === 'canvas_updated') handleCanvasUpdatedMessage(data);
                 if(data?.type === 'canvas_task_updated') handleCanvasTaskUpdatedMessage(data);
+                if(data?.type === 'node_clipboard_updated') handleNodeClipboardUpdatedMessage(data);
             } catch(e) {}
         };
         socket.onclose = () => {
@@ -6080,8 +6127,12 @@ function connectAssetLibrarySyncSocket(){
         };
     };
     window.addEventListener('beforeunload', () => {
+        flushCanvasSaveKeepalive();
         clearTimeout(retryTimer);
         try { socket?.close(); } catch(e) {}
+    });
+    window.addEventListener('pagehide', () => {
+        flushCanvasSaveKeepalive();
     });
     connect();
 }
@@ -6650,6 +6701,7 @@ let lastSavedCanvasFingerprint = '';
 let lastSavedViewportStr = '';
 let viewportSaveTimer = 0;
 let saveTimerArmed = false;
+let activeSavePromise = null;
 const smartSyncTracker = (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.IncrementalSyncTracker)
     ? new SmartCanvasEngine.IncrementalSyncTracker()
     : null;
@@ -6702,6 +6754,8 @@ async function saveViewportOnly(){
     const nextVpStr = JSON.stringify(nextVp);
     if(nextVpStr === lastSavedViewportStr) return;
     canvasSyncInFlight = true;
+    let resolveSave = null;
+    activeSavePromise = new Promise(resolve => { resolveSave = resolve; });
     try {
         const res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}?compact=1`, {
             method:'PATCH',
@@ -6724,6 +6778,8 @@ async function saveViewportOnly(){
         }
     } catch(e) {} finally {
         canvasSyncInFlight = false;
+        activeSavePromise = null;
+        resolveSave?.();
         if(pendingSaveAfterSync){
             pendingSaveAfterSync = false;
             clearTimeout(saveTimer);
@@ -6753,6 +6809,8 @@ async function saveCanvas(){
         return;
     }
     canvasSyncInFlight = true;
+    let resolveSave = null;
+    activeSavePromise = new Promise(resolve => { resolveSave = resolve; });
     try {
         const baseUpdatedAt = canvas.updated_at || 0;
         let res;
@@ -6808,12 +6866,56 @@ async function saveCanvas(){
         }
     } catch(e) {} finally {
         canvasSyncInFlight = false;
+        activeSavePromise = null;
+        resolveSave?.();
         if(pendingSaveAfterSync){
             pendingSaveAfterSync = false;
             clearTimeout(saveTimer);
             saveTimer = setTimeout(saveCanvas, 350);
         }
     }
+}
+async function flushCanvasSave(){
+    if(!canvasId || !canvas) return;
+    clearTimeout(viewportSaveTimer);
+    viewportSaveTimer = 0;
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    saveTimerArmed = false;
+    for(let attempt = 0; attempt < 4; attempt++){
+        if(canvasSyncInFlight && activeSavePromise){
+            try { await activeSavePromise; } catch(e) {}
+        }
+        clearTimeout(saveTimer);
+        saveTimer = 0;
+        saveTimerArmed = false;
+        await saveCanvas();
+        if(!pendingSaveAfterSync && !saveTimer && !canvasSyncInFlight) break;
+    }
+}
+function flushCanvasSaveKeepalive(){
+    if(!canvasId || !canvas) return;
+    try {
+        const corePayload = buildCoreCanvasPayload();
+        const fingerprint = JSON.stringify(corePayload);
+        if(fingerprint === lastSavedCanvasFingerprint) return;
+        const delta = smartSyncTracker ? smartSyncTracker.computeDelta(corePayload) : { mode:'put', body:corePayload };
+        if(delta.mode === 'noop') return;
+        const baseUpdatedAt = canvas.updated_at || 0;
+        const url = `/api/canvases/${encodeURIComponent(canvasId)}?compact=1`;
+        const method = delta.mode === 'patch' ? 'PATCH' : 'PUT';
+        const bodyObj = delta.mode === 'patch'
+            ? { ...delta.body, base_updated_at:baseUpdatedAt, client_id:smartClientId }
+            : { ...corePayload, base_updated_at:baseUpdatedAt, client_id:smartClientId };
+        const bodyStr = JSON.stringify(bodyObj);
+        if(bodyStr.length > 60000){
+            if(method === 'PATCH'){
+                fetch(url, { method, headers:{'Content-Type':'application/json'}, body:bodyStr }).catch(() => {});
+            }
+            return;
+        }
+        fetch(url, { method, headers:{'Content-Type':'application/json'}, body:bodyStr, keepalive:true }).catch(() => {});
+    } catch(e) {}
 }
 function imageMetaFromNode(node){
     return {};
@@ -6924,73 +7026,617 @@ function createSmartGroupNode(x, y, options={}){
     return node;
 }
 function cloneSmartNode(node, dx=0, dy=0){
-    const copy = JSON.parse(JSON.stringify(node));
+    const copy = normalizeLegacySmartNode(JSON.parse(JSON.stringify(node))) || {};
     copy.id = uid(
-        node.type === 'smart-prompt'
+        copy.type === 'smart-prompt'
             ? 'prompt'
-            : node.type === 'smart-loop'
+            : copy.type === 'smart-loop'
             ? 'loop'
-            : node.type === 'smart-group'
+            : copy.type === 'smart-group'
             ? 'group'
-            : node.type === 'smart-minimax'
+            : copy.type === 'smart-minimax'
             ? 'minimax'
             : 'smart'
     );
-    copy.x = (Number(node.x) || 0) + dx;
-    copy.y = (Number(node.y) || 0) + dy;
+    copy.x = (Number(copy.x) || 0) + dx;
+    copy.y = (Number(copy.y) || 0) + dy;
     clearSmartNodeTransientRunState(copy, {clearRunHistory:true});
+    if(copy.type === 'smart-minimax') copy.timelinePlaying = false;
     if(copy.type === 'smart-group') copy.title = copy.title || '智能分组';
     return copy;
 }
-function copySelectedNodes(){
-    if(!canvas || isEditableTarget(document.activeElement)) return;
-    const ids = selectedNodeIds();
-    const copiedNodes = ids.map(id => nodes.find(n => n.id === id)).filter(Boolean);
-    if(!copiedNodes.length) return;
-    const idSet = new Set(copiedNodes.map(n => n.id));
-    const copiedConnections = (canvas.connections || []).filter(c => idSet.has(c.from) && idSet.has(c.to));
-    nodeClipboard = {
-        nodes:JSON.parse(JSON.stringify(copiedNodes)),
-        connections:JSON.parse(JSON.stringify(copiedConnections))
-    };
-    toast(`已复制 ${copiedNodes.length} 个节点`);
+function expandSelectionWithGroupMembers(ids=[]){
+    const idSet = new Set();
+    const queue = (Array.isArray(ids) ? ids : []).filter(id => id && id !== SMART_LOG_PREVIEW_NODE_ID);
+    while(queue.length){
+        const id = queue.shift();
+        if(!id || id === SMART_LOG_PREVIEW_NODE_ID || idSet.has(id)) continue;
+        const node = nodes.find(n => n.id === id);
+        if(!node) continue;
+        idSet.add(node.id);
+        if(isSmartGroupNode(node)){
+            smartGroupMembers(node).forEach(member => {
+                if(member?.id && !idSet.has(member.id)) queue.push(member.id);
+            });
+        }
+    }
+    return nodes.filter(n => n && idSet.has(n.id));
 }
-function pasteNodes(){
-    if(!canvas || !nodeClipboard?.nodes?.length || isEditableTarget(document.activeElement)) return;
-    lastNodePasteAt = Date.now();
-    pushUndo();
-    const sourceNodes = nodeClipboard.nodes;
-    const xs = sourceNodes.map(n => Number(n.x) || 0);
-    const ys = sourceNodes.map(n => Number(n.y) || 0);
-    const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
-    const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-    const p = lastMouseWorld || viewportCenter();
-    const dx = p.x - cx;
-    const dy = p.y - cy;
-    const idMap = new Map();
-    const copies = sourceNodes.map(n => {
-        const copy = cloneSmartNode(n, dx, dy);
-        idMap.set(n.id, copy.id);
+function remapClonedSmartNodeRefs(copies=[], idMap=new Map()){
+    copies.forEach(copy => {
+        if(!copy || typeof copy !== 'object') return;
+        if(isSmartGroupNode(copy) && Array.isArray(copy.items)){
+            copy.items = Array.from(new Set(copy.items.map(id => idMap.get(id)).filter(id => id && id !== copy.id)));
+        }
+        if(Array.isArray(copy.inputNodeIds)){
+            copy.inputNodeIds = Array.from(new Set(copy.inputNodeIds.map(id => idMap.get(id)).filter(id => id && id !== copy.id)));
+        }
+        if(copy.sourceNodeId){
+            const mappedSource = idMap.get(copy.sourceNodeId) || '';
+            if(mappedSource) copy.sourceNodeId = mappedSource;
+            else delete copy.sourceNodeId;
+        }
+        if(copy.historyFor){
+            const mappedParent = idMap.get(copy.historyFor) || '';
+            if(mappedParent){
+                copy.historyFor = mappedParent;
+                copy.isHistoryGroup = true;
+            } else {
+                demoteHistoryGroupNode(copy);
+            }
+        }
+        if(copy.loopSourceId){
+            const mappedLoop = idMap.get(copy.loopSourceId) || '';
+            if(mappedLoop) copy.loopSourceId = mappedLoop;
+            else delete copy.loopSourceId;
+        }
+        if(copy.loopRootId){
+            const mappedRoot = idMap.get(copy.loopRootId) || '';
+            if(mappedRoot) copy.loopRootId = mappedRoot;
+            else delete copy.loopRootId;
+        }
+        ['runPromptRefs','runInputRefs'].forEach(key => {
+            if(!Array.isArray(copy[key])) return;
+            copy[key] = copy[key].map(ref => {
+                if(!ref || typeof ref !== 'object') return ref;
+                return {
+                    ...ref,
+                    nodeId: ref.nodeId ? (idMap.get(ref.nodeId) || '') : ''
+                };
+            });
+        });
+        if(typeof copy.promptDraftHtml === 'string' && copy.promptDraftHtml.includes('data-node-id="')){
+            copy.promptDraftHtml = copy.promptDraftHtml.replace(/data-node-id="([^"]*)"/g, (_, rawId) => `data-node-id="${escapeHtml(idMap.get(rawId) || '')}"`);
+        }
+        if(copy.type === 'smart-minimax'){
+            const remapRefList = list => Array.isArray(list)
+                ? list.map(ref => (ref && typeof ref === 'object') ? {...ref, nodeId: ref.nodeId ? (idMap.get(ref.nodeId) || '') : ''} : ref)
+                : list;
+            if(copy.refs && typeof copy.refs === 'object'){
+                ['image','video','audio'].forEach(kind => {
+                    if(Array.isArray(copy.refs[kind])) copy.refs[kind] = remapRefList(copy.refs[kind]);
+                });
+            }
+            if(Array.isArray(copy.assetRefs)) copy.assetRefs = remapRefList(copy.assetRefs);
+            if(Array.isArray(copy.segments)){
+                const segIdMap = new Map();
+                copy.segments = copy.segments.map(seg => {
+                    if(!seg || typeof seg !== 'object') return seg;
+                    const oldSegId = seg.id || '';
+                    const newSegId = uid('seg');
+                    if(oldSegId) segIdMap.set(oldSegId, newSegId);
+                    const nextSeg = {...seg, id:newSegId};
+                    if(Array.isArray(nextSeg.refItems)) nextSeg.refItems = remapRefList(nextSeg.refItems);
+                    if(nextSeg.refs && typeof nextSeg.refs === 'object'){
+                        nextSeg.refs = {...nextSeg.refs};
+                        ['image','video','audio'].forEach(kind => {
+                            if(Array.isArray(nextSeg.refs[kind])) nextSeg.refs[kind] = remapRefList(nextSeg.refs[kind]);
+                        });
+                    }
+                    return nextSeg;
+                });
+                if(copy.selectedSegmentId) copy.selectedSegmentId = segIdMap.get(copy.selectedSegmentId) || copy.segments[0]?.id || '';
+            }
+        }
+    });
+}
+function topLevelNodesAfterPaste(copies=[]){
+    const memberSet = new Set();
+    copies.forEach(copy => {
+        if(isSmartGroupNode(copy) && Array.isArray(copy.items)){
+            copy.items.forEach(id => memberSet.add(id));
+        }
+    });
+    const topLevel = copies.filter(copy => copy && !memberSet.has(copy.id));
+    return topLevel.length ? topLevel : copies;
+}
+function clipboardNodeRect(node){
+    try {
+        const rect = nodeRect(node);
+        if(rect && Number.isFinite(rect.width) && Number.isFinite(rect.height)) return rect;
+    } catch(e) {}
+    return {
+        x:Number(node?.x) || 0,
+        y:Number(node?.y) || 0,
+        width:Math.max(40, Number(node?.w) || 260),
+        height:Math.max(40, Number(node?.h) || 180)
+    };
+}
+function normalizeNodeClipboardPayload(raw){
+    if(!raw || typeof raw !== 'object') return null;
+    const rawNodes = Array.isArray(raw.nodes) ? raw.nodes.filter(n => n && typeof n === 'object') : [];
+    if(!rawNodes.length) return null;
+    const rawConns = Array.isArray(raw.connections) ? raw.connections.filter(c => c && typeof c === 'object') : [];
+    return {
+        id:String(raw.id || '').trim() || uid('clip'),
+        mode:String(raw.mode || '').toLowerCase() === 'cut' ? 'cut' : 'copy',
+        source_canvas_id:String(raw.source_canvas_id || '').trim(),
+        source_project_id:String(raw.source_project_id || '').trim(),
+        source_client_id:String(raw.source_client_id || '').trim(),
+        updated_at:Number(raw.updated_at || 0) || Date.now(),
+        paste_count:Math.max(0, Number(raw.paste_count || 0) || 0),
+        nodes:rawNodes,
+        connections:rawConns,
+        localOnly:Boolean(raw.localOnly)
+    };
+}
+function makeNodeClipboardMeta(payload, backendOnly=false){
+    return {
+        id:payload?.id || '',
+        mode:payload?.mode === 'cut' ? 'cut' : 'copy',
+        count:Array.isArray(payload?.nodes) ? payload.nodes.length : 0,
+        updated_at:Number(payload?.updated_at || 0) || 0,
+        paste_count:Math.max(0, Number(payload?.paste_count || 0) || 0),
+        source_canvas_id:payload?.source_canvas_id || '',
+        source_project_id:payload?.source_project_id || '',
+        source_client_id:payload?.source_client_id || '',
+        backendOnly:Boolean(backendOnly)
+    };
+}
+function writeNodeClipboardToLocalStorage(payload){
+    if(!payload?.nodes?.length){
+        nodeClipboard = null;
+        nodeClipboardMeta = null;
+        try { localStorage.removeItem(SMART_NODE_CLIPBOARD_KEY); } catch(e) {}
+        try { localStorage.removeItem(SMART_NODE_CLIPBOARD_META_KEY); } catch(e) {}
+        return { localOk:true, backendOnly:false };
+    }
+    let backendOnly = false;
+    let localOk = false;
+    const storageCopy = {...payload};
+    delete storageCopy.localOnly;
+    try {
+        const serialized = JSON.stringify(storageCopy);
+        if(serialized.length <= SMART_NODE_CLIPBOARD_LOCAL_MAX_CHARS){
+            localStorage.setItem(SMART_NODE_CLIPBOARD_KEY, serialized);
+            localOk = true;
+        } else {
+            backendOnly = true;
+            localStorage.removeItem(SMART_NODE_CLIPBOARD_KEY);
+        }
+    } catch(e) {
+        backendOnly = true;
+        try { localStorage.removeItem(SMART_NODE_CLIPBOARD_KEY); } catch(_) {}
+    }
+    try {
+        const meta = makeNodeClipboardMeta(storageCopy, backendOnly);
+        localStorage.setItem(SMART_NODE_CLIPBOARD_META_KEY, JSON.stringify(meta));
+        nodeClipboardMeta = meta;
+        localOk = true;
+    } catch(e) {}
+    return { localOk, backendOnly };
+}
+function hydrateNodeClipboardFromLocal(){
+    let meta = null;
+    try {
+        const parsedMeta = JSON.parse(localStorage.getItem(SMART_NODE_CLIPBOARD_META_KEY) || 'null');
+        if(parsedMeta && typeof parsedMeta === 'object' && Number(parsedMeta.count || 0) > 0) meta = parsedMeta;
+    } catch(e) {}
+    let localClip = null;
+    try {
+        localClip = normalizeNodeClipboardPayload(JSON.parse(localStorage.getItem(SMART_NODE_CLIPBOARD_KEY) || 'null'));
+    } catch(e) {}
+    if(meta && (!nodeClipboardMeta || Number(meta.updated_at || 0) >= Number(nodeClipboardMeta.updated_at || 0) || meta.id !== nodeClipboardMeta.id)){
+        nodeClipboardMeta = meta;
+    }
+    if(localClip && (!meta || localClip.id === meta.id || Number(localClip.updated_at || 0) >= Number(meta.updated_at || 0))){
+        if(!nodeClipboard || Number(localClip.updated_at || 0) >= Number(nodeClipboard.updated_at || 0) || localClip.id !== nodeClipboard.id){
+            nodeClipboard = localClip;
+        }
+    } else if(meta?.backendOnly && nodeClipboard && nodeClipboard.id !== meta.id){
+        nodeClipboard = null;
+    }
+}
+function refreshOpenClipboardMenus(){
+    if(createMenu?.classList?.contains('open')) renderCreateMenuClipboardBar();
+    if(nodeContextMenu?.classList?.contains('open')) renderNodeContextMenu();
+    if(smartLeftDockMenu?.classList?.contains('open')) renderLeftDockClipboard();
+}
+function broadcastNodeClipboardChanged(clipboard){
+    try {
+        if(!studioApiChannel && typeof BroadcastChannel !== 'undefined'){
+            studioApiChannel = new BroadcastChannel('studio-api');
+        }
+        studioApiChannel?.postMessage?.({
+            type:'node_clipboard_updated',
+            id:clipboard?.id || '',
+            mode:clipboard?.mode || '',
+            count:clipboard?.nodes?.length || 0,
+            updated_at:Number(clipboard?.updated_at || 0) || Date.now(),
+            client_id:clipboard?.source_client_id || smartClientId,
+            cleared:!clipboard?.nodes?.length
+        });
+    } catch(e) {}
+}
+function handleNodeClipboardUpdatedMessage(data={}){
+    if(!data || data.type !== 'node_clipboard_updated') return;
+    if(data.client_id && data.client_id === smartClientId) return;
+    if(data.cleared){
+        nodeClipboardPasteAnchor = null;
+        writeNodeClipboardToLocalStorage(null);
+        refreshOpenClipboardMenus();
+        return;
+    }
+    const remoteUpdatedAt = Number(data.updated_at || 0);
+    if(remoteUpdatedAt && nodeClipboard && remoteUpdatedAt <= Number(nodeClipboard.updated_at || 0) && data.id === nodeClipboard.id){
+        return;
+    }
+    if(Number(data.count || 0) > 0){
+        nodeClipboardMeta = {
+            id:String(data.id || ''),
+            mode:String(data.mode || '') === 'cut' ? 'cut' : 'copy',
+            count:Number(data.count || 0),
+            updated_at:remoteUpdatedAt,
+            paste_count:0,
+            source_canvas_id:'',
+            source_project_id:'',
+            source_client_id:String(data.client_id || ''),
+            backendOnly:true
+        };
+        refreshOpenClipboardMenus();
+    }
+    syncNodeClipboardFromServer({ force:true });
+}
+async function syncNodeClipboardFromServer(options={}){
+    if(!options.force && (Date.now() - nodeClipboardLastSyncAt < 350)) return nodeClipboard;
+    if(nodeClipboardSyncPromise) return nodeClipboardSyncPromise;
+    const syncVersion = nodeClipboardPersistVersion;
+    nodeClipboardSyncPromise = (async () => {
+        try {
+            const res = await fetch('/api/node-clipboard', { cache:'no-store' });
+            if(!res.ok) return nodeClipboard;
+            nodeClipboardLastSyncAt = Date.now();
+            const data = await res.json().catch(() => ({}));
+            if(syncVersion !== nodeClipboardPersistVersion) return nodeClipboard;
+            const serverClip = normalizeNodeClipboardPayload(data?.clipboard);
+            if(!serverClip){
+                if(!nodeClipboard?.localOnly){
+                    nodeClipboardPasteAnchor = null;
+                    writeNodeClipboardToLocalStorage(null);
+                    refreshOpenClipboardMenus();
+                }
+                return nodeClipboard;
+            }
+            const shouldAdopt = !nodeClipboard
+                || nodeClipboard.id !== serverClip.id
+                || Number(serverClip.updated_at || 0) >= Number(nodeClipboard.updated_at || 0);
+            if(shouldAdopt){
+                if(nodeClipboard?.id !== serverClip.id) nodeClipboardPasteAnchor = null;
+                nodeClipboard = serverClip;
+                nodeClipboardMeta = makeNodeClipboardMeta(serverClip, false);
+                writeNodeClipboardToLocalStorage(serverClip);
+                refreshOpenClipboardMenus();
+            }
+            return nodeClipboard;
+        } catch(e) {
+            return nodeClipboard;
+        } finally {
+            nodeClipboardSyncPromise = null;
+        }
+    })();
+    return nodeClipboardSyncPromise;
+}
+async function persistNodeClipboard(payload, options={}){
+    const normalized = normalizeNodeClipboardPayload(payload);
+    if(!normalized) return { ok:false, serverOk:false, localOk:false, clipboard:null };
+    nodeClipboardPersistVersion += 1;
+    nodeClipboard = normalized;
+    nodeClipboardMeta = makeNodeClipboardMeta(normalized, false);
+    if(!options.keepPasteAnchor) nodeClipboardPasteAnchor = null;
+    const { localOk } = writeNodeClipboardToLocalStorage(normalized);
+    let serverOk = false;
+    try {
+        const body = {...normalized};
+        delete body.localOnly;
+        const res = await fetch('/api/node-clipboard', {
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(body)
+        });
+        if(res.ok){
+            serverOk = true;
+            nodeClipboardLastSyncAt = Date.now();
+            const data = await res.json().catch(() => ({}));
+            const saved = normalizeNodeClipboardPayload(data?.clipboard);
+            if(saved && saved.id === nodeClipboard?.id){
+                nodeClipboard = saved;
+                nodeClipboardMeta = makeNodeClipboardMeta(saved, false);
+                writeNodeClipboardToLocalStorage(saved);
+            }
+            broadcastNodeClipboardChanged(nodeClipboard);
+        }
+    } catch(e) {}
+    if(!serverOk && nodeClipboard){
+        nodeClipboard.localOnly = true;
+    }
+    return {
+        ok: serverOk || (!options.requireServer && localOk),
+        serverOk,
+        localOk,
+        clipboard:nodeClipboard
+    };
+}
+function currentNodeClipboardSummary(){
+    hydrateNodeClipboardFromLocal();
+    const active = nodeClipboard?.nodes?.length ? nodeClipboard : nodeClipboardMeta;
+    const count = active?.nodes?.length || Number(active?.count || 0) || 0;
+    return {
+        count,
+        mode: active?.mode === 'cut' ? 'cut' : 'copy',
+        id: active?.id || '',
+        hasNodes: Boolean(nodeClipboard?.nodes?.length)
+    };
+}
+function buildNodeClipboardPayload(mode='copy', overrideIds=null){
+    if(!canvas) return null;
+    savePromptDraftForCurrent();
+    const rawIds = Array.isArray(overrideIds) ? overrideIds : selectedNodeIds();
+    const copiedNodes = expandSelectionWithGroupMembers(rawIds);
+    if(!copiedNodes.length) return null;
+    const serializedNodes = copiedNodes.map(node => {
+        const copy = serializableSmartNode(node);
+        clearSmartNodeTransientRunState(copy, {clearRunHistory:true});
+        if(copy.type === 'smart-minimax') copy.timelinePlaying = false;
         return copy;
     });
-    copies.forEach(copy => {
-        if(Array.isArray(copy.inputNodeIds)){
-            copy.inputNodeIds = copy.inputNodeIds.map(id => idMap.get(id)).filter(Boolean);
+    const idSet = new Set(serializedNodes.map(n => n.id));
+    const copiedConnections = (canvas.connections || [])
+        .filter(c => c && idSet.has(c.from) && idSet.has(c.to))
+        .map(c => JSON.parse(JSON.stringify(c)));
+    return {
+        id:uid('clip'),
+        mode: mode === 'cut' ? 'cut' : 'copy',
+        source_canvas_id: canvasId || canvas.id || '',
+        source_project_id: canvas.project || sourceProjectId || 'default',
+        source_client_id: smartClientId,
+        updated_at: Date.now(),
+        paste_count: 0,
+        nodes: serializedNodes,
+        connections: copiedConnections
+    };
+}
+function claimSystemClipboardForNodes(clipId=''){
+    const marker = String(clipId || '').trim() || uid('clip');
+    const writeWithCopyEvent = () => {
+        let handled = false;
+        const onCopy = event => {
+            if(!event.clipboardData) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            try { event.clipboardData.clearData(); } catch(_) {}
+            try { event.clipboardData.setData(SMART_NODE_CLIPBOARD_MIME, marker); } catch(_) {}
+            try { event.clipboardData.setData('text/plain', ''); } catch(_) {}
+            handled = true;
+        };
+        document.addEventListener('copy', onCopy, true);
+        try {
+            const ok = document.execCommand('copy');
+            return Boolean(ok && handled);
+        } catch(_) {
+            return false;
+        } finally {
+            document.removeEventListener('copy', onCopy, true);
         }
-        if(copy.sourceNodeId) copy.sourceNodeId = idMap.get(copy.sourceNodeId) || '';
-    });
-    const newConnections = (nodeClipboard.connections || []).map(conn => ({
-        ...conn,
-        from:idMap.get(conn.from),
-        to:idMap.get(conn.to)
-    })).filter(conn => conn.from && conn.to && conn.from !== conn.to);
-    canvas.connections = [...(canvas.connections || []), ...newConnections];
-    nodes.push(...copies);
-    selectedId = copies.length === 1 ? copies[0].id : '';
-    selectedIds = copies.length > 1 ? copies.map(n => n.id) : [];
-    selectedImage = {nodeId:'', index:-1};
-    render();
-    scheduleSave();
+    };
+    if(writeWithCopyEvent()) return true;
+    const prevActive = document.activeElement;
+    let ta = null;
+    let fallbackOk = false;
+    try {
+        ta = document.createElement('textarea');
+        ta.value = ' ';
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.top = '0';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus({preventScroll:true});
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        fallbackOk = writeWithCopyEvent();
+    } catch(_) {
+        fallbackOk = false;
+    } finally {
+        ta?.remove();
+        try {
+            if(prevActive && prevActive !== document.body && typeof prevActive.focus === 'function'){
+                prevActive.focus({preventScroll:true});
+            }
+        } catch(_) {}
+    }
+    if(!fallbackOk){
+        try {
+            if(navigator.clipboard?.writeText && window.isSecureContext){
+                navigator.clipboard.writeText('').catch(() => {});
+            }
+        } catch(_) {}
+    }
+    return fallbackOk;
+}
+async function copySelectedNodes(options={}){
+    if(!canvas || (!options.allowFromMenu && isEditableTarget(document.activeElement))) return false;
+    const payload = buildNodeClipboardPayload('copy', options.nodeIds || null);
+    if(!payload) return false;
+    claimSystemClipboardForNodes(payload.id);
+    const res = await persistNodeClipboard(payload);
+    if(!res.ok){
+        toast('复制失败：剪贴板不可用');
+        return false;
+    }
+    toast(`已复制 ${payload.nodes.length} 个节点`);
+    return true;
+}
+async function cutSelectedNodes(options={}){
+    if(!canvas || nodeClipboardCutInFlight || (!options.allowFromMenu && isEditableTarget(document.activeElement))) return false;
+    const payload = buildNodeClipboardPayload('cut', options.nodeIds || null);
+    if(!payload) return false;
+    claimSystemClipboardForNodes(payload.id);
+    nodeClipboardCutInFlight = true;
+    const run = (async () => {
+        try {
+            const persisted = await persistNodeClipboard(payload, { requireServer:true });
+            if(!persisted.serverOk){
+                toast('剪切失败：无法写入持久剪贴板，原节点已保留');
+                return false;
+            }
+            const cutIdSet = new Set(payload.nodes.map(n => n.id));
+            if(!nodes.some(n => cutIdSet.has(n.id))) return false;
+            pushUndo();
+            nodes = nodes.filter(n => !cutIdSet.has(n.id));
+            canvas.connections = (canvas.connections || []).filter(c => !cutIdSet.has(c.from) && !cutIdSet.has(c.to));
+            nodes.forEach(node => {
+                if(Array.isArray(node.inputNodeIds)){
+                    node.inputNodeIds = node.inputNodeIds.filter(inputId => !cutIdSet.has(inputId));
+                }
+                if(isSmartGroupNode(node) && Array.isArray(node.items)){
+                    node.items = node.items.filter(itemId => !cutIdSet.has(itemId));
+                }
+                if(node.type === 'smart-minimax'){
+                    cutIdSet.forEach(cutId => smartMinimaxDetachSourceRefs(node, cutId));
+                }
+                if(isHistoryGroupNode(node) && cutIdSet.has(node.historyFor)){
+                    demoteHistoryGroupNode(node);
+                }
+            });
+            selectedId = '';
+            selectedIds = [];
+            selectedImage = {nodeId:'', index:-1};
+            activeComposerSubject = null;
+            lastComposerNodeId = '';
+            render();
+            flushQueuedDiffUndo();
+            await flushCanvasSave();
+            toast(`已剪切 ${payload.nodes.length} 个节点`);
+            return true;
+        } finally {
+            nodeClipboardCutInFlight = false;
+            if(activeCutPromise === run) activeCutPromise = null;
+        }
+    })();
+    activeCutPromise = run;
+    return run;
+}
+async function pasteNodes(options={}){
+    if(!canvas || nodeClipboardPasteInFlight || (!options.allowFromMenu && isEditableTarget(document.activeElement))) return false;
+    lastNodePasteAt = Date.now();
+    nodeClipboardPasteInFlight = true;
+    const run = (async () => {
+        try {
+            hydrateNodeClipboardFromLocal();
+        const needSync = !nodeClipboard?.nodes?.length
+            || Boolean(nodeClipboardMeta?.backendOnly)
+            || options.syncServer !== false && (Date.now() - nodeClipboardLastSyncAt > 400);
+        if(needSync){
+            await syncNodeClipboardFromServer({ force: !nodeClipboard?.nodes?.length || Boolean(nodeClipboardMeta?.backendOnly) });
+        }
+        const clip = nodeClipboard;
+        if(!clip?.nodes?.length){
+            if(!options.silentIfEmpty) toast('剪贴板为空');
+            return false;
+        }
+        const sourceNodes = clip.nodes;
+        const rects = sourceNodes.map(clipboardNodeRect);
+        const minX = Math.min(...rects.map(r => r.x));
+        const maxX = Math.max(...rects.map(r => r.x + r.width));
+        const minY = Math.min(...rects.map(r => r.y));
+        const maxY = Math.max(...rects.map(r => r.y + r.height));
+        const cx = (minX + maxX) / 2;
+        const cy = (minY + maxY) / 2;
+        const base = options.point
+            ? { x:Number(options.point.x) || 0, y:Number(options.point.y) || 0 }
+            : (lastMouseWorld ? { ...lastMouseWorld } : viewportCenter());
+        let seq = 0;
+        if(
+            nodeClipboardPasteAnchor
+            && nodeClipboardPasteAnchor.clipId === clip.id
+            && Math.hypot(base.x - nodeClipboardPasteAnchor.baseX, base.y - nodeClipboardPasteAnchor.baseY) < 24
+        ){
+            seq = nodeClipboardPasteAnchor.seq + 1;
+        } else if(
+            !options.point
+            && clip.source_canvas_id === (canvasId || canvas.id || '')
+            && clip.mode !== 'cut'
+            && Math.hypot(base.x - cx, base.y - cy) < 48
+        ){
+            seq = 1;
+        }
+        nodeClipboardPasteAnchor = { clipId:clip.id, baseX:base.x, baseY:base.y, seq };
+        const step = 36;
+        const dx = Math.round(base.x + seq * step - cx);
+        const dy = Math.round(base.y + seq * step - cy);
+
+        pushUndo();
+        const idMap = new Map();
+        const copies = sourceNodes.map(n => {
+            const copy = cloneSmartNode(n, dx, dy);
+            idMap.set(n.id, copy.id);
+            return copy;
+        });
+        remapClonedSmartNodeRefs(copies, idMap);
+        const existingConnKeys = new Set((canvas.connections || []).map(c => `${c.from}->${c.to}:${c.kind || 'flow'}`));
+        const newConnections = [];
+        (clip.connections || []).forEach(conn => {
+            const from = idMap.get(conn.from);
+            const to = idMap.get(conn.to);
+            if(!from || !to || from === to) return;
+            const kind = conn.kind || 'flow';
+            const key = `${from}->${to}:${kind}`;
+            if(existingConnKeys.has(key)) return;
+            existingConnKeys.add(key);
+            newConnections.push({ ...JSON.parse(JSON.stringify(conn)), from, to });
+        });
+        canvas.connections = [...(canvas.connections || []), ...newConnections];
+        nodes.push(...copies);
+        const topLevel = topLevelNodesAfterPaste(copies);
+        selectedId = topLevel.length === 1 ? topLevel[0].id : '';
+        selectedIds = topLevel.length > 1 ? topLevel.map(n => n.id) : [];
+        selectedImage = {nodeId:'', index:-1};
+        activeComposerSubject = null;
+        lastComposerNodeId = '';
+        render();
+        flushQueuedDiffUndo();
+        lastNodePasteAt = Date.now();
+
+        if(clip.mode === 'cut'){
+            const downgraded = {
+                ...clip,
+                mode:'copy',
+                paste_count:(Number(clip.paste_count || 0) || 0) + 1,
+                updated_at:Date.now()
+            };
+            persistNodeClipboard(downgraded, { keepPasteAnchor:true });
+        }
+        await flushCanvasSave();
+        toast(`已粘贴 ${copies.length} 个节点`);
+        return true;
+        } finally {
+            nodeClipboardPasteInFlight = false;
+            if(activePastePromise === run) activePastePromise = null;
+        }
+    })();
+    activePastePromise = run;
+    return run;
 }
 function toggleSmartNodeSelection(nodeId){
     if(!nodeId) return;
@@ -7024,8 +7670,7 @@ function selectAllSmartNodes(){
 }
 function duplicateSelectedSmartNodes(){
     if(!canvas) return false;
-    const ids = selectedNodeIds();
-    const sourceNodes = ids.map(id => nodes.find(n => n.id === id)).filter(Boolean);
+    const sourceNodes = expandSelectionWithGroupMembers(selectedNodeIds());
     if(!sourceNodes.length) return false;
     pushUndo();
     const idMap = new Map();
@@ -7034,12 +7679,7 @@ function duplicateSelectedSmartNodes(){
         idMap.set(n.id, copy.id);
         return copy;
     });
-    copies.forEach(copy => {
-        if(Array.isArray(copy.inputNodeIds)){
-            copy.inputNodeIds = copy.inputNodeIds.map(id => idMap.get(id)).filter(Boolean);
-        }
-        if(copy.sourceNodeId) copy.sourceNodeId = idMap.get(copy.sourceNodeId) || '';
-    });
+    remapClonedSmartNodeRefs(copies, idMap);
     const idSet = new Set(sourceNodes.map(n => n.id));
     const newConnections = (canvas.connections || [])
         .filter(conn => idSet.has(conn.from) && idSet.has(conn.to))
@@ -7047,8 +7687,9 @@ function duplicateSelectedSmartNodes(){
         .filter(conn => conn.from && conn.to && conn.from !== conn.to);
     canvas.connections = [...(canvas.connections || []), ...newConnections];
     nodes.push(...copies);
-    selectedId = copies.length === 1 ? copies[0].id : '';
-    selectedIds = copies.length > 1 ? copies.map(n => n.id) : [];
+    const topLevel = topLevelNodesAfterPaste(copies);
+    selectedId = topLevel.length === 1 ? topLevel[0].id : '';
+    selectedIds = topLevel.length > 1 ? topLevel.map(n => n.id) : [];
     selectedImage = {nodeId:'', index:-1};
     render();
     scheduleSave();
@@ -7090,6 +7731,16 @@ function nudgeSelectedSmartNodes(dx=0, dy=0){
 // 跨页"素材库 → 画布"剪贴板：素材库管理页把所选素材写进这个 localStorage key，
 // 画布里按 Ctrl+V 读取并批量生成图片节点（网格平铺），用完即清空（一次性）。
 const SMART_CANVAS_ASSET_INBOX_KEY = 'smart_canvas_asset_inbox';
+function readAssetInboxTimestamp(){
+    try {
+        const data = JSON.parse(localStorage.getItem(SMART_CANVAS_ASSET_INBOX_KEY) || 'null');
+        const items = Array.isArray(data?.items) ? data.items.filter(it => it && it.url) : [];
+        if(!items.length) return 0;
+        const ts = Number(data?.ts || 0);
+        if(ts && (Date.now() - ts) > 30 * 60 * 1000) return 0;
+        return ts;
+    } catch(e){ return 0; }
+}
 function readAssetInbox(){
     try {
         const data = JSON.parse(localStorage.getItem(SMART_CANVAS_ASSET_INBOX_KEY) || 'null');
@@ -7099,10 +7750,10 @@ function readAssetInbox(){
         return items;
     } catch(e){ return null; }
 }
-function pasteAssetsFromInbox(){
+function pasteAssetsFromInbox(targetPoint=null){
     const items = readAssetInbox();
     if(!items) return false;
-    const center = lastMouseWorld || viewportCenter();
+    const center = targetPoint || lastMouseWorld || viewportCenter();
     const cell = 260; // 网格间距（世界坐标）
     const cols = Math.max(1, Math.min(items.length, Math.ceil(Math.sqrt(items.length))));
     const rows = Math.ceil(items.length / cols);
@@ -7210,7 +7861,7 @@ function renderConnections(){
     const visibleItems = (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.ViewportVirtualizer && items.length > 80)
         ? SmartCanvasEngine.ViewportVirtualizer.filterVisibleConnections(items, nodeMap, nodeRect, currentWorldViewportBox(720), selectedConnIds, 80)
         : items;
-    const paths = visibleItems.map(item => {
+    const paths = visibleItems.map((item, itemIndex) => {
         const fromNode = nodeMap.get(item.from);
         const toNode = nodeMap.get(item.toId);
         if(!fromNode || !toNode) return '';
@@ -7258,7 +7909,19 @@ function renderConnections(){
                             : 'rgba(148,163,184,0.62)';
         const opacity = isPendingLine ? '.82' : '1';
         const width = (isUpLineage || isDownLineage) ? '2.5' : (kind === 'input' ? '1.9' : '1.6');
-        return `<path class="${cls} conn-line" data-conn-index="${dataIndex}" ${geometryAttrs} d="${curve}" stroke="${color}" stroke-width="${width}" fill="none" opacity="${opacity}"></path><path class="conn-hit" data-conn-index="${dataIndex}" ${geometryAttrs} d="${curve}" stroke="transparent" stroke-width="14" fill="none"></path><circle class="conn-end" data-conn-index="${dataIndex}" ${geometryAttrs} cx="${tx}" cy="${ty}" r="3.5" fill="${color}" opacity=".66"></circle><g class="conn-cut" data-conn-index="${dataIndex}" ${geometryAttrs} transform="translate(${mx} ${my})"><circle r="8" fill="var(--card)" stroke="${color}" stroke-width="1.4"></circle><path d="M-3 -3 L3 3 M3 -3 L-3 3" stroke="${color}" stroke-width="1.5" stroke-linecap="round"></path></g>`;
+        const pulseCls = [
+            isCascade ? 'conn-cascade' : '',
+            isCascade && cascadeState === 'active' ? 'conn-cascade-active' : '',
+            isPendingLine ? 'conn-pending' : '',
+            isSelectedLine ? 'conn-selected' : '',
+            isUpLineage ? 'conn-lineage-upstream' : '',
+            isDownLineage ? 'conn-lineage-downstream' : ''
+        ].filter(Boolean).join(' ');
+        const flowDelay = `-${((itemIndex % 7) * 0.45).toFixed(2)}s`;
+        const pulsePath = isHistory
+            ? ''
+            : `<path class="conn-flow-pulse ${pulseCls}" data-conn-index="${dataIndex}" ${geometryAttrs} d="${curve}" pathLength="100" fill="none" style="--conn-flow-delay:${flowDelay}"></path>`;
+        return `<path class="${cls} conn-line" data-conn-index="${dataIndex}" ${geometryAttrs} d="${curve}" stroke="${color}" stroke-width="${width}" fill="none" opacity="${opacity}"></path>${pulsePath}<path class="conn-hit" data-conn-index="${dataIndex}" ${geometryAttrs} d="${curve}" stroke="transparent" stroke-width="14" fill="none"></path><circle class="conn-end" data-conn-index="${dataIndex}" ${geometryAttrs} cx="${tx}" cy="${ty}" r="3.5" fill="${color}" opacity=".76"></circle><g class="conn-cut" data-conn-index="${dataIndex}" ${geometryAttrs} transform="translate(${mx} ${my})"><circle r="8" fill="var(--card)" stroke="${color}" stroke-width="1.4"></circle><path d="M-3 -3 L3 3 M3 -3 L-3 3" stroke="${color}" stroke-width="1.5" stroke-linecap="round"></path></g>`;
     }).join('');
     return `<svg class="connection-layer ${reduceMotion ? 'conn-reduce-motion' : ''} ${hasLineageFocus ? 'has-lineage-focus' : ''}" width="6000" height="4000" viewBox="0 0 6000 4000" xmlns="http://www.w3.org/2000/svg">${paths}</svg>`;
 }
@@ -8237,7 +8900,7 @@ const SMART_SHORTCUT_COLUMNS = [
         items:[
             { desc:'合并分组', combos:[['mod', 'G']] },
             { desc:'释放分组', combos:[['mod', 'shift', 'G']] },
-            { desc:'复制 / 粘贴', combos:[['mod', 'C'], ['V']] },
+            { desc:'跨项目复制 / 剪切 / 粘贴', combos:[['mod', 'C'], ['X'], ['V']] },
             { desc:'原地快速复制', combos:[['mod', 'D']] },
             { desc:'拖动复制节点', combos:[['alt', 'mouse-left']] },
             { desc:'复制并保留连线', combos:[['alt', 'shift', 'mouse-left']] },
@@ -9900,6 +10563,9 @@ function render(){
             nextSvg = freshSvg;
         }
     }
+    if(portDropMenuState?.fromId && portDropMenuState?.worldPoint){
+        renderFrozenPortCurve(portDropMenuState.fromId, portDropMenuState.fromPort, portDropMenuState.worldPoint);
+    }
 
     // Remove stray non-node elements except composer, swimlanes, snap guides, and svg
     const keepStatic = new Set([composerEl, smartIterationLanesEl, smartSnapGuidesEl, nextSvg].filter(Boolean));
@@ -10123,8 +10789,22 @@ function ensurePortDragPathElement(){
     }
     return path;
 }
+function ensurePortDragDotElement(){
+    const svg = world.querySelector('svg.connection-layer');
+    if(!svg) return null;
+    let dot = svg.querySelector('circle.port-drag-dot');
+    if(!dot){
+        dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        dot.setAttribute('class', 'port-drag-dot');
+        dot.setAttribute('r', '3');
+        dot.setAttribute('fill', 'rgba(100,116,139,0.92)');
+        svg.appendChild(dot);
+    }
+    return dot;
+}
 function clearPortDragVisual(){
     world.querySelector('path.port-drag-temp')?.remove();
+    world.querySelector('circle.port-drag-dot')?.remove();
     world.querySelectorAll('.node-port.is-active').forEach(el => el.classList.remove('is-active'));
     world.querySelectorAll('.image-node.port-hover').forEach(el => el.classList.remove('port-hover'));
 }
@@ -11072,6 +11752,7 @@ function handlePortDrop(drag, e){
         return {targetId:id, targetPort:port, hit:hitEl};
     })();
     if(targetId){
+        clearPortDragVisual();
         const compatible = (drag.fromPort === 'out' && targetPort === 'in') || (drag.fromPort === 'in' && targetPort === 'out');
         if(!compatible){ discardPendingUndo(); render(); return; }
         const fromId = drag.fromPort === 'out' ? drag.fromId : targetId;
@@ -11086,20 +11767,11 @@ function handlePortDrop(drag, e){
         }
         return;
     }
-    if(!drag.moved){ discardPendingUndo(); render(); return; }
-    if(hit?.closest?.('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.smart-minimap')){
-        discardPendingUndo(); render(); return;
+    if(!drag.moved){ clearPortDragVisual(); discardPendingUndo(); render(); return; }
+    if(hit?.closest?.('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.smart-minimap,.smart-left-dock,.smart-left-dock-menu,.port-drop-menu')){
+        clearPortDragVisual(); discardPendingUndo(); render(); return;
     }
-    const p = screenToWorld(e);
-    undoSuppressed = true;
-    const newNode = createImageNodeAt(p, [], {select:true, skipUndo:true});
-    undoSuppressed = false;
-    const fromId = drag.fromPort === 'out' ? drag.fromId : newNode.id;
-    const toId = drag.fromPort === 'out' ? newNode.id : drag.fromId;
-    connectInputNode(fromId, toId);
-    commitPendingUndo();
-    render();
-    scheduleSave();
+    openPortDropMenu(drag, screenToWorld(e), e);
 }
 function pickMediaForSmartNode(nodeId){
     const input = document.createElement('input');
@@ -19406,22 +20078,380 @@ function addDraggedNodesToSmartGroup(draggedNodes, group){
     selectedImage = {nodeId:'', index:-1};
     return true;
 }
+function closeNodeContextMenu(){
+    nodeContextMenu?.classList.remove('open');
+    nodeContextMenu?.setAttribute('aria-hidden', 'true');
+}
+function closeLeftDockMenu(){
+    smartLeftDockMenu?.classList.remove('open');
+    smartLeftDockMenu?.setAttribute('aria-hidden', 'true');
+    smartLeftDockAddBtn?.classList.remove('open');
+    smartLeftDockAddBtn?.setAttribute('aria-expanded', 'false');
+}
+function closePortDropMenu(options={}){
+    if(!portDropMenuState && !portDropMenu?.classList?.contains('open')) return;
+    const hadPendingUndo = Boolean(portDropMenuState?.hasPendingUndo);
+    portDropMenuState = null;
+    portDropMenu?.classList.remove('open');
+    portDropMenu?.setAttribute('aria-hidden', 'true');
+    clearPortDragVisual();
+    if(!options.keepUndo && hadPendingUndo) discardPendingUndo();
+}
 function closeCreateMenu(){
     createMenu?.classList.remove('open');
     createMenuGroupId = '';
+    closeNodeContextMenu();
+    closeLeftDockMenu();
+    closePortDropMenu();
+}
+function compatiblePortDropTypes(sourceNode, fromPort){
+    const items = [
+        {type:'image', icon:'image', label:'图片 / 生成'},
+        {type:'prompt', icon:'text-cursor-input', label:'提示词'}
+    ];
+    const isOut = fromPort === 'out';
+    if(isOut){
+        const loopOk = isSmartImageNode(sourceNode)
+            || sourceNode?.type === 'smart-prompt'
+            || (isSmartGroupNode(sourceNode) && (imagesForNode(sourceNode).some(img => img?.url) || promptTextItemsForNode(sourceNode).some(Boolean)))
+            || (sourceNode?.type === 'smart-loop' && (sourceNode.imageInput || sourceNode.showPrompt));
+        if(loopOk) items.push({type:'loop', icon:'repeat-2', label:'循环'});
+        items.push({type:'group', icon:'group', label:'智能分组'});
+        items.push({type:'minimax', icon:'clapperboard', label:'MiniMax 视频'});
+    } else if(sourceNode?.type !== 'smart-loop'){
+        items.push({type:'loop', icon:'repeat-2', label:'循环'});
+        items.push({type:'group', icon:'group', label:'智能分组'});
+        items.push({type:'minimax', icon:'clapperboard', label:'MiniMax 视频'});
+    }
+    return items;
+}
+function renderFrozenPortCurve(fromId, fromPort, worldPoint){
+    const fromNode = nodes.find(n => n.id === fromId);
+    if(!fromNode || !worldPoint) return;
+    const fr = nodeRect(fromNode);
+    const isOut = fromPort === 'out';
+    const fx = isOut ? fr.x + fr.width : fr.x;
+    const fy = fr.y + fr.height / 2;
+    const tx = worldPoint.x;
+    const ty = worldPoint.y;
+    const dx = Math.max(50, Math.abs(tx - fx) * 0.45);
+    const sign = isOut ? 1 : -1;
+    const path = ensurePortDragPathElement();
+    if(path){
+        path.setAttribute('class', 'port-drag-temp port-drag-frozen');
+        path.setAttribute('d', `M${fx} ${fy} C ${fx + dx * sign} ${fy}, ${tx - dx * sign} ${ty}, ${tx} ${ty}`);
+    }
+    const dot = ensurePortDragDotElement();
+    if(dot){
+        dot.setAttribute('cx', String(tx));
+        dot.setAttribute('cy', String(ty));
+    }
+}
+function openPortDropMenu(drag, worldPoint, event){
+    if(!portDropMenu){
+        clearPortDragVisual();
+        discardPendingUndo();
+        render();
+        return;
+    }
+    const sourceNode = nodes.find(n => n.id === drag?.fromId);
+    if(!sourceNode){
+        clearPortDragVisual();
+        discardPendingUndo();
+        render();
+        return;
+    }
+    createMenu?.classList.remove('open');
+    createMenuGroupId = '';
+    closeNodeContextMenu();
+    closeLeftDockMenu();
+    closeAllSmartPopovers();
+    world.querySelectorAll('.node-port.is-active').forEach(el => el.classList.remove('is-active'));
+    world.querySelectorAll('.image-node.port-hover').forEach(el => el.classList.remove('port-hover'));
+    portDropMenuState = {
+        fromId: drag.fromId,
+        fromPort: drag.fromPort,
+        worldPoint: {x: worldPoint.x, y: worldPoint.y},
+        screenPoint: {x: event.clientX, y: event.clientY},
+        hasPendingUndo: true
+    };
+    renderFrozenPortCurve(drag.fromId, drag.fromPort, worldPoint);
+    const items = compatiblePortDropTypes(sourceNode, drag.fromPort);
+    portDropMenu.innerHTML = `<div class="port-drop-menu-list">${items.map(item => `
+        <button class="port-drop-menu-item" type="button" data-port-drop-type="${escapeAttr(item.type)}">
+            <span class="smart-menu-icon-box"><i data-lucide="${escapeAttr(item.icon)}"></i></span>
+            <span>${escapeHtml(item.label)}</span>
+        </button>`).join('')}</div>`;
+    const menuW = 192;
+    const menuH = items.length * 42 + 18;
+    const rawLeft = drag.fromPort === 'out' ? event.clientX + 8 : event.clientX - menuW - 8;
+    const left = Math.max(14, Math.min(window.innerWidth - menuW - 14, rawLeft));
+    const top = Math.max(14, Math.min(window.innerHeight - menuH - 14, event.clientY - 24));
+    portDropMenu.style.left = `${left}px`;
+    portDropMenu.style.top = `${top}px`;
+    portDropMenu.classList.add('open');
+    portDropMenu.setAttribute('aria-hidden', 'false');
+    refreshIcons();
+    suppressShellClickUntil = Date.now() + 280;
+    suppressNodeClickUntil = Date.now() + 200;
+}
+function createConnectedNodeFromPortDrop(type){
+    const state = portDropMenuState;
+    if(!state) return null;
+    const sourceNode = nodes.find(n => n.id === state.fromId);
+    if(!sourceNode){
+        closePortDropMenu();
+        return null;
+    }
+    const p = state.worldPoint || viewportCenter();
+    const isOut = state.fromPort === 'out';
+    let newNode = null;
+    undoSuppressed = true;
+    try {
+        if(type === 'prompt'){
+            const w = 316, h = 240;
+            newNode = createPromptNode(isOut ? Math.round(p.x) : Math.round(p.x - w), Math.round(p.y - h / 2), {select:true, skipUndo:true});
+        } else if(type === 'loop'){
+            const w = 340, h = 168;
+            newNode = createLoopNode(isOut ? Math.round(p.x) : Math.round(p.x - w), Math.round(p.y - h / 2), {select:true, skipUndo:true});
+        } else if(type === 'group'){
+            const w = SMART_GROUP_DEFAULT_WIDTH, h = SMART_GROUP_DEFAULT_HEIGHT;
+            newNode = createSmartGroupNode(isOut ? Math.round(p.x) : Math.round(p.x - w), Math.round(p.y - h / 2), {select:true, skipUndo:true});
+        } else if(type === 'minimax'){
+            const w = 1040, h = 640;
+            newNode = createMinimaxNode(isOut ? Math.round(p.x) : Math.round(p.x - w), Math.round(p.y - h / 2), {select:true, skipUndo:true});
+        } else {
+            const layout = imageLayout([], mediaNodeDefaultScale({type:'smart-image', images:[]}), {type:'smart-image', images:[]});
+            const nx = isOut ? Math.round(p.x) : Math.round(p.x - layout.width);
+            const ny = Math.round(p.y - layout.height / 2);
+            newNode = createNode(nx, ny, [], {select:true, skipUndo:true});
+        }
+    } finally {
+        undoSuppressed = false;
+    }
+    if(newNode){
+        const fromId = isOut ? state.fromId : newNode.id;
+        const toId = isOut ? newNode.id : state.fromId;
+        const connected = connectInputNode(fromId, toId);
+        closePortDropMenu({keepUndo:true});
+        if(connected) commitPendingUndo();
+        else commitPendingUndo();
+        render();
+        updateComposer();
+        scheduleSave();
+    } else {
+        closePortDropMenu();
+    }
+    return newNode;
+}
+function contextMenuModPrefix(){
+    const isMac = typeof shortcutOsMode === 'string'
+        ? shortcutOsMode === 'mac'
+        : /mac|iphone|ipad|ipod/i.test(navigator?.platform || navigator?.userAgent || '');
+    return isMac ? '⌘' : 'Ctrl+';
+}
+function renderCreateMenuClipboardBar(){
+    if(!createMenuClipboardBar) return;
+    const summary = currentNodeClipboardSummary();
+    const inboxItems = readAssetInbox();
+    const isGroupMenu = Boolean(createMenuGroupId && nodes.some(n => n.id === createMenuGroupId && isSmartGroupNode(n)));
+    const mod = contextMenuModPrefix();
+    const buttons = [];
+    if(isGroupMenu){
+        buttons.push(`<button class="create-menu-action-btn" type="button" data-create-action="copy"><i data-lucide="copy"></i><span>复制分组</span><kbd>${escapeHtml(mod)}C</kbd></button>`);
+        buttons.push(`<button class="create-menu-action-btn" type="button" data-create-action="cut"><i data-lucide="scissors"></i><span>剪切分组</span><kbd>${escapeHtml(mod)}X</kbd></button>`);
+    }
+    if(summary.count > 0){
+        const pasteLabel = summary.mode === 'cut'
+            ? `粘贴剪切的节点 (${summary.count})`
+            : `粘贴节点 (${summary.count})`;
+        const cutClass = summary.mode === 'cut' ? 'is-cut-badge' : '';
+        buttons.push(`<button class="create-menu-action-btn ${cutClass}" type="button" data-create-action="paste"><i data-lucide="clipboard-paste"></i><span>${escapeHtml(pasteLabel)}</span><kbd>${escapeHtml(mod)}V</kbd></button>`);
+    } else if(inboxItems?.length){
+        buttons.push(`<button class="create-menu-action-btn" type="button" data-create-action="paste-inbox"><i data-lucide="clipboard-paste"></i><span>粘贴素材 (${inboxItems.length})</span><kbd>${escapeHtml(mod)}V</kbd></button>`);
+    } else if(!isGroupMenu){
+        buttons.push(`<button class="create-menu-action-btn" type="button" data-create-action="paste" disabled><i data-lucide="clipboard-paste"></i><span>暂无可粘贴节点</span><kbd>${escapeHtml(mod)}V</kbd></button>`);
+    }
+    createMenuClipboardBar.innerHTML = buttons.join('');
+    createMenuClipboardBar.hidden = buttons.length === 0;
+    if(buttons.length) refreshIcons();
+}
+function smartNodeContextLabel(node){
+    if(!node) return '节点';
+    const rawTitle = String(node.title || '').trim();
+    if(rawTitle) return rawTitle;
+    if(node.type === 'smart-prompt') return '提示词节点';
+    if(node.type === 'smart-loop') return '循环节点';
+    if(node.type === 'smart-group') return '智能分组';
+    if(node.type === 'smart-minimax') return 'MiniMax 节点';
+    return '图片节点';
+}
+function renderNodeContextMenu(){
+    if(!nodeContextMenu) return;
+    const selIds = selectedNodeIds();
+    const selCount = selIds.length;
+    if(!selCount){
+        closeNodeContextMenu();
+        return;
+    }
+    const primaryNode = nodes.find(n => n.id === selIds[0]);
+    const headerText = selCount > 1 ? `已选中 ${selCount} 个节点` : smartNodeContextLabel(primaryNode);
+    const summary = currentNodeClipboardSummary();
+    const inboxItems = readAssetInbox();
+    const mod = contextMenuModPrefix();
+    let pasteLabel = '粘贴节点';
+    let pasteAction = 'paste';
+    let pasteDisabled = true;
+    if(summary.count > 0){
+        pasteLabel = summary.mode === 'cut'
+            ? `粘贴剪切节点 (${summary.count})`
+            : `粘贴节点 (${summary.count})`;
+        pasteAction = 'paste';
+        pasteDisabled = false;
+    } else if(inboxItems?.length){
+        pasteLabel = `粘贴素材 (${inboxItems.length})`;
+        pasteAction = 'paste-inbox';
+        pasteDisabled = false;
+    }
+    const canGroup = selCount >= 2 && selIds.some(id => {
+        const n = nodes.find(x => x.id === id);
+        return n && !isSmartGroupNode(n);
+    });
+    nodeContextMenu.innerHTML = `
+        <div class="node-context-menu-head">${escapeHtml(headerText)}</div>
+        <button class="node-context-menu-item" type="button" data-node-menu-action="copy">
+            <span class="node-context-menu-icon"><i data-lucide="copy"></i></span><span>复制节点</span><span class="node-context-menu-kbd">${escapeHtml(mod)}C</span>
+        </button>
+        <button class="node-context-menu-item" type="button" data-node-menu-action="cut">
+            <span class="node-context-menu-icon"><i data-lucide="scissors"></i></span><span>剪切节点</span><span class="node-context-menu-kbd">${escapeHtml(mod)}X</span>
+        </button>
+        <button class="node-context-menu-item" type="button" data-node-menu-action="${escapeAttr(pasteAction)}" ${pasteDisabled ? 'disabled' : ''}>
+            <span class="node-context-menu-icon"><i data-lucide="clipboard-paste"></i></span><span>${escapeHtml(pasteLabel)}</span><span class="node-context-menu-kbd">${escapeHtml(mod)}V</span>
+        </button>
+        <div class="node-context-menu-sep"></div>
+        <button class="node-context-menu-item" type="button" data-node-menu-action="duplicate">
+            <span class="node-context-menu-icon"><i data-lucide="copy-plus"></i></span><span>原地复制</span><span class="node-context-menu-kbd">${escapeHtml(mod)}D</span>
+        </button>
+        ${canGroup ? `<button class="node-context-menu-item" type="button" data-node-menu-action="group">
+            <span class="node-context-menu-icon"><i data-lucide="group"></i></span><span>合并为分组</span><span class="node-context-menu-kbd">${escapeHtml(mod)}G</span>
+        </button>` : ''}
+        <div class="node-context-menu-sep"></div>
+        <button class="node-context-menu-item danger" type="button" data-node-menu-action="delete">
+            <span class="node-context-menu-icon"><i data-lucide="trash-2"></i></span><span>删除节点</span><span class="node-context-menu-kbd">Del</span>
+        </button>
+    `;
+    refreshIcons();
+}
+function openNodeContextMenu(event, nodeId=''){
+    if(!nodeContextMenu) return;
+    closeCreateMenu();
+    closeAllSmartPopovers();
+    nodeContextMenuPoint = screenToWorld(event);
+    renderNodeContextMenu();
+    const w = 216;
+    const h = nodeContextMenu.querySelectorAll('.node-context-menu-item').length * 40 + 64;
+    const left = Math.max(14, Math.min(window.innerWidth - w - 14, event.clientX + 6));
+    const top = Math.max(14, Math.min(window.innerHeight - h - 14, event.clientY + 6));
+    nodeContextMenu.style.left = `${left}px`;
+    nodeContextMenu.style.top = `${top}px`;
+    nodeContextMenu.classList.add('open');
+    nodeContextMenu.setAttribute('aria-hidden', 'false');
+    refreshIcons();
+    syncNodeClipboardFromServer({ force:true }).then(() => {
+        if(nodeContextMenu?.classList?.contains('open')) renderNodeContextMenu();
+    });
 }
 function openCreateMenu(event, options={}){
     if(!createMenu) return;
+    closeNodeContextMenu();
+    closeLeftDockMenu();
+    closePortDropMenu();
     createMenuPoint = screenToWorld(event);
     createMenuGroupId = options.groupId || '';
-    const w = 500;
-    const h = 222;
+    renderCreateMenuClipboardBar();
+    const w = 216;
+    const clipCount = createMenuClipboardBar && !createMenuClipboardBar.hidden ? createMenuClipboardBar.querySelectorAll('button').length : 0;
+    const h = clipCount * 38 + 5 * 44 + 42;
     const left = Math.max(14, Math.min(window.innerWidth - w - 14, event.clientX + 8));
     const top = Math.max(14, Math.min(window.innerHeight - h - 14, event.clientY + 8));
     createMenu.style.left = `${left}px`;
     createMenu.style.top = `${top}px`;
     createMenu.classList.add('open');
     refreshIcons();
+    syncNodeClipboardFromServer({ force:true }).then(() => {
+        if(createMenu?.classList?.contains('open')){
+            renderCreateMenuClipboardBar();
+            refreshIcons();
+        }
+    });
+}
+function renderLeftDockClipboard(){
+    if(!smartLeftDockClipboard) return;
+    const summary = currentNodeClipboardSummary();
+    const inboxItems = readAssetInbox();
+    const mod = contextMenuModPrefix();
+    let html = '';
+    if(summary.count > 0){
+        const pasteLabel = summary.mode === 'cut'
+            ? `粘贴剪切 (${summary.count})`
+            : `粘贴节点 (${summary.count})`;
+        html = `<div class="smart-left-dock-menu-sep"></div>
+            <button class="smart-left-dock-menu-item" type="button" data-dock-paste="paste">
+                <span class="smart-menu-icon-box"><i data-lucide="clipboard-paste"></i></span>
+                <span>${escapeHtml(pasteLabel)}</span>
+                <span class="node-context-menu-kbd">${escapeHtml(mod)}V</span>
+            </button>`;
+    } else if(inboxItems?.length){
+        html = `<div class="smart-left-dock-menu-sep"></div>
+            <button class="smart-left-dock-menu-item" type="button" data-dock-paste="paste-inbox">
+                <span class="smart-menu-icon-box"><i data-lucide="clipboard-paste"></i></span>
+                <span>粘贴素材 (${inboxItems.length})</span>
+                <span class="node-context-menu-kbd">${escapeHtml(mod)}V</span>
+            </button>`;
+    }
+    smartLeftDockClipboard.innerHTML = html;
+    smartLeftDockClipboard.hidden = !html;
+    if(html) refreshIcons();
+}
+function openLeftDockMenu(){
+    if(!smartLeftDockMenu) return;
+    createMenu?.classList.remove('open');
+    createMenuGroupId = '';
+    closeNodeContextMenu();
+    closePortDropMenu();
+    closeMentionPicker();
+    closeAllSmartPopovers();
+    renderLeftDockClipboard();
+    smartLeftDockMenu.classList.add('open');
+    smartLeftDockMenu.setAttribute('aria-hidden', 'false');
+    smartLeftDockAddBtn?.classList.add('open');
+    smartLeftDockAddBtn?.setAttribute('aria-expanded', 'true');
+    refreshIcons();
+    syncNodeClipboardFromServer({ force:true }).then(() => {
+        if(smartLeftDockMenu?.classList?.contains('open')) renderLeftDockClipboard();
+    });
+}
+function toggleLeftDockMenu(){
+    if(smartLeftDockMenu?.classList?.contains('open')) closeLeftDockMenu();
+    else openLeftDockMenu();
+}
+function triggerSmartQuickUploadAt(point=null){
+    if(!canvas) return false;
+    closeCreateMenu();
+    pendingGroupUploadPoint = point || lastMouseWorld || viewportCenter();
+    uploadTargetId = '';
+    fileInput?.click();
+    return true;
+}
+function createNodeFromLeftDock(type){
+    const c = viewportCenter();
+    closeLeftDockMenu();
+    if(type === 'upload') return triggerSmartQuickUploadAt(c);
+    if(type === 'group') return createSmartGroupNode(c.x - 170, c.y - 110);
+    if(type === 'prompt') return createPromptNode(c.x - 158, c.y - 97);
+    if(type === 'loop') return createLoopNode(c.x - 135, c.y - 95);
+    if(type === 'minimax') return createMinimaxNode(c.x - 520, c.y - 320);
+    return createImageNodeAt(c);
 }
 function addCreatedNodeToMenuGroup(node){
     const group = createMenuGroupId ? nodes.find(n => n.id === createMenuGroupId) : null;
@@ -19464,7 +20494,7 @@ function triggerSmartQuickUpload(){
     fileInput?.click();
     return true;
 }
-const SMART_CANVAS_PAN_OVERLAY_SELECTOR = '.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop';
+const SMART_CANVAS_PAN_OVERLAY_SELECTOR = '.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop';
 const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.node-drop,.mini-x,.smart-node-floating-menu,.node-resize-handle,.thumb-item,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,.image-name-badge,.image-delete,.smart-group-member-grab';
 const SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR = '.mini-x,.smart-node-floating-menu,.node-resize-handle,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,[contenteditable="true"],.image-name-badge,.image-delete,.smart-group-member-grab';
 function beginSmartCanvasPan(e, options={}){
@@ -19505,14 +20535,14 @@ shell.addEventListener('mousedown', e => {
 shell.addEventListener('mousedown', e => {
     if(!zoomPreviewState) return;
     if(e.button !== 0) return;
-    if(e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap')) return;
+    if(e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap')) return;
     e.preventDefault();
     e.stopPropagation();
 }, true);
 shell.addEventListener('click', e => {
     if(!zoomPreviewState) return;
     if(e.button !== 0) return;
-    if(e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap')) return;
+    if(e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap')) return;
     e.preventDefault();
     e.stopPropagation();
     const nodeEl = e.target.closest('.image-node');
@@ -19520,8 +20550,8 @@ shell.addEventListener('click', e => {
     else exitZoomPreview(screenToWorld(e));
 }, true);
 shell.onmousedown = e => {
-    if(zoomPreviewState && e.button === 0 && !e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap')) return;
-    if(e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.create-menu,.smart-minimap')) return;
+    if(zoomPreviewState && e.button === 0 && !e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap')) return;
+    if(e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap')) return;
     closeCreateMenu();
     if(e.button === 0 && e.shiftKey){
         e.preventDefault();
@@ -19555,30 +20585,42 @@ shell.oncontextmenu = e => {
         e.stopPropagation();
         return;
     }
-    if(didPan || e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.smart-minimap')) return;
+    if(e.target.closest('input, textarea, [contenteditable="true"], .prompt-input')) return;
+    if(didPan || e.target.closest('.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap')) return;
     if(document.getElementById('imageEditModal')?.classList.contains('open')) return;
     e.preventDefault();
     e.stopPropagation();
-    const groupEl = e.target.closest('.image-node.smart-group-node');
-    if(groupEl?.dataset?.id){
-        selectedId = groupEl.dataset.id;
-        selectedIds = [];
-        selectedImage = {nodeId:'', index:-1};
-        openCreateMenu(e, {groupId:groupEl.dataset.id});
+    const nodeEl = e.target.closest('.image-node');
+    if(nodeEl?.dataset?.id){
+        const nodeId = nodeEl.dataset.id;
+        if(document.activeElement && document.activeElement !== document.body){
+            document.activeElement.blur?.();
+        }
+        if(!isNodeSelected(nodeId)){
+            selectedId = nodeId;
+            selectedIds = [];
+            selectedImage = {nodeId:'', index:-1};
+            if(typeof syncSelectionUi === 'function') syncSelectionUi();
+            if(typeof updateComposer === 'function') updateComposer();
+        }
+        if(nodeEl.classList.contains('smart-group-node') && selectedNodeIds().length <= 1){
+            openCreateMenu(e, {groupId:nodeId});
+            return;
+        }
+        openNodeContextMenu(e, nodeId);
         return;
     }
-    if(e.target.closest('.image-node')) return;
     openCreateMenu(e);
 };
 shell.ondblclick = e => {
-    if(didPan || e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu')) return;
+    if(didPan || e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu')) return;
     if(document.getElementById('imageEditModal')?.classList.contains('open')) return;
     e.preventDefault();
     openCreateMenu(e);
 };
 shell.onclick = e => {
-    if(selectionJustFinished) return;
-    if(didPan || e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu')) return;
+    if(selectionJustFinished || Date.now() < suppressShellClickUntil) return;
+    if(didPan || e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu')) return;
     if(document.getElementById('imageEditModal')?.classList.contains('open')) return;
     closeCreateMenu();
     clearSelection();
@@ -19957,7 +20999,6 @@ window.onmouseup = e => {
         const drag = portDragState;
         portDragState = null;
         shell.classList.remove('port-dragging');
-        clearPortDragVisual();
         handlePortDrop(drag, e);
         return;
     }
@@ -20132,7 +21173,8 @@ window.onmouseup = e => {
     }
 };
 shell.addEventListener('wheel', e => {
-    if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.prompt-node-segments,.prompt-node-text,.prompt-node-llm,.smart-group-list,.minimax-library-list,.minimax-ref-track,[data-thumb-scroll]')) return;
+    if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.prompt-node-segments,.prompt-node-text,.prompt-node-llm,.smart-group-list,.minimax-library-list,.minimax-ref-track,.smart-left-dock-menu,.port-drop-menu,[data-thumb-scroll]')) return;
+    closePortDropMenu();
     e.preventDefault();
     const rect = shell.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -20182,21 +21224,35 @@ shell.ondrop = async e => {
     await handleSmartImageDropPayload(payload, '', {point:p, forceNew:true});
 };
 window.addEventListener('paste', e => {
+    const editable = isEditableTarget(e.target);
+    const nodeClipMarker = !editable
+        ? String(e.clipboardData?.getData?.(SMART_NODE_CLIPBOARD_MIME) || '').trim()
+        : '';
+    if(!editable && nodeClipMarker){
+        const inboxTs = readAssetInboxTimestamp();
+        const clipUpdatedAt = Number(nodeClipboard?.updated_at || nodeClipboardMeta?.updated_at || 0);
+        if(inboxTs > clipUpdatedAt && pasteAssetsFromInbox()){
+            e.preventDefault();
+            return;
+        }
+        e.preventDefault();
+        pasteNodes({silentIfEmpty:true});
+        return;
+    }
     const files = [...(e.clipboardData?.files || [])].filter(isSupportedUploadFile);
     if(files.length){
         lastImagePasteAt = Date.now();
         handleFiles(files, selectedId);
         return;
     }
+    if(editable) return;
     // 素材库管理页「复制到画布」过来的素材：Ctrl+V 批量粘贴成图片节点
-    if(!isEditableTarget(e.target) && pasteAssetsFromInbox()){
+    if(pasteAssetsFromInbox()){
         e.preventDefault();
         return;
     }
-    if(nodeClipboard?.nodes?.length && !isEditableTarget(e.target)){
-        e.preventDefault();
-        pasteNodes();
-    }
+    e.preventDefault();
+    pasteNodes({silentIfEmpty:true});
 });
 window.addEventListener('keydown', e => {
     const key = String(e.key || '').toLowerCase();
@@ -20365,19 +21421,29 @@ window.addEventListener('keydown', e => {
             duplicateSelectedSmartNodes();
             return;
         }
-        if(key === 'c'){
-            const selectionText = window.getSelection?.().toString() || '';
+        if(key === 'c' && !e.shiftKey){
+            const sel = window.getSelection?.();
+            const selectionText = (sel && !sel.isCollapsed) ? (sel.toString() || '') : '';
             if(selectionText) return;
+            if(!selectedNodeIds().length) return;
             e.preventDefault();
             copySelectedNodes();
             return;
         }
-        if(key === 'v' && nodeClipboard?.nodes?.length){
+        if(key === 'x' && !e.shiftKey){
+            if(!selectedNodeIds().length) return;
+            e.preventDefault();
+            cutSelectedNodes();
+            return;
+        }
+        if(key === 'v' && !e.shiftKey){
             const requestedAt = Date.now();
             setTimeout(() => {
                 if(lastImagePasteAt >= requestedAt) return;
                 if(lastNodePasteAt >= requestedAt) return;
-                pasteNodes();
+                if(isEditableTarget(document.activeElement)) return;
+                if(pasteAssetsFromInbox()) return;
+                pasteNodes({silentIfEmpty:true});
             }, 90);
             return;
         }
@@ -20964,10 +22030,92 @@ assetPanel?.addEventListener('dragover', handleAssetPanelDragOver);
 assetPanel?.addEventListener('dragleave', e => { if(!assetPanel?.contains(e.relatedTarget)) setAssetDragOver(false); });
 assetPanel?.addEventListener('drop', handleAssetPanelDrop);
 createMenu?.addEventListener('mousedown', event => event.stopPropagation());
+createMenu?.addEventListener('contextmenu', event => { event.preventDefault(); event.stopPropagation(); });
 createMenu?.addEventListener('click', event => {
     event.stopPropagation();
+    const actionBtn = event.target.closest('[data-create-action]');
+    if(actionBtn){
+        const action = actionBtn.dataset.createAction || '';
+        const point = createMenuPoint || viewportCenter();
+        closeCreateMenu();
+        if(action === 'copy') copySelectedNodes({allowFromMenu:true});
+        else if(action === 'cut') cutSelectedNodes({allowFromMenu:true});
+        else if(action === 'paste') pasteNodes({allowFromMenu:true, point});
+        else if(action === 'paste-inbox') pasteAssetsFromInbox(point);
+        return;
+    }
     const card = event.target.closest('[data-create-type]');
     if(card) createNodeFromMenu(card.dataset.createType || 'image');
+});
+nodeContextMenu?.addEventListener('mousedown', event => event.stopPropagation());
+nodeContextMenu?.addEventListener('contextmenu', event => { event.preventDefault(); event.stopPropagation(); });
+nodeContextMenu?.addEventListener('click', event => {
+    event.stopPropagation();
+    const btn = event.target.closest('[data-node-menu-action]');
+    if(!btn || btn.disabled) return;
+    const action = btn.dataset.nodeMenuAction || '';
+    const point = nodeContextMenuPoint || viewportCenter();
+    closeNodeContextMenu();
+    if(action === 'copy') copySelectedNodes({allowFromMenu:true});
+    else if(action === 'cut') cutSelectedNodes({allowFromMenu:true});
+    else if(action === 'paste') pasteNodes({allowFromMenu:true, point});
+    else if(action === 'paste-inbox') pasteAssetsFromInbox(point);
+    else if(action === 'duplicate') duplicateSelectedSmartNodes();
+    else if(action === 'group') groupSelectedNodes();
+    else if(action === 'delete'){
+        const ids = selectedNodeIds();
+        if(ids.length){
+            pushUndo();
+            ids.forEach(delId => { undoSuppressed = true; deleteNode(delId); undoSuppressed = false; });
+            render();
+            scheduleSave();
+        }
+    }
+});
+portDropMenu?.addEventListener('mousedown', event => event.stopPropagation());
+portDropMenu?.addEventListener('contextmenu', event => { event.preventDefault(); event.stopPropagation(); });
+portDropMenu?.addEventListener('click', event => {
+    event.stopPropagation();
+    const btn = event.target.closest('[data-port-drop-type]');
+    if(!btn) return;
+    createConnectedNodeFromPortDrop(btn.dataset.portDropType || 'image');
+});
+smartLeftDock?.addEventListener('mousedown', event => event.stopPropagation());
+smartLeftDock?.addEventListener('contextmenu', event => { event.preventDefault(); event.stopPropagation(); });
+smartLeftDockAddBtn?.addEventListener('click', event => {
+    event.stopPropagation();
+    toggleLeftDockMenu();
+});
+smartLeftDock?.addEventListener('click', event => {
+    event.stopPropagation();
+    const btn = event.target.closest('[data-dock-action]');
+    if(!btn) return;
+    const action = btn.dataset.dockAction || '';
+    if(action === 'prompt') createNodeFromLeftDock('prompt');
+    else if(action === 'upload') createNodeFromLeftDock('upload');
+    else if(action === 'group') createNodeFromLeftDock('group');
+    else if(action === 'fit'){
+        closeLeftDockMenu();
+        fitAllNodesViewport();
+    }
+});
+smartLeftDockMenu?.addEventListener('mousedown', event => event.stopPropagation());
+smartLeftDockMenu?.addEventListener('contextmenu', event => { event.preventDefault(); event.stopPropagation(); });
+smartLeftDockMenu?.addEventListener('click', event => {
+    event.stopPropagation();
+    const createBtn = event.target.closest('[data-dock-create]');
+    if(createBtn){
+        createNodeFromLeftDock(createBtn.dataset.dockCreate || 'image');
+        return;
+    }
+    const pasteBtn = event.target.closest('[data-dock-paste]');
+    if(pasteBtn){
+        const action = pasteBtn.dataset.dockPaste || '';
+        const point = viewportCenter();
+        closeLeftDockMenu();
+        if(action === 'paste') pasteNodes({allowFromMenu:true, point});
+        else if(action === 'paste-inbox') pasteAssetsFromInbox(point);
+    }
 });
 composer.addEventListener('pointerdown', event => event.stopPropagation());
 composer.addEventListener('mousedown', event => event.stopPropagation());
@@ -21039,9 +22187,11 @@ document.addEventListener('click', event => {
     if(!event.target.closest('.mention-picker') && !event.target.closest('#promptInput') && !event.target.closest('[data-input-add-reference]')) closeMentionPicker();
     if(!event.target.closest('.prompt-preset-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('.prompt-preset-save')) closePromptPresetPanel();
     if(!event.target.closest('.prompt-template-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('#composerTemplateBtn')) closePromptTemplatePanel();
+    if(!event.target.closest('.smart-left-dock') && !event.target.closest('.smart-left-dock-menu')) closeLeftDockMenu();
+    if(Date.now() >= suppressShellClickUntil && !event.target.closest('.port-drop-menu')) closePortDropMenu();
 });
 document.addEventListener('keydown', event => {
-    if(event.key === 'Escape') { closeSmartLogLightbox(); closeAllSmartPopovers(); closeCreateMenu(); closeSmartCanvasLog(); closeSmartCanvasShortcuts(); closePromptPresetPanel(); closePromptTemplatePanel(); }
+    if(event.key === 'Escape') { closeSmartLogLightbox(); closeAllSmartPopovers(); closeCreateMenu(); closeNodeContextMenu(); closeLeftDockMenu(); closePortDropMenu(); closeSmartCanvasLog(); closeSmartCanvasShortcuts(); closePromptPresetPanel(); closePromptTemplatePanel(); }
 });
 function cropDragModeFromPointer(event){
     const explicit = event.target.closest?.('[data-crop-handle]')?.dataset?.cropHandle;
@@ -21301,17 +22451,43 @@ window.addEventListener('resize', () => {
 });
 window.addEventListener('studio-theme-change', event => applyTheme(event.detail?.theme || 'light'));
 try {
-    const apiChannel = new BroadcastChannel('studio-api');
-    apiChannel.onmessage = async event => {
+    studioApiChannel = studioApiChannel || new BroadcastChannel('studio-api');
+    studioApiChannel.onmessage = async event => {
         if(event.data?.type === 'providers-changed' || event.data?.type === 'workflows-changed' || event.data?.type === 'comfy-instances-changed'){
             await refreshSmartConfigFromSettings();
         }
         if(event.data?.type === 'asset_library_updated') handleAssetLibraryUpdatedMessage(event.data);
         if(event.data?.type === 'canvas_updated') handleCanvasUpdatedMessage(event.data);
+        if(event.data?.type === 'node_clipboard_updated') handleNodeClipboardUpdatedMessage(event.data);
     };
 } catch(e) {}
+window.addEventListener('storage', event => {
+    if(event.key !== SMART_NODE_CLIPBOARD_KEY && event.key !== SMART_NODE_CLIPBOARD_META_KEY) return;
+    if(event.newValue === null){
+        let hasAny = false;
+        try {
+            hasAny = Boolean(localStorage.getItem(SMART_NODE_CLIPBOARD_KEY) || localStorage.getItem(SMART_NODE_CLIPBOARD_META_KEY));
+        } catch(e) {}
+        if(!hasAny){
+            nodeClipboardPasteAnchor = null;
+            nodeClipboard = null;
+            nodeClipboardMeta = null;
+            refreshOpenClipboardMenus();
+            return;
+        }
+    }
+    hydrateNodeClipboardFromLocal();
+    refreshOpenClipboardMenus();
+    if(nodeClipboardMeta?.backendOnly || !nodeClipboard?.nodes?.length){
+        syncNodeClipboardFromServer({ force:true });
+    }
+});
 window.addEventListener('focus', () => {
     if(Date.now() - lastConfigRefreshAt > 1200) refreshSmartConfigFromSettings();
+    syncNodeClipboardFromServer();
+});
+document.addEventListener('visibilitychange', () => {
+    if(!document.hidden) syncNodeClipboardFromServer();
 });
 window.addEventListener('message', event => {
     if(event.origin && event.origin !== location.origin) return;
@@ -21320,6 +22496,8 @@ window.addEventListener('message', event => {
     if(event.data?.type === 'asset_library_updated') handleAssetLibraryUpdatedMessage(event.data);
     if(event.data?.type === 'canvas_updated') handleCanvasUpdatedMessage(event.data);
     if(event.data?.type === 'canvas_task_updated') handleCanvasTaskUpdatedMessage(event.data);
+    if(event.data?.type === 'node_clipboard_updated') handleNodeClipboardUpdatedMessage(event.data);
+    if(event.data?.type === 'canvas-focus') syncNodeClipboardFromServer();
     if(event.data?.type === 'studio-lang' && window.StudioI18n) {
         window.StudioI18n.set(event.data.lang || 'zh');
     }
@@ -21343,6 +22521,8 @@ window.onload = async () => {
     if(window.StudioI18n) window.StudioI18n.apply();
     if(window.lucide) lucide.createIcons();
     connectAssetLibrarySyncSocket();
+    hydrateNodeClipboardFromLocal();
+    syncNodeClipboardFromServer({ force:true });
     await loadConfig();
     try { await LLMSkills.load(); } catch(e) {}
     await loadAssetLibrary();
@@ -21359,6 +22539,21 @@ smartAlignToolbar?.addEventListener('click', e => {
     alignSelectedSmartNodes(btn.dataset.alignMode);
 });
 window.SmartCanvasOps = {
+    copySelectedNodes(options={}){
+        return copySelectedNodes(options);
+    },
+    cutSelectedNodes(options={}){
+        return cutSelectedNodes(options);
+    },
+    pasteNodes(options={}){
+        return pasteNodes(options);
+    },
+    getNodeClipboard(){
+        return nodeClipboard;
+    },
+    flushCanvasSave(){
+        return flushCanvasSave();
+    },
     arrangeNodes(options={}){
         return arrangeSelectedSmartNodes(options);
     },

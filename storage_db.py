@@ -208,6 +208,8 @@ def sync_canvas_dir_index(
             ):
                 try:
                     rec = json.loads(cached["record_json"])
+                    if not isinstance(rec, dict) or "preview_url" not in rec:
+                        rec = None
                 except Exception:
                     rec = None
             else:

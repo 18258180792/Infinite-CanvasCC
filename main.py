@@ -201,6 +201,23 @@ class ConnectionManager:
                 print(f"Broadcast asset library error: {e}")
                 self.active_connections.remove(connection)
 
+    async def broadcast_node_clipboard_updated(self, clipboard: Optional[Dict[str, Any]] = None):
+        data = json.dumps({
+            "type": "node_clipboard_updated",
+            "id": str((clipboard or {}).get("id") or ""),
+            "mode": str((clipboard or {}).get("mode") or ""),
+            "count": len((clipboard or {}).get("nodes") or []),
+            "updated_at": int((clipboard or {}).get("updated_at") or now_ms()),
+            "client_id": str((clipboard or {}).get("source_client_id") or ""),
+            "cleared": not bool(clipboard and (clipboard.get("nodes") or [])),
+        }, ensure_ascii=False)
+        for connection in self.active_connections[:]:
+            try:
+                await connection.send_text(data)
+            except Exception as e:
+                print(f"Broadcast node clipboard error: {e}")
+                self.active_connections.remove(connection)
+
     async def broadcast_canvas_task_updated(self, task_payload: dict):
         data = json.dumps({
             "type": "canvas_task_updated",
@@ -223,7 +240,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.01.2"
+APP_VERSION = "2026.12.09.1"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -321,6 +338,7 @@ LOCAL_IMAGE_IMPORT_MAX_BYTES = int(os.getenv("LOCAL_IMAGE_IMPORT_MAX_BYTES", str
 LOCAL_IMAGE_IMPORT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RUNNINGHUB_THUMBNAIL_EXTS = (".jpg",)
 STORAGE_SETTINGS_FILE = os.path.join(DATA_DIR, "storage_settings.json")
+NODE_CLIPBOARD_PATH = os.path.join(DATA_DIR, "node_clipboard.json")
 
 # 持久化应用日志：控制台适合实时看，文件日志用于重启后追查具体请求和上游错误。
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -437,6 +455,8 @@ HISTORY_LOCK = Lock()
 GLOBAL_CONFIG_LOCK = Lock()
 CONVERSATION_LOCK = Lock()
 CANVAS_LOCK = Lock()
+NODE_CLIPBOARD_LOCK = Lock()
+_NODE_CLIPBOARD_CACHE: Optional[Dict[str, Any]] = None
 LOAD_LOCK = Lock()
 RUNNINGHUB_WORKFLOW_LOCK = Lock()
 NEXT_TASK_ID = 1
@@ -3760,6 +3780,17 @@ class CanvasWorkflowExportRequest(BaseModel):
     category_id: str = ""
     name: str = ""
 
+class NodeClipboardRequest(BaseModel):
+    id: str = ""
+    mode: str = "copy"
+    source_canvas_id: str = ""
+    source_project_id: str = ""
+    source_client_id: str = ""
+    updated_at: int = 0
+    paste_count: int = 0
+    nodes: List[Dict[str, Any]] = []
+    connections: List[Dict[str, Any]] = []
+
 class SmartCanvasGroupExportItem(BaseModel):
     kind: str = ""
     url: str = ""
@@ -4626,6 +4657,79 @@ def normalize_canvas_color(value):
     color = str(value or "").strip().lower()
     return color if color in CANVAS_COLORS else ""
 
+_PREVIEW_NON_IMAGE_EXTS = (
+    ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v",
+    ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac",
+)
+
+
+def extract_canvas_preview_url(data):
+    """提取画布封面缩略图 URL（优先最近生成的本地输出图，排除视频/音频，无有效图返回空字符串）。"""
+    if not isinstance(data, dict):
+        return ""
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return ""
+    gen_output = ""
+    gen_local = ""
+    any_output = ""
+    any_local = ""
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        entries = []
+        raw_images = node.get("images")
+        if isinstance(raw_images, list) and raw_images:
+            entries.extend(raw_images)
+        else:
+            for key in ("url", "image", "output"):
+                val = node.get(key)
+                if val:
+                    entries.append(val)
+
+        for entry in entries:
+            is_generated = False
+            if isinstance(entry, dict):
+                kind = str(entry.get("kind") or "").strip().lower()
+                media_type = str(entry.get("mediaType") or entry.get("mimeType") or "").strip().lower()
+                if kind in ("video", "audio") or media_type.startswith(("video/", "audio/")):
+                    continue
+                url = str(entry.get("url") or entry.get("src") or entry.get("path") or "").strip()
+                is_generated = bool(entry.get("generatedResult"))
+            elif isinstance(entry, str):
+                url = entry.strip()
+            else:
+                continue
+
+            if not url or not (
+                url.startswith("/assets/")
+                or url.startswith("/output/")
+                or url.startswith("/api/storage-files/")
+            ):
+                continue
+            path_part = url.lower().split("?", 1)[0]
+            if path_part.endswith(_PREVIEW_NON_IMAGE_EXTS):
+                continue
+            local_file = output_file_from_url(url)
+            if not local_file or not os.path.isfile(local_file):
+                continue
+
+            is_output = "/output/" in url or url.startswith("/output/")
+            if is_generated:
+                if is_output:
+                    gen_output = url
+                else:
+                    gen_local = url
+            else:
+                if is_output:
+                    any_output = url
+                else:
+                    any_local = url
+
+    return gen_output or gen_local or any_output or any_local or ""
+
+
 def canvas_record(data):
     return {
         "id": data.get("id"),
@@ -4642,6 +4746,7 @@ def canvas_record(data):
         "updated_at": data.get("updated_at", 0),
         "deleted_at": data.get("deleted_at", 0),
         "node_count": len(data.get("nodes", [])),
+        "preview_url": extract_canvas_preview_url(data),
     }
 
 def cleanup_expired_canvas_trash():
@@ -20380,6 +20485,123 @@ async def get_canvas(canvas_id: str):
     canvas = load_canvas(canvas_id)
     canvas["project_name"] = generated_image_project_name(canvas_id)
     return {"canvas": canvas}
+
+
+def _normalize_node_clipboard(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    raw_nodes = raw.get("nodes")
+    if not isinstance(raw_nodes, list):
+        return None
+    nodes = [copy.deepcopy(n) for n in raw_nodes if isinstance(n, dict)]
+    if not nodes:
+        return None
+    raw_conns = raw.get("connections")
+    connections = [copy.deepcopy(c) for c in raw_conns if isinstance(c, dict)] if isinstance(raw_conns, list) else []
+    mode = "cut" if str(raw.get("mode") or "").strip().lower() == "cut" else "copy"
+    try:
+        updated_at = int(raw.get("updated_at") or 0)
+    except (TypeError, ValueError):
+        updated_at = 0
+    try:
+        paste_count = max(0, int(raw.get("paste_count") or 0))
+    except (TypeError, ValueError):
+        paste_count = 0
+    return {
+        "id": str(raw.get("id") or "").strip() or uuid.uuid4().hex,
+        "mode": mode,
+        "source_canvas_id": str(raw.get("source_canvas_id") or "").strip(),
+        "source_project_id": str(raw.get("source_project_id") or "").strip(),
+        "source_client_id": str(raw.get("source_client_id") or "").strip(),
+        "updated_at": updated_at,
+        "paste_count": paste_count,
+        "nodes": nodes,
+        "connections": connections,
+    }
+
+
+def load_node_clipboard() -> Optional[Dict[str, Any]]:
+    global _NODE_CLIPBOARD_CACHE
+    with NODE_CLIPBOARD_LOCK:
+        if _NODE_CLIPBOARD_CACHE is not None:
+            return copy.deepcopy(_NODE_CLIPBOARD_CACHE) if _NODE_CLIPBOARD_CACHE.get("nodes") else None
+        normalized = None
+        if os.path.isfile(NODE_CLIPBOARD_PATH):
+            try:
+                with open(NODE_CLIPBOARD_PATH, "r", encoding="utf-8") as f:
+                    normalized = _normalize_node_clipboard(json.load(f))
+            except Exception:
+                normalized = None
+        _NODE_CLIPBOARD_CACHE = copy.deepcopy(normalized) if normalized else {}
+        return copy.deepcopy(normalized) if normalized else None
+
+
+def save_node_clipboard(payload: Dict[str, Any]) -> Dict[str, Any]:
+    global _NODE_CLIPBOARD_CACHE
+    with NODE_CLIPBOARD_LOCK:
+        normalized = _normalize_node_clipboard(payload)
+        if not normalized or not normalized.get("nodes"):
+            raise ValueError("剪贴板节点为空")
+        prev_updated_at = 0
+        if isinstance(_NODE_CLIPBOARD_CACHE, dict):
+            prev_updated_at = int(_NODE_CLIPBOARD_CACHE.get("updated_at") or 0)
+        elif os.path.isfile(NODE_CLIPBOARD_PATH):
+            try:
+                with open(NODE_CLIPBOARD_PATH, "r", encoding="utf-8") as f:
+                    existing = _normalize_node_clipboard(json.load(f))
+                if existing:
+                    prev_updated_at = int(existing.get("updated_at") or 0)
+            except Exception:
+                pass
+        normalized["updated_at"] = max(now_ms(), int(normalized.get("updated_at") or 0), prev_updated_at + 1)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = f"{NODE_CLIPBOARD_PATH}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(normalized, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, NODE_CLIPBOARD_PATH)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        _NODE_CLIPBOARD_CACHE = copy.deepcopy(normalized)
+        return copy.deepcopy(normalized)
+
+
+def clear_node_clipboard() -> None:
+    global _NODE_CLIPBOARD_CACHE
+    with NODE_CLIPBOARD_LOCK:
+        _NODE_CLIPBOARD_CACHE = {}
+        try:
+            os.remove(NODE_CLIPBOARD_PATH)
+        except FileNotFoundError:
+            pass
+
+
+@app.get("/api/node-clipboard")
+async def get_node_clipboard():
+    return {"clipboard": await asyncio.to_thread(load_node_clipboard)}
+
+
+@app.post("/api/node-clipboard")
+async def post_node_clipboard(payload: NodeClipboardRequest):
+    if not payload.nodes:
+        raise HTTPException(status_code=400, detail="剪贴板节点为空")
+    try:
+        saved = await asyncio.to_thread(save_node_clipboard, payload.dict())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await manager.broadcast_node_clipboard_updated(saved)
+    return {"ok": True, "clipboard": saved}
+
+
+@app.delete("/api/node-clipboard")
+async def delete_node_clipboard():
+    await asyncio.to_thread(clear_node_clipboard)
+    await manager.broadcast_node_clipboard_updated(None)
+    return {"ok": True}
 
 @app.post("/api/canvas-media/localize")
 async def localize_canvas_media(payload: CanvasMediaLocalizeRequest, request: Request):

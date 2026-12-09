@@ -33,13 +33,13 @@ html.studio-theme-dark,
 body.theme-dark,
 body.studio-theme-dark {
     /* LibTV Obsidian Studio Tokens */
-    --lib-bg-root: #0e0f12;
-    --lib-bg-rail: #0b0c0f;
+    --lib-bg-root: #0b0c0f;
+    --lib-bg-rail: #0a0b0d;
     --lib-bg-panel: rgba(21, 22, 27, 0.94);
     --lib-bg-card: #16171c;
     --lib-bg-soft: #1e2026;
     --lib-bg-hover: rgba(255, 255, 255, 0.065);
-    --lib-border: rgba(255, 255, 255, 0.075);
+    --lib-border: rgba(255, 255, 255, 0.07);
     --lib-border-strong: rgba(255, 255, 255, 0.15);
     --lib-text: #f3f4f6;
     --lib-text-sub: #a1a1aa;
@@ -196,27 +196,27 @@ html.studio-theme-dark .app-shell > .sidebar .side-pill.active {
     box-shadow: none !important;
 }
 
-/* --- 3. Smart Infinite Canvas (`smart-canvas.html` — LibTV Obsidian Header, Nodes & Composer) --- */
+/* --- 3. Smart Infinite Canvas (`smart-canvas.html` — Atelier Neutral Graphite Header, Nodes & Composer) --- */
 html.theme-dark .shell,
 html.studio-theme-dark .shell {
-    --page: #0e0f12 !important;
-    --grid: rgba(255, 255, 255, 0.055) !important;
-    --panel: rgba(21, 22, 27, 0.94) !important;
-    --card: #17181e !important;
-    --text: #f3f4f6 !important;
-    --muted: #a1a1aa !important;
-    --faint: #71717a !important;
-    --line: rgba(255, 255, 255, 0.08) !important;
-    --soft: #1e2026 !important;
+    --page: #1e1f23 !important;
+    --grid: rgba(255, 255, 255, 0.075) !important;
+    --panel: rgba(26, 26, 29, 0.96) !important;
+    --card: #191a1d !important;
+    --text: #ececee !important;
+    --muted: #a1a1a8 !important;
+    --faint: #6e6e75 !important;
+    --line: rgba(255, 255, 255, 0.085) !important;
+    --soft: #222327 !important;
     --shadow: rgba(0, 0, 0, 0.48) !important;
-    --strong: #f4f4f6 !important;
-    --strong-text: #0e0f12 !important;
-    background-color: #0e0f12 !important;
+    --strong: #f2f2f3 !important;
+    --strong-text: #111113 !important;
+    background-color: #1e1f23 !important;
 }
 
 html.theme-dark .shell::before,
 html.studio-theme-dark .shell::before {
-    background: radial-gradient(960px 440px at 50% -12%, rgba(255, 255, 255, 0.035), transparent 70%) !important;
+    background: radial-gradient(1000px 460px at 50% -12%, rgba(255, 255, 255, 0.03), transparent 70%) !important;
 }
 
 /* Unified Compact 34px LibTV Top Bar in Smart Canvas */
@@ -239,8 +239,11 @@ html.studio-theme-dark .shell::before {
 }
 
 .smart-title {
-    left: 262px !important;
-    top: 22px !important;
+    left: 296px !important;
+    top: 14px !important;
+    height: 34px !important;
+    line-height: 34px !important;
+    display: block !important;
     font-size: 12.5px !important;
     font-weight: 600 !important;
     color: var(--lib-text-sub) !important;
@@ -298,8 +301,8 @@ html.studio-theme-dark .smart-log-toggle,
 html.studio-theme-dark .smart-shortcut-toggle,
 html.studio-theme-dark .smart-workflow-toggle,
 html.studio-theme-dark .asset-toggle {
-    background: rgba(22, 23, 28, 0.9) !important;
-    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    background: rgba(24, 24, 27, 0.9) !important;
+    border: 1px solid rgba(255, 255, 255, 0.085) !important;
     color: #e4e4e7 !important;
 }
 
@@ -307,8 +310,13 @@ html.theme-dark .smart-back:hover,
 html.theme-dark .smart-log-toggle:hover,
 html.theme-dark .smart-shortcut-toggle:hover,
 html.theme-dark .smart-workflow-toggle:hover,
-html.theme-dark .asset-toggle:hover {
-    background: rgba(30, 31, 38, 0.96) !important;
+html.theme-dark .asset-toggle:hover,
+html.studio-theme-dark .smart-back:hover,
+html.studio-theme-dark .smart-log-toggle:hover,
+html.studio-theme-dark .smart-shortcut-toggle:hover,
+html.studio-theme-dark .smart-workflow-toggle:hover,
+html.studio-theme-dark .asset-toggle:hover {
+    background: rgba(34, 34, 38, 0.96) !important;
     border-color: rgba(255, 255, 255, 0.18) !important;
     color: #ffffff !important;
 }
@@ -320,28 +328,49 @@ html.theme-dark .asset-toggle:hover {
     border-radius: 16px !important;
 }
 
-/* Selected Node Top Floating Action Menu & Bottom Composer Card (LibTV Obsidian & Daylight Delicacy) */
+/* Selected Node Top Floating Action Menu & Bottom Composer Card (Atelier Style) */
 .smart-node-floating-menu {
-    height: 32px !important;
-    padding: 3px 6px !important;
-    border-radius: 11px !important;
+    top: -46px !important;
+    height: 36px !important;
+    padding: 0 7px !important;
+    border-radius: 999px !important;
     gap: 2px !important;
 }
 
 .smart-node-floating-menu button {
-    height: 25px !important;
+    height: 26px !important;
     padding: 0 9px !important;
-    border-radius: 8px !important;
-    font-size: 11px !important;
-    font-weight: 550 !important;
+    border-radius: 999px !important;
+    font-size: 11.5px !important;
+    font-weight: 500 !important;
     letter-spacing: 0.01em !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu {
+    background: rgba(255, 255, 255, 0.96) !important;
+    border: 1px solid rgba(15, 23, 42, 0.09) !important;
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12) !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button {
+    color: #3f3f46 !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button:hover {
+    background: rgba(15, 23, 42, 0.06) !important;
+    color: #09090b !important;
 }
 
 html.theme-dark .smart-node-floating-menu,
 html.studio-theme-dark .smart-node-floating-menu {
-    background: rgba(19, 20, 25, 0.94) !important;
-    border: 1px solid rgba(255, 255, 255, 0.095) !important;
-    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 16px 40px rgba(0, 0, 0, 0.56) !important;
+    background: rgba(26, 26, 29, 0.96) !important;
+    border: 1px solid rgba(255, 255, 255, 0.09) !important;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48) !important;
+}
+
+html.theme-dark .smart-node-floating-menu button,
+html.studio-theme-dark .smart-node-floating-menu button {
+    color: #c8c8cf !important;
 }
 
 html.theme-dark .smart-node-floating-menu button:hover,
@@ -357,14 +386,26 @@ html.studio-theme-dark .smart-node-floating-menu button:hover {
     border-radius: 14px !important;
 }
 
+html.theme-dark .image-node.empty-node,
+html.studio-theme-dark .image-node.empty-node {
+    background: #191a1d !important;
+    border-radius: 14px !important;
+}
+
+html.theme-dark .image-node.empty-node.selected,
+html.studio-theme-dark .image-node.empty-node.selected {
+    border-color: rgba(255, 255, 255, 0.78) !important;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44) !important;
+}
+
 html.theme-dark .image-node.selected:not(.empty-node):not(.group-node) .image-wrap > img,
 html.theme-dark .image-node.selected:not(.empty-node):not(.group-node) .image-wrap > .node-img,
 html.theme-dark .image-node.selected:not(.empty-node):not(.group-node) .image-wrap > .media-video-card,
 html.studio-theme-dark .image-node.selected:not(.empty-node):not(.group-node) .image-wrap > img,
 html.studio-theme-dark .image-node.selected:not(.empty-node):not(.group-node) .image-wrap > .node-img,
 html.studio-theme-dark .image-node.selected:not(.empty-node):not(.group-node) .image-wrap > .media-video-card {
-    border-color: rgba(255, 255, 255, 0.88) !important;
-    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.88), 0 22px 54px rgba(0, 0, 0, 0.52) !important;
+    border-color: rgba(255, 255, 255, 0.78) !important;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.72), 0 18px 46px rgba(0, 0, 0, 0.46) !important;
 }
 
 .image-node.selected .node-resize-handle {
@@ -386,48 +427,90 @@ html.studio-theme-dark .image-node.selected:not(.empty-node):not(.group-node) .i
 
 html.theme-dark .node-resize-handle,
 html.studio-theme-dark .node-resize-handle {
-    background: rgba(16, 17, 22, 0.68) !important;
-    border: 1px solid rgba(255, 255, 255, 0.18) !important;
+    background: rgba(20, 20, 23, 0.72) !important;
+    border: 1px solid rgba(255, 255, 255, 0.16) !important;
     color: #d4d4d8 !important;
 }
 
 .node-port {
-    width: 12px !important;
-    height: 12px !important;
-    border-width: 1.75px !important;
+    width: 24px !important;
+    height: 24px !important;
+    border-width: 1px !important;
+    border-style: solid !important;
+}
+
+.node-port::before,
+.node-port::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    background: currentColor;
+    border-radius: 1px;
+    pointer-events: none;
+}
+
+.node-port::before {
+    width: 10px;
+    height: 1.4px;
+}
+
+.node-port::after {
+    width: 1.4px;
+    height: 10px;
 }
 
 .node-port.port-in {
-    left: -6px !important;
+    left: -13px !important;
 }
 
 .node-port.port-out {
-    right: -6px !important;
+    right: -13px !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .node-port {
+    background: rgba(255, 255, 255, 0.96) !important;
+    border-color: rgba(15, 23, 42, 0.24) !important;
+    color: #52525b !important;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12) !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .node-port:hover,
+html:not(.theme-dark):not(.studio-theme-dark) .node-port.is-active {
+    background: #141519 !important;
+    border-color: #141519 !important;
+    color: #ffffff !important;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.2) !important;
+    transform: translateY(-50%) scale(1.08) !important;
 }
 
 html.theme-dark .node-port,
 html.studio-theme-dark .node-port {
-    background: #14151a !important;
-    border-color: rgba(255, 255, 255, 0.88) !important;
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.48) !important;
+    background: rgba(24, 24, 27, 0.92) !important;
+    border-color: rgba(255, 255, 255, 0.28) !important;
+    color: rgba(255, 255, 255, 0.74) !important;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.44) !important;
 }
 
 html.theme-dark .node-port:hover,
 html.theme-dark .node-port.is-active,
 html.studio-theme-dark .node-port:hover,
 html.studio-theme-dark .node-port.is-active {
-    background: #38bdf8 !important;
-    border-color: #e0f2fe !important;
-    box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.24), 0 4px 12px rgba(0, 0, 0, 0.5) !important;
+    background: rgba(34, 34, 38, 0.98) !important;
+    border-color: rgba(255, 255, 255, 0.78) !important;
+    color: #ffffff !important;
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14), 0 4px 14px rgba(0, 0, 0, 0.5) !important;
+    transform: translateY(-50%) scale(1.08) !important;
 }
 
-/* LibTV Floating Node Composer Card (`#composer > .composer-card`) */
+/* Atelier Floating Node Composer Card (`#composer > .composer-card`) */
 .composer {
-    --ctrl-font: 11.5px !important;
-    --ctrl-icon: 12.5px !important;
-    --ctrl-height: 29px !important;
-    --ctrl-gap: 5px !important;
-    --ctrl-xpad: 10px !important;
+    --ctrl-font: 12px !important;
+    --ctrl-icon: 13px !important;
+    --ctrl-height: 28px !important;
+    --ctrl-gap: 6px !important;
+    --ctrl-xpad: 8px !important;
     --ctrl-pop-font: 11.5px !important;
     --ctrl-pop-icon: 12px !important;
     --ctrl-pop-height: 27px !important;
@@ -435,44 +518,53 @@ html.studio-theme-dark .node-port.is-active {
 }
 
 .composer-card {
-    padding: 13px 14px 12px !important;
-    border-radius: 20px !important;
-    gap: 10px !important;
+    padding: 12px 14px 10px !important;
+    border-radius: 16px !important;
+    gap: 8px !important;
     align-items: center !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card {
-    background: rgba(255, 255, 255, 0.97) !important;
-    border: 1px solid rgba(15, 23, 42, 0.085) !important;
-    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 24px 58px rgba(15, 23, 42, 0.13) !important;
+    background: rgba(255, 255, 255, 0.98) !important;
+    border: 1px solid rgba(15, 23, 42, 0.09) !important;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 20px 52px rgba(15, 23, 42, 0.12) !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card:focus-within {
+    border-color: rgba(15, 23, 42, 0.2) !important;
 }
 
 html.theme-dark .composer-card,
 html.studio-theme-dark .composer-card {
-    background: rgba(20, 21, 26, 0.975) !important;
-    border: 1px solid rgba(255, 255, 255, 0.09) !important;
-    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.055) inset, 0 28px 68px rgba(0, 0, 0, 0.62) !important;
+    background: #1a1b1e !important;
+    border: 1px solid rgba(255, 255, 255, 0.085) !important;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 20px 54px rgba(0, 0, 0, 0.56) !important;
 }
 
-/* Composer Top Header: Custom Engine Capsule + Recessed Mode Switcher + Micro Utilities */
+html.theme-dark .composer-card:focus-within,
+html.studio-theme-dark .composer-card:focus-within {
+    border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+/* Composer Top Header: Lightweight Engine Chip + Recessed Mode Switcher + Micro Utilities */
 .composer-card .composer-head {
-    min-height: 28px !important;
-    padding: 0 1px !important;
-    gap: 8px !important;
+    min-height: 26px !important;
+    padding: 0 !important;
+    gap: 7px !important;
 }
 
 .composer-card .composer-head-left {
-    gap: 7px !important;
+    gap: 6px !important;
 }
 
 .composer-card .engine-select {
     appearance: none !important;
     -webkit-appearance: none !important;
-    height: 27px !important;
-    padding: 0 26px 0 11px !important;
-    border-radius: 9px !important;
+    height: 26px !important;
+    padding: 0 24px 0 10px !important;
+    border-radius: 8px !important;
     font-size: 11.5px !important;
-    font-weight: 600 !important;
+    font-weight: 550 !important;
     letter-spacing: 0.01em !important;
     background-repeat: no-repeat !important;
     background-position: right 8px center !important;
@@ -481,47 +573,52 @@ html.studio-theme-dark .composer-card {
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .engine-select {
-    background-color: #f4f5f8 !important;
+    background-color: rgba(15, 23, 42, 0.045) !important;
     border: 1px solid rgba(15, 23, 42, 0.08) !important;
     color: #18181b !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .engine-select:hover {
+    background-color: rgba(15, 23, 42, 0.075) !important;
+    border-color: rgba(15, 23, 42, 0.15) !important;
 }
 
 html.theme-dark .composer-card .engine-select,
 html.studio-theme-dark .composer-card .engine-select {
     background-color: rgba(255, 255, 255, 0.045) !important;
-    border: 1px solid rgba(255, 255, 255, 0.08) !important;
-    color: #e4e4e7 !important;
+    border: 1px solid rgba(255, 255, 255, 0.065) !important;
+    color: #d4d4d8 !important;
 }
 
 html.theme-dark .composer-card .engine-select:hover,
 html.studio-theme-dark .composer-card .engine-select:hover {
     background-color: rgba(255, 255, 255, 0.08) !important;
-    border-color: rgba(255, 255, 255, 0.16) !important;
+    border-color: rgba(255, 255, 255, 0.14) !important;
     color: #ffffff !important;
 }
 
 .composer-card .kind-toggle,
 .composer-card .image-mode-toggle {
-    height: 27px !important;
+    height: 26px !important;
     padding: 2px !important;
-    border-radius: 9px !important;
+    border-radius: 8px !important;
     gap: 2px !important;
 }
 
 .composer-card .kind-toggle button,
 .composer-card .image-mode-toggle button {
-    height: 21px !important;
+    height: 20px !important;
     padding: 0 9px !important;
-    border-radius: 7px !important;
+    border-radius: 6px !important;
     font-size: 11px !important;
-    font-weight: 600 !important;
+    font-weight: 550 !important;
     gap: 4.5px !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .kind-toggle,
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .image-mode-toggle {
-    background: #f1f3f7 !important;
-    border: 1px solid rgba(15, 23, 42, 0.06) !important;
+    background: rgba(15, 23, 42, 0.045) !important;
+    border: 1px solid rgba(15, 23, 42, 0.065) !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .kind-toggle button.active,
@@ -535,17 +632,17 @@ html.theme-dark .composer-card .kind-toggle,
 html.theme-dark .composer-card .image-mode-toggle,
 html.studio-theme-dark .composer-card .kind-toggle,
 html.studio-theme-dark .composer-card .image-mode-toggle {
-    background: rgba(255, 255, 255, 0.035) !important;
-    border: 1px solid rgba(255, 255, 255, 0.07) !important;
+    background: rgba(255, 255, 255, 0.045) !important;
+    border: 1px solid rgba(255, 255, 255, 0.065) !important;
 }
 
 html.theme-dark .composer-card .kind-toggle button.active,
 html.theme-dark .composer-card .image-mode-toggle button.active,
 html.studio-theme-dark .composer-card .kind-toggle button.active,
 html.studio-theme-dark .composer-card .image-mode-toggle button.active {
-    background: rgba(255, 255, 255, 0.125) !important;
-    color: #f8fafc !important;
-    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08) inset, 0 2px 6px rgba(0, 0, 0, 0.25) !important;
+    background: rgba(255, 255, 255, 0.13) !important;
+    color: #ffffff !important;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 2px 6px rgba(0, 0, 0, 0.25) !important;
 }
 
 .composer-card .composer-head-right {
@@ -556,30 +653,29 @@ html.studio-theme-dark .composer-card .image-mode-toggle button.active {
     font-size: 11px !important;
     font-weight: 500 !important;
     padding-right: 3px !important;
-    opacity: 0.78 !important;
+    opacity: 0.72 !important;
 }
 
 .composer-card .composer-icon-btn {
-    width: 27px !important;
-    height: 27px !important;
-    border-radius: 8px !important;
+    width: 26px !important;
+    height: 26px !important;
+    border-radius: 7px !important;
 }
 
-/* Composer Reference Strip: Adjacent LibTV Reference Slots + Inset Glass Index Badge */
+/* Composer Reference Strip: Flush Top-Left Solid 32px Add Square + 38px Thumbs */
 .composer-card .input-thumbs-row {
     justify-content: flex-start !important;
-    gap: 7px !important;
-    padding: 1px 1px 2px !important;
+    gap: 6px !important;
+    padding: 0 !important;
 }
 
 .composer-card .input-thumb-list {
-    gap: 7px !important;
+    gap: 6px !important;
     padding: 2px 0 !important;
 }
 
 .composer-card .input-thumb-list.empty {
-    flex: 0 0 auto !important;
-    min-height: 0 !important;
+    display: none !important;
 }
 
 .composer-card .input-thumb-actions {
@@ -588,15 +684,15 @@ html.studio-theme-dark .composer-card .image-mode-toggle button.active {
 }
 
 .composer-card .input-thumb {
-    width: 46px !important;
-    height: 46px !important;
-    border-radius: 10px !important;
+    width: 38px !important;
+    height: 38px !important;
+    border-radius: 8px !important;
     overflow: hidden !important;
 }
 
 html.theme-dark .composer-card .input-thumb,
 html.studio-theme-dark .composer-card .input-thumb {
-    border: 1px solid rgba(255, 255, 255, 0.13) !important;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
     background: #14151a !important;
 }
 
@@ -607,16 +703,16 @@ html.studio-theme-dark .composer-card .input-thumb.input-self {
 }
 
 .composer-card .input-thumb-label {
-    left: 3px !important;
-    top: 3px !important;
+    left: 2px !important;
+    top: 2px !important;
     transform: none !important;
-    height: 15px !important;
-    padding: 0 5px !important;
-    border-radius: 5px !important;
-    font-size: 9px !important;
+    height: 14px !important;
+    padding: 0 4px !important;
+    border-radius: 4px !important;
+    font-size: 8.5px !important;
     font-weight: 700 !important;
-    background: rgba(12, 13, 17, 0.72) !important;
-    border: 1px solid rgba(255, 255, 255, 0.16) !important;
+    background: rgba(12, 13, 17, 0.74) !important;
+    border: 1px solid rgba(255, 255, 255, 0.14) !important;
     backdrop-filter: blur(6px) !important;
     color: #f8fafc !important;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28) !important;
@@ -625,9 +721,9 @@ html.studio-theme-dark .composer-card .input-thumb.input-self {
 .composer-card .input-thumb-remove {
     right: 2px !important;
     top: 2px !important;
-    width: 16px !important;
-    height: 16px !important;
-    border-radius: 5px !important;
+    width: 15px !important;
+    height: 15px !important;
+    border-radius: 4px !important;
     opacity: 0 !important;
     background: rgba(12, 13, 17, 0.82) !important;
     border: 1px solid rgba(255, 255, 255, 0.18) !important;
@@ -638,112 +734,158 @@ html.studio-theme-dark .composer-card .input-thumb.input-self {
 }
 
 .composer-card .input-thumb-add {
-    width: 46px !important;
-    height: 46px !important;
-    border-radius: 10px !important;
-    border-style: dashed !important;
+    width: 32px !important;
+    height: 32px !important;
+    border-radius: 8px !important;
+    border-style: solid !important;
+}
+
+.composer-card .input-thumb-add i,
+.composer-card .input-thumb-add svg {
+    width: 14px !important;
+    height: 14px !important;
+    stroke-width: 2 !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .input-thumb-add {
-    background: #f8fafc !important;
-    border-color: rgba(15, 23, 42, 0.16) !important;
-    color: #64748b !important;
+    background: rgba(15, 23, 42, 0.045) !important;
+    border-color: rgba(15, 23, 42, 0.1) !important;
+    color: #52525b !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .input-thumb-add:hover,
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .input-thumb-add:focus-visible {
+    background: rgba(15, 23, 42, 0.08) !important;
+    border-color: rgba(15, 23, 42, 0.2) !important;
+    color: #09090b !important;
+    transform: none !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .input-thumb-add.active {
+    background: #141519 !important;
+    border-color: #141519 !important;
+    color: #ffffff !important;
 }
 
 html.theme-dark .composer-card .input-thumb-add,
 html.studio-theme-dark .composer-card .input-thumb-add {
-    background: rgba(255, 255, 255, 0.025) !important;
-    border-color: rgba(255, 255, 255, 0.14) !important;
-    color: #9ca3af !important;
+    background: rgba(255, 255, 255, 0.06) !important;
+    border-color: rgba(255, 255, 255, 0.07) !important;
+    color: #a1a1aa !important;
 }
 
 html.theme-dark .composer-card .input-thumb-add:hover,
-html.studio-theme-dark .composer-card .input-thumb-add:hover {
-    background: rgba(255, 255, 255, 0.065) !important;
-    border-color: rgba(255, 255, 255, 0.28) !important;
-    color: #f4f4f5 !important;
+html.theme-dark .composer-card .input-thumb-add:focus-visible,
+html.studio-theme-dark .composer-card .input-thumb-add:hover,
+html.studio-theme-dark .composer-card .input-thumb-add:focus-visible {
+    background: rgba(255, 255, 255, 0.1) !important;
+    border-color: rgba(255, 255, 255, 0.16) !important;
+    color: #ffffff !important;
+    transform: none !important;
 }
 
-/* Composer Prompt Input, Template Button & Seamless Fade Hint */
+html.theme-dark .composer-card .input-thumb-add.active,
+html.studio-theme-dark .composer-card .input-thumb-add.active {
+    background: rgba(255, 255, 255, 0.16) !important;
+    border-color: rgba(255, 255, 255, 0.28) !important;
+    color: #ffffff !important;
+    box-shadow: none !important;
+}
+
+/* Composer Prompt Input: Borderless Integrated Atelier Writing Surface */
 .composer-card .prompt-input {
-    padding: 12px 44px 14px 14px !important;
-    border-radius: 14px !important;
+    padding: 6px 38px 8px 2px !important;
+    border-radius: 0 !important;
+    border: none !important;
+    background: transparent !important;
+    box-shadow: none !important;
     font-size: 13.5px !important;
-    line-height: 1.68 !important;
+    line-height: 1.65 !important;
+}
+
+.composer-card .prompt-input:hover,
+.composer-card .prompt-input:focus {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .prompt-input {
-    background: #f6f7f9 !important;
-    border: 1px solid rgba(15, 23, 42, 0.07) !important;
     color: #111827 !important;
 }
 
-html:not(.theme-dark):not(.studio-theme-dark) .composer-card .prompt-input:focus {
-    background: #ffffff !important;
-    border-color: rgba(15, 23, 42, 0.22) !important;
-    box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.04) !important;
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .prompt-input:empty::before {
+    color: rgba(15, 23, 42, 0.38) !important;
 }
 
 html.theme-dark .composer-card .prompt-input,
 html.studio-theme-dark .composer-card .prompt-input {
-    background: #131418 !important;
-    border: 1px solid rgba(255, 255, 255, 0.065) !important;
-    color: #f3f4f6 !important;
+    color: #ececee !important;
 }
 
-html.theme-dark .composer-card .prompt-input:hover,
-html.studio-theme-dark .composer-card .prompt-input:hover {
-    border-color: rgba(255, 255, 255, 0.11) !important;
-}
-
-html.theme-dark .composer-card .prompt-input:focus,
-html.studio-theme-dark .composer-card .prompt-input:focus {
-    border-color: rgba(255, 255, 255, 0.2) !important;
-    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.035) !important;
+html.theme-dark .composer-card .prompt-input:empty::before,
+html.studio-theme-dark .composer-card .prompt-input:empty::before {
+    color: rgba(255, 255, 255, 0.34) !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .prompt-more-hint {
-    height: 46px !important;
-    border-radius: 0 0 13px 13px !important;
-    background: linear-gradient(180deg, rgba(246, 247, 249, 0) 0%, rgba(246, 247, 249, 0.88) 58%, #f6f7f9 100%) !important;
+    height: 44px !important;
+    border-radius: 0 !important;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.88) 58%, #ffffff 100%) !important;
+    color: #52525b !important;
 }
 
 html.theme-dark .composer-card .prompt-more-hint,
 html.studio-theme-dark .composer-card .prompt-more-hint {
-    height: 46px !important;
-    border-radius: 0 0 13px 13px !important;
-    background: linear-gradient(180deg, rgba(19, 20, 24, 0) 0%, rgba(19, 20, 24, 0.86) 56%, #131418 100%) !important;
+    height: 44px !important;
+    border-radius: 0 !important;
+    background: linear-gradient(180deg, rgba(26, 27, 30, 0) 0%, rgba(26, 27, 30, 0.88) 58%, #1a1b1e 100%) !important;
     color: #a1a1aa !important;
     font-size: 11px !important;
-    font-weight: 600 !important;
+    font-weight: 550 !important;
 }
 
 html.theme-dark .composer-card .prompt-more-hint.visible:hover,
 html.studio-theme-dark .composer-card .prompt-more-hint.visible:hover {
-    color: #f4f4f5 !important;
+    color: #ffffff !important;
 }
 
 .composer-card .composer-template-btn {
-    right: 9px !important;
-    top: 9px !important;
+    right: 2px !important;
+    top: 4px !important;
     width: 28px !important;
     height: 28px !important;
     border-radius: 8px !important;
 }
 
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .composer-template-btn {
+    background: rgba(15, 23, 42, 0.045) !important;
+    border: 1px solid rgba(15, 23, 42, 0.08) !important;
+    color: #52525b !important;
+    box-shadow: none !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .composer-template-btn:hover {
+    background: rgba(15, 23, 42, 0.085) !important;
+    border-color: rgba(15, 23, 42, 0.16) !important;
+    color: #09090b !important;
+    transform: none !important;
+}
+
 html.theme-dark .composer-card .composer-template-btn,
 html.studio-theme-dark .composer-card .composer-template-btn {
     background: rgba(255, 255, 255, 0.05) !important;
-    border: 1px solid rgba(255, 255, 255, 0.09) !important;
-    color: #a1a1aa !important;
+    border: 1px solid rgba(255, 255, 255, 0.07) !important;
+    color: #9a9aa2 !important;
     box-shadow: none !important;
 }
 
 html.theme-dark .composer-card .composer-template-btn:hover,
 html.studio-theme-dark .composer-card .composer-template-btn:hover {
     background: rgba(255, 255, 255, 0.1) !important;
-    border-color: rgba(255, 255, 255, 0.18) !important;
-    color: #f4f4f5 !important;
+    border-color: rgba(255, 255, 255, 0.16) !important;
+    color: #ffffff !important;
+    transform: none !important;
 }
 
 html.theme-dark .composer-card .mention-image-token,
@@ -754,24 +896,49 @@ html.studio-theme-dark .composer-card .mention-image-token {
     color: #f4f4f5 !important;
 }
 
-/* Composer Bottom Parameter Capsules, Popovers & Primary Run CTA */
-.composer-card .param-row {
-    gap: 6px !important;
-    row-gap: 6px !important;
+/* Composer Bottom Parameter Ghost Strip, Neutral Popovers & White Circle Send CTA */
+.composer-card .param-row,
+.composer-card .dynamic-params {
+    gap: 3px !important;
+    row-gap: 5px !important;
+}
+
+.composer-card .dynamic-params > .smart-control + .smart-control {
+    position: relative;
+}
+
+.composer-card .dynamic-params > .smart-control + .smart-control::after {
+    content: "";
+    position: absolute;
+    left: -2px;
+    top: 50%;
+    width: 1px;
+    height: 12px;
+    transform: translateY(-50%);
+    pointer-events: none;
+    background: rgba(15, 23, 42, 0.14);
+}
+
+html.theme-dark .composer-card .dynamic-params > .smart-control + .smart-control::after,
+html.studio-theme-dark .composer-card .dynamic-params > .smart-control + .smart-control::after {
+    background: rgba(255, 255, 255, 0.12);
 }
 
 .composer-card .smart-pill {
-    height: 29px !important;
-    padding: 0 10px !important;
-    border-radius: 9px !important;
+    height: 27px !important;
+    padding: 0 5px !important;
+    border-radius: 8px !important;
     font-size: 11.5px !important;
-    font-weight: 550 !important;
-    gap: 5.5px !important;
-    max-width: 144px !important;
+    font-weight: 500 !important;
+    gap: 3.5px !important;
+    max-width: 122px !important;
+    background: transparent !important;
+    border-color: transparent !important;
+    box-shadow: none !important;
 }
 
 .composer-card .model-control .smart-pill {
-    max-width: 156px !important;
+    max-width: 108px !important;
 }
 
 .composer-card .size-picker-pill {
@@ -779,46 +946,58 @@ html.studio-theme-dark .composer-card .mention-image-token {
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .smart-pill {
-    background: #f3f4f7 !important;
-    border: 1px solid rgba(15, 23, 42, 0.065) !important;
-    color: #1f2937 !important;
+    background: transparent !important;
+    border-color: transparent !important;
+    color: #27272a !important;
 }
 
-html:not(.theme-dark):not(.studio-theme-dark) .composer-card .smart-control:hover .smart-pill,
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .smart-control:hover .smart-pill {
+    background: rgba(15, 23, 42, 0.06) !important;
+    border-color: transparent !important;
+    color: #09090b !important;
+}
+
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .smart-control.pinned .smart-pill {
-    background: #eaecef !important;
-    border-color: rgba(15, 23, 42, 0.16) !important;
-    color: #0f172a !important;
+    background: rgba(15, 23, 42, 0.09) !important;
+    border-color: rgba(15, 23, 42, 0.14) !important;
+    color: #09090b !important;
 }
 
 html.theme-dark .composer-card .smart-pill,
 html.studio-theme-dark .composer-card .smart-pill {
-    background: rgba(255, 255, 255, 0.042) !important;
-    border: 1px solid rgba(255, 255, 255, 0.068) !important;
+    background: transparent !important;
+    border-color: transparent !important;
     color: #d4d4d8 !important;
 }
 
 html.theme-dark .composer-card .smart-control:hover .smart-pill,
 html.studio-theme-dark .composer-card .smart-control:hover .smart-pill {
-    background: rgba(255, 255, 255, 0.085) !important;
-    border-color: rgba(255, 255, 255, 0.16) !important;
+    background: rgba(255, 255, 255, 0.075) !important;
+    border-color: transparent !important;
     color: #ffffff !important;
 }
 
 html.theme-dark .composer-card .smart-control.pinned .smart-pill,
 html.studio-theme-dark .composer-card .smart-control.pinned .smart-pill {
-    background: rgba(255, 255, 255, 0.115) !important;
-    border-color: rgba(255, 255, 255, 0.24) !important;
+    background: rgba(255, 255, 255, 0.11) !important;
+    border-color: rgba(255, 255, 255, 0.15) !important;
     color: #ffffff !important;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28) !important;
+    box-shadow: none !important;
 }
 
 html.theme-dark .composer-card .smart-popover,
 html.studio-theme-dark .composer-card .smart-popover {
-    background: rgba(22, 23, 29, 0.98) !important;
-    border: 1px solid rgba(255, 255, 255, 0.11) !important;
+    background: #1b1c1f !important;
+    border: 1px solid rgba(255, 255, 255, 0.09) !important;
     border-radius: 14px !important;
-    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 22px 54px rgba(0, 0, 0, 0.62) !important;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 20px 52px rgba(0, 0, 0, 0.6) !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .direct-option.active,
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .size-picker-option.active {
+    background: rgba(15, 23, 42, 0.07) !important;
+    border-color: rgba(15, 23, 42, 0.16) !important;
+    color: #09090b !important;
 }
 
 html.theme-dark .composer-card .direct-option:hover,
@@ -834,56 +1013,80 @@ html.theme-dark .composer-card .direct-option.active,
 html.theme-dark .composer-card .size-picker-option.active,
 html.studio-theme-dark .composer-card .direct-option.active,
 html.studio-theme-dark .composer-card .size-picker-option.active {
-    background: rgba(56, 189, 248, 0.14) !important;
-    border-color: rgba(56, 189, 248, 0.32) !important;
-    color: #e0f2fe !important;
+    background: rgba(255, 255, 255, 0.11) !important;
+    border-color: rgba(255, 255, 255, 0.16) !important;
+    color: #ffffff !important;
 }
 
 .composer-card .run-btn:not(.cascade-run-btn) {
-    width: auto !important;
-    min-width: 72px !important;
-    height: 31px !important;
-    padding: 0 14px !important;
-    border-radius: 999px !important;
-    font-size: 12px !important;
-    font-weight: 700 !important;
-    gap: 5px !important;
-    letter-spacing: 0.02em !important;
+    width: 32px !important;
+    min-width: 32px !important;
+    height: 32px !important;
+    padding: 0 !important;
+    border-radius: 50% !important;
+    gap: 0 !important;
+}
+
+.composer-card .run-btn:not(.cascade-run-btn) .run-btn-label {
+    display: none !important;
+}
+
+.composer-card .run-btn:not(.cascade-run-btn) i,
+.composer-card .run-btn:not(.cascade-run-btn) svg {
+    width: 15px !important;
+    height: 15px !important;
+    stroke-width: 2.3 !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .run-btn:not(.cascade-run-btn) {
+    background: #141519 !important;
+    color: #ffffff !important;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18) !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .composer-card .run-btn:not(.cascade-run-btn):hover:not(:disabled) {
+    background: #09090b !important;
+    box-shadow: 0 6px 16px rgba(15, 23, 42, 0.24) !important;
 }
 
 html.theme-dark .composer-card .run-btn:not(.cascade-run-btn),
 html.studio-theme-dark .composer-card .run-btn:not(.cascade-run-btn) {
-    background: #f4f4f6 !important;
-    color: #0e0f12 !important;
+    background: #ffffff !important;
+    color: #111113 !important;
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34) !important;
 }
 
 html.theme-dark .composer-card .run-btn:not(.cascade-run-btn):hover:not(:disabled),
 html.studio-theme-dark .composer-card .run-btn:not(.cascade-run-btn):hover:not(:disabled) {
-    background: #ffffff !important;
-    box-shadow: 0 6px 20px rgba(255, 255, 255, 0.14) !important;
+    background: #f4f4f5 !important;
+    box-shadow: 0 6px 18px rgba(255, 255, 255, 0.16) !important;
+}
+
+.composer-card .run-btn:not(.cascade-run-btn):disabled {
+    opacity: 0.42 !important;
+    cursor: not-allowed !important;
 }
 
 .composer-card .cascade-run-btn {
-    height: 31px !important;
-    min-width: 82px !important;
-    padding: 0 11px !important;
+    height: 32px !important;
+    min-width: 72px !important;
+    padding: 0 9px !important;
     border-radius: 999px !important;
-    font-size: 11.5px !important;
-    font-weight: 600 !important;
+    font-size: 11px !important;
+    font-weight: 550 !important;
 }
 
 html.theme-dark .composer-card .cascade-run-btn,
 html.studio-theme-dark .composer-card .cascade-run-btn {
     background: rgba(255, 255, 255, 0.06) !important;
-    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
     color: #e4e4e7 !important;
 }
 
 html.theme-dark .composer-card .cascade-run-btn:hover:not(:disabled),
 html.studio-theme-dark .composer-card .cascade-run-btn:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.11) !important;
-    border-color: rgba(255, 255, 255, 0.22) !important;
+    border-color: rgba(255, 255, 255, 0.2) !important;
     color: #ffffff !important;
 }
 
@@ -893,87 +1096,25 @@ html.studio-theme-dark .composer-card .cascade-run-btn:hover:not(:disabled) {
     background: rgba(16, 185, 129, 0.12) !important;
 }
 
-/* --- 4. Project Workspace (`canvas-list.html` — LibTV Obsidian Board & Cards) --- */
+/* --- 4. Project Workspace (`canvas-list.html` — Shell Alignment, Styling Owned by canvas-list.css) --- */
 html.theme-dark .workspace,
 html.studio-theme-dark .workspace {
-    --page: #0e0f12;
-    --grid: rgba(255, 255, 255, 0.055);
-    --panel: rgba(18, 19, 23, 0.96);
-    --panel-solid: #131418;
-    --card: rgba(23, 24, 30, 0.98);
-    --card-solid: #17181e;
-    --soft: #1f2027;
-    --soft-2: #272830;
-    --line: rgba(255, 255, 255, 0.075);
-    --line-2: rgba(255, 255, 255, 0.16);
-    --text: #f3f4f6;
-    --muted: #a1a1aa;
-    --faint: #71717a;
-    --strong: #f4f4f6;
-    --strong-text: #0e0f12;
-    background: #0e0f12 !important;
+    background: #000000;
 }
 
 html.theme-dark .ws-sidebar,
 html.studio-theme-dark .ws-sidebar {
-    background: #111216 !important;
-    border-right: 1px solid rgba(255, 255, 255, 0.065) !important;
-}
-
-html.theme-dark .ws-topbar,
-html.studio-theme-dark .ws-topbar {
-    background: rgba(16, 17, 21, 0.88) !important;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.065) !important;
-}
-
-html.theme-dark .ws-card,
-html.studio-theme-dark .ws-card {
-    background: #17181e !important;
-    border: 1px solid rgba(255, 255, 255, 0.075) !important;
-    border-radius: 14px !important;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34) !important;
-}
-
-html.theme-dark .ws-card:hover,
-html.studio-theme-dark .ws-card:hover {
-    border-color: rgba(255, 255, 255, 0.2) !important;
-    background: #1c1d24 !important;
-}
-
-html.theme-dark .ws-project-row.active,
-html.studio-theme-dark .ws-project-row.active {
-    background: rgba(255, 255, 255, 0.1) !important;
-}
-
-html.theme-dark .ws-project-row.active .ws-project-name,
-html.theme-dark .ws-project-row.active .ws-project-icon,
-html.theme-dark .ws-project-row.active .ws-project-count,
-html.studio-theme-dark .ws-project-row.active .ws-project-name,
-html.studio-theme-dark .ws-project-row.active .ws-project-icon,
-html.studio-theme-dark .ws-project-row.active .ws-project-count {
-    color: #ffffff !important;
-}
-
-html.theme-dark .ws-project-row.active .ws-project-count,
-html.studio-theme-dark .ws-project-row.active .ws-project-count {
-    background: rgba(255, 255, 255, 0.12) !important;
-}
-
-html.theme-dark .ws-primary-btn,
-html.studio-theme-dark .ws-primary-btn {
-    background: #f4f4f6 !important;
-    color: #0e0f12 !important;
-    border-radius: 9px !important;
-    font-weight: 700 !important;
+    background: #0e0f12;
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 /* --- 5. Studio Inner Pages Unified LibTV Polish (`gpt-chat`, `zimage`, `enhance`, `klein`, `angle`, `online`, `asset-manager`, `api-settings`, `comfyui-settings`) --- */
 html.theme-dark,
 html.studio-theme-dark,
-html.theme-dark body:not(.shell-body),
-html.studio-theme-dark body:not(.shell-body),
-body.theme-dark,
-body.studio-theme-dark {
+html.theme-dark body:not(.shell-body):not(.ws-body),
+html.studio-theme-dark body:not(.shell-body):not(.ws-body),
+body.theme-dark:not(.ws-body),
+body.studio-theme-dark:not(.ws-body) {
     background-color: #0e0f12 !important;
     color: #f3f4f6 !important;
 }

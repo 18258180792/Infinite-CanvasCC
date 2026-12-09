@@ -12,6 +12,7 @@ data/conversations/
 data/logs/
 data/projects.json
 data/prompt_libraries.json
+data/node_clipboard.json
 data/*.db*
 
 # Local Python/runtime files
