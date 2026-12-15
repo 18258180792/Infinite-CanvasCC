@@ -240,7 +240,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.09.1"
+APP_VERSION = "2026.12.15.1"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -335,7 +335,7 @@ SHARED_FOLDERS_FILE = os.path.join(DATA_DIR, "shared_folders.json")
 GLOBAL_CONFIG_FILE = os.path.join(BASE_DIR, "global_config.json")
 CANVAS_TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 LOCAL_IMAGE_IMPORT_MAX_BYTES = int(os.getenv("LOCAL_IMAGE_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
-LOCAL_IMAGE_IMPORT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+LOCAL_IMAGE_IMPORT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
 RUNNINGHUB_THUMBNAIL_EXTS = (".jpg",)
 STORAGE_SETTINGS_FILE = os.path.join(DATA_DIR, "storage_settings.json")
 NODE_CLIPBOARD_PATH = os.path.join(DATA_DIR, "node_clipboard.json")
@@ -3195,6 +3195,9 @@ class OnlineImageRequest(BaseModel):
     aspect_ratio: str = ""
     resolution: str = ""
     quality: str = "auto"
+    output_format: str = ""
+    frame_count: Optional[int] = None
+    frame_duration_ms: Optional[int] = None
     n: int = 1
     reference_images: List[AIReference] = []
     operation: str = ""
@@ -3202,12 +3205,35 @@ class OnlineImageRequest(BaseModel):
 
 class MidjourneySubmitRequest(BaseModel):
     provider_id: str = ""
+    canvas_id: str = ""
     prompt: str = Field(default="", max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
     size: str = "1:1"
     version: str = "6.1"
     speed: str = "relax"
     reference_images: List[AIReference] = []
     mode: str = "imagine"
+    bot_type: str = ""
+    dimensions: str = "SQUARE"
+    no_prompt: str = ""
+    stylize: Optional[int] = None
+    chaos: Optional[int] = None
+    weird: Optional[int] = None
+    iw: Optional[float] = None
+    ow: Optional[int] = None
+    cw: Optional[int] = None
+    sw: Optional[int] = None
+    sv: str = ""
+    sref_code: str = ""
+    quality: str = ""
+    seed: Optional[int] = None
+    repeat: Optional[int] = None
+    raw_mode: bool = False
+    tile: bool = False
+    draft: bool = False
+    hd_mode: str = ""
+    personalization: str = ""
+    sref_images: List[AIReference] = []
+    oref_images: List[AIReference] = []
 
 class MidjourneyActionRequest(BaseModel):
     provider_id: str = ""
@@ -3226,6 +3252,11 @@ class MidjourneyModalRequest(BaseModel):
     prompt: str = Field(default="", max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
     speed: str = "relax"
     mask_image: Optional[AIReference] = None
+
+class MidjourneySplitGridRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=2000)
+    canvas_id: str = ""
+    prompt: str = ""
 
 class ImageTaskQueryRequest(BaseModel):
     provider_id: str = "comfly"
@@ -5213,7 +5244,7 @@ def looks_like_generated_image_url(value):
     parsed = urllib.parse.urlsplit(text)
     if parsed.scheme == "https" and parsed.hostname == "soonstudio.ai" and parsed.path.startswith("/api/media/"):
         return True
-    return text.startswith(("http://", "https://", "/output/", "/assets/")) and re.search(r"\.(png|jpe?g|webp|gif|bmp|tiff?)$", clean)
+    return text.startswith(("http://", "https://", "/output/", "/assets/")) and re.search(r"\.(png|jpe?g|webp|gif|svg|bmp|tiff?)$", clean)
 
 def looks_like_image_base64(value):
     text = str(value or "").strip()
@@ -5238,6 +5269,7 @@ def looks_like_image_base64(value):
         or head.startswith(b"RIFF") and head[8:12] == b"WEBP"
         or head.startswith(b"GIF87a")
         or head.startswith(b"GIF89a")
+        or _looks_like_svg_bytes(head)
     )
 
 def image_payload_from_string(value, mime_type="image/png", assume_b64=False):
@@ -8311,7 +8343,7 @@ def image_has_alpha(img: Image.Image) -> bool:
         return "transparency" in img.info
     return False
 
-STORAGE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"}
+STORAGE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".svg"}
 
 def storage_file_item(kind, root, path):
     rel = os.path.relpath(path, root).replace("\\", "/")
@@ -8487,6 +8519,10 @@ def _preview_file_response(request: Optional[Request], file_path: str, media_typ
 
 
 def build_media_preview_file(path: str, width: int, cache_dir: str = "", cache_key: str = ""):
+    if str(path or "").lower().endswith(".svg") and os.path.isfile(path):
+        return path, "image/svg+xml"
+    if _is_animated_gif_file(path) and os.path.isfile(path):
+        return path, "image/gif"
     target_dir = cache_dir or MEDIA_PREVIEW_DIR
     if cache_key:
         webp_path = os.path.join(target_dir, f"{cache_key}.webp")
@@ -8533,6 +8569,13 @@ async def media_preview(url: str, w: int = 512, request: Request = None):
         if not await asyncio.to_thread(public_canvas_image_url, url):
             raise HTTPException(status_code=404, detail="媒体文件不存在")
         remote_url = str(url or "").strip()
+
+    if path and os.path.isfile(path):
+        lower_path = path.lower()
+        if lower_path.endswith(".svg"):
+            return _preview_file_response(request, path, "image/svg+xml")
+        if lower_path.endswith(".gif") and _is_animated_gif_file(path):
+            return _preview_file_response(request, path, "image/gif")
 
     width = max(64, min(2048, int(w or 512)))
     if remote_url:
@@ -8613,6 +8656,8 @@ async def prewarm_canvas_previews(canvas_id: str, w: int = 512, sync: int = 0):
             if not p or not os.path.isfile(p) or is_video_preview_file(p):
                 continue
             if not re.search(r"\.(png|jpe?g|webp|gif|bmp|avif|tiff?)$", p, re.I):
+                continue
+            if p.lower().endswith(".gif") and _is_animated_gif_file(p):
                 continue
             if p in seen_paths:
                 continue
@@ -8705,7 +8750,90 @@ REMOTE_IMAGE_CACHE_MIME_EXTS = {
     "image/gif": ".gif",
     "image/bmp": ".bmp",
     "image/avif": ".avif",
+    "image/svg+xml": ".svg",
 }
+
+def _looks_like_svg_bytes(data: bytes) -> bool:
+    if not data:
+        return False
+    head = bytes(data[:2048]).lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if not head.startswith((b"<svg", b"<?xml", b"<!--", b"<!doctype svg")):
+        return False
+    return b"<svg" in head
+
+def _svg_dimensions_from_bytes(data: bytes):
+    if not data:
+        return 0, 0
+    text = bytes(data[:16384]).decode("utf-8", errors="ignore")
+    svg_match = re.search(r"<svg\b([^>]*)>", text, re.I | re.S)
+    if not svg_match:
+        return 0, 0
+    attrs = svg_match.group(1)
+    vb_match = re.search(r'\bviewBox\s*=\s*["\']([^"\']+)["\']', attrs, re.I)
+    if vb_match:
+        nums = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)", vb_match.group(1))
+        if len(nums) >= 4:
+            try:
+                w = int(round(float(nums[2])))
+                h = int(round(float(nums[3])))
+                if w > 0 and h > 0:
+                    return w, h
+            except ValueError:
+                pass
+    def _parse_dim(attr_name: str) -> int:
+        m = re.search(rf'\b{attr_name}\s*=\s*["\']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*["\']', attrs, re.I)
+        if not m:
+            return 0
+        try:
+            v = int(round(float(m.group(1))))
+            return v if v > 0 else 0
+        except ValueError:
+            return 0
+    w = _parse_dim("width")
+    h = _parse_dim("height")
+    if w > 0 and h > 0:
+        return w, h
+    return 0, 0
+
+def _sniff_image_ext_from_bytes(data: bytes) -> str:
+    if not data:
+        return ""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if _looks_like_svg_bytes(data):
+        return ".svg"
+    return ""
+
+def _is_valid_image_file(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    if path.lower().endswith(".svg"):
+        try:
+            with open(path, "rb") as f:
+                return _looks_like_svg_bytes(f.read(4096))
+        except OSError:
+            return False
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        return True
+    except Exception:
+        return False
+
+def _is_animated_gif_file(path: str) -> bool:
+    if not path or not path.lower().endswith(".gif") or not os.path.isfile(path):
+        return False
+    try:
+        with Image.open(path) as img:
+            return bool(getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1)
+    except Exception:
+        return False
 REMOTE_IMAGE_CACHE_EXTS = tuple(REMOTE_IMAGE_CACHE_MIME_EXTS.values())
 REMOTE_IMAGE_CACHE_MAX_BYTES = 1024 * 1024 * 1024
 REMOTE_INLINE_IMAGE_TIMEOUT = (5, 15)
@@ -8759,10 +8887,7 @@ def cache_remote_inline_image(url: str, response, headers: dict, timeout=REMOTE_
     """Read an inline image fully before responding so body timeouts can be retried safely."""
     cache_root, key, cached_path = remote_image_cache_location(url)
     if cached_path and verify_image:
-        try:
-            with Image.open(cached_path) as image:
-                image.verify()
-        except Exception:
+        if not _is_valid_image_file(cached_path):
             os.remove(cached_path)
             cached_path = ""
     if cached_path:
@@ -8818,11 +8943,8 @@ def cache_remote_inline_image(url: str, response, headers: dict, timeout=REMOTE_
             if content_length.isdigit() and content_encoding in ("", "identity") and total != int(content_length):
                 raise requests.RequestException("上游图片下载不完整")
             if verify_image:
-                try:
-                    with Image.open(temp_path) as image:
-                        image.verify()
-                except Exception as exc:
-                    raise requests.RequestException("上游返回的文件不是完整图片") from exc
+                if not _is_valid_image_file(temp_path):
+                    raise requests.RequestException("上游返回的文件不是完整图片")
             remaining_budget()
             os.replace(temp_path, cached_path)
             prune_remote_image_cache(cache_root, cached_path)
@@ -8873,12 +8995,9 @@ def persist_remote_generated_image(url: str):
     with _remote_url_download_lock(url):
         _root, _key, cached_path = remote_image_cache_location(url)
         if cached_path:
-            try:
-                with Image.open(cached_path) as image:
-                    image.verify()
+            if _is_valid_image_file(cached_path):
                 return cached_path
-            except Exception:
-                os.remove(cached_path)
+            os.remove(cached_path)
         headers = {"User-Agent": "ComfyUI-API-Modelscope/1.0", "Accept-Encoding": "identity"}
         response = requests_get_with_transient_retries(
             url, stream=True, timeout=REMOTE_INLINE_IMAGE_TIMEOUT,
@@ -8910,12 +9029,9 @@ def persist_public_canvas_image(url: str):
     with _remote_url_download_lock(url):
         _root, _key, cached_path = remote_image_cache_location(url)
         if cached_path:
-            try:
-                with Image.open(cached_path) as image:
-                    image.verify()
+            if _is_valid_image_file(cached_path):
                 return cached_path
-            except Exception:
-                os.remove(cached_path)
+            os.remove(cached_path)
         headers = {"User-Agent": "Infinite-Canvas/1.0", "Accept-Encoding": "identity"}
         response = public_canvas_image_get(url, stream=True, timeout=REMOTE_INLINE_IMAGE_TIMEOUT, headers=headers)
         result = cache_remote_inline_image(
@@ -11610,15 +11726,22 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
     filename = f"{filename_stem}.png"
     path = output_path_for(filename, category)
     if image_data["type"] == "b64":
+        raw_bytes = base64.b64decode(image_data["value"])
         mime_type = str(image_data.get("mime_type") or "").lower()
-        if "jpeg" in mime_type or "jpg" in mime_type:
-            filename = f"{filename_stem}.jpg"
-            path = output_path_for(filename, category)
+        if "svg" in mime_type:
+            ext = ".svg"
+        elif "gif" in mime_type:
+            ext = ".gif"
+        elif "jpeg" in mime_type or "jpg" in mime_type:
+            ext = ".jpg"
         elif "webp" in mime_type:
-            filename = f"{filename_stem}.webp"
-            path = output_path_for(filename, category)
+            ext = ".webp"
+        else:
+            ext = _sniff_image_ext_from_bytes(raw_bytes) or ".png"
+        filename = f"{filename_stem}{ext}"
+        path = output_path_for(filename, category)
         with open(path, "wb") as f:
-            f.write(base64.b64decode(image_data["value"]))
+            f.write(raw_bytes)
         return output_url_for(filename, category)
     value = image_data["value"]
     if value.startswith("/output/") or value.startswith("/assets/"):
@@ -11644,12 +11767,8 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
     try:
         _cache_root, _cache_key, cached_path = remote_image_cache_location(value)
         if cached_path:
-            try:
-                with Image.open(cached_path) as cached_image:
-                    cached_image.verify()
+            if _is_valid_image_file(cached_path):
                 return await asyncio.to_thread(copy_cached_image, cached_path)
-            except Exception:
-                pass
 
         timeout = httpx.Timeout(connect=8.0, read=22.0, write=10.0, pool=8.0)
         prefer_proxy = provider_trust_env()
@@ -11688,7 +11807,7 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
         extension = REMOTE_IMAGE_CACHE_MIME_EXTS.get(content_type)
         if not extension:
             remote_extension = os.path.splitext(urllib.parse.urlsplit(value).path)[1].lower()
-            extension = remote_extension if remote_extension in REMOTE_IMAGE_CACHE_EXTS else ".png"
+            extension = remote_extension if remote_extension in REMOTE_IMAGE_CACHE_EXTS else (_sniff_image_ext_from_bytes(response.content) or ".png")
         filename = f"{filename_stem}{extension}"
         path = output_path_for(filename, category)
 
@@ -11736,18 +11855,32 @@ def image_output_meta(url, source_item=None):
                 meta[key] = value
     path = output_file_from_url(url)
     if path and os.path.exists(path):
-        try:
-            with Image.open(path) as img:
-                width, height = img.size
-            if width > 0 and height > 0:
-                meta.update({
-                    "natural_w": width,
-                    "natural_h": height,
-                    "width": width,
-                    "height": height,
-                })
-        except Exception:
-            pass
+        if path.lower().endswith(".svg"):
+            try:
+                with open(path, "rb") as svg_f:
+                    width, height = _svg_dimensions_from_bytes(svg_f.read(16384))
+                if width > 0 and height > 0:
+                    meta.update({
+                        "natural_w": width,
+                        "natural_h": height,
+                        "width": width,
+                        "height": height,
+                    })
+            except Exception:
+                pass
+        else:
+            try:
+                with Image.open(path) as img:
+                    width, height = img.size
+                if width > 0 and height > 0:
+                    meta.update({
+                        "natural_w": width,
+                        "natural_h": height,
+                        "width": width,
+                        "height": height,
+                    })
+            except Exception:
+                pass
     return meta
 
 CANVAS_INLINE_IMAGE_MAX_BYTES = 50 * 1024 * 1024
@@ -11796,16 +11929,22 @@ def save_canvas_inline_image_to_output(data_url: str):
         raise ValueError("图片内容为空")
     if len(content) > CANVAS_INLINE_IMAGE_MAX_BYTES:
         raise ValueError("单张内嵌图片超过 50MB")
-    try:
-        with Image.open(BytesIO(content)) as image:
-            width, height = image.size
-            image_format = str(image.format or "").upper()
-            image.verify()
-    except Exception as exc:
-        raise ValueError("内嵌图片格式无效或已损坏") from exc
-    extension = CANVAS_IMAGE_FORMAT_EXTS.get(image_format)
-    if not extension:
-        raise ValueError(f"不支持的内嵌图片格式：{image_format or 'unknown'}")
+    if header.lower().startswith("data:image/svg+xml") or _looks_like_svg_bytes(content):
+        if not _looks_like_svg_bytes(content):
+            raise ValueError("内嵌图片格式无效或已损坏")
+        width, height = _svg_dimensions_from_bytes(content)
+        extension = ".svg"
+    else:
+        try:
+            with Image.open(BytesIO(content)) as image:
+                width, height = image.size
+                image_format = str(image.format or "").upper()
+                image.verify()
+        except Exception as exc:
+            raise ValueError("内嵌图片格式无效或已损坏") from exc
+        extension = CANVAS_IMAGE_FORMAT_EXTS.get(image_format)
+        if not extension:
+            raise ValueError(f"不支持的内嵌图片格式：{image_format or 'unknown'}")
 
     digest = hashlib.sha256(content).hexdigest()
     try:
@@ -11837,9 +11976,16 @@ def copy_remote_canvas_image_to_output(url: str, cached_path: str):
     extension = os.path.splitext(cached_path)[1].lower()
     if extension not in REMOTE_IMAGE_CACHE_EXTS:
         raise ValueError("远程缓存不是受支持的图片格式")
-    with Image.open(cached_path) as image:
-        width, height = image.size
-        image.verify()
+    if extension == ".svg":
+        with open(cached_path, "rb") as svg_f:
+            svg_bytes = svg_f.read(16384)
+        if not _looks_like_svg_bytes(svg_bytes):
+            raise ValueError("远程缓存不是有效的 SVG 图片")
+        width, height = _svg_dimensions_from_bytes(svg_bytes)
+    else:
+        with Image.open(cached_path) as image:
+            width, height = image.size
+            image.verify()
     digest = hashlib.sha256(url.encode("utf-8", "ignore")).hexdigest()
     filename = f"canvas_remote_{digest[:32]}{extension}"
     path = output_path_for(filename, "output")
@@ -11868,6 +12014,16 @@ async def localize_canvas_image_url(url: str):
             if local_path:
                 value = urllib.parse.unquote(parsed.path or "")
     if local_path:
+        if local_path.lower().endswith(".svg"):
+            try:
+                with open(local_path, "rb") as svg_f:
+                    svg_bytes = svg_f.read(16384)
+                if not _looks_like_svg_bytes(svg_bytes):
+                    raise ValueError("本地图片不可读取")
+                width, height = _svg_dimensions_from_bytes(svg_bytes)
+                return value, width, height
+            except Exception:
+                raise ValueError("本地图片不可读取")
         try:
             with Image.open(local_path) as image:
                 return value, image.width, image.height
@@ -11904,10 +12060,10 @@ def normalize_canvas_image_references(canvas):
         is_remote_image = (
             key == "url" and text.startswith(("http://", "https://"))
             and not (isinstance(parent, dict) and str(parent.get("kind") or parent.get("type") or "").lower() in {"video", "audio", "file", "text"})
-            and bool(re.search(r"\.(?:png|jpe?g|webp|gif|bmp|avif|tiff?)(?:[?#]|$)", text, re.I))
+            and bool(re.search(r"\.(?:png|jpe?g|webp|gif|svg|bmp|avif|tiff?)(?:[?#]|$)", text, re.I))
         )
         is_local_image = key == "url" and text.startswith(("/assets/", "/output/", "/api/storage-files/")) and bool(
-            re.search(r"\.(?:png|jpe?g|webp|gif|bmp|avif|tiff?)(?:[?#]|$)", text, re.I)
+            re.search(r"\.(?:png|jpe?g|webp|gif|svg|bmp|avif|tiff?)(?:[?#]|$)", text, re.I)
         )
         if not (is_inline or is_remote_image or is_local_image):
             return value
@@ -11934,7 +12090,7 @@ def normalize_canvas_image_references(canvas):
     walk(canvas)
     return replacements, failures, preview_paths
 
-async def save_remote_video_to_output(url, prefix="video_", category="output"):
+async def save_remote_video_to_output(url, prefix="video_", category="output", extra_headers=None):
     if not url:
         return ""
     if url.startswith("/output/") or url.startswith("/assets/"):
@@ -11953,6 +12109,10 @@ async def save_remote_video_to_output(url, prefix="video_", category="output"):
             "User-Agent": "ComfyUI-API-Modelscope/1.0",
             "Accept": "video/*,application/octet-stream,*/*;q=0.8",
         }
+        if isinstance(extra_headers, dict):
+            for hk, hv in extra_headers.items():
+                if hv:
+                    headers[hk] = hv
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
             response = await client.get(url)
             response.raise_for_status()
@@ -13941,11 +14101,70 @@ def _snap_ratio_to_allowed(size="", aspect_ratio="", allowed=(), allow_auto=True
     return "1:1"
 
 def grsai_aspect_ratio(size="", aspect_ratio="", model=""):
-    allowed = GRSAI_NANO_BANANA_2_ASPECT_RATIOS if "nano-banana-2" in str(model or "").strip().lower() else GRSAI_BASE_ASPECT_RATIOS
+    model_lower = str(model or "").strip().lower()
+    allowed = GRSAI_NANO_BANANA_2_ASPECT_RATIOS if ("nano-banana-2" in model_lower or "nano-banana-3" in model_lower) else GRSAI_BASE_ASPECT_RATIOS
     return _snap_ratio_to_allowed(size, aspect_ratio, allowed, allow_auto=True)
 
 def soonstudio_gpt_image_26_ratio(size="", aspect_ratio=""):
     return _snap_ratio_to_allowed(size, aspect_ratio, SOONSTUDIO_GPT_IMAGE_26_RATIOS, allow_auto=True)
+
+def soonstudio_nano_banana_3_image_size(resolution="", size=""):
+    req = str(resolution or "").strip().lower()
+    if req in {"1k", "2k", "4k", "8k"}:
+        return req.upper()
+    w, h = parse_size_pair(size)
+    edge = max(w or 0, h or 0)
+    if edge >= 5600:
+        return "8K"
+    if edge >= 2800:
+        return "4K"
+    if edge >= 1600:
+        return "2K"
+    return "1K"
+
+def supported_image_output_formats(provider, model=""):
+    ml = str(model or "").strip().lower()
+    if is_grsai_provider(provider) or effective_image_request_mode(provider, model) == "grsai":
+        if ml == "gpt-image-2.6":
+            return ("png", "gif", "svg")
+        if ml in {"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}:
+            return ("png", "gif")
+        return ()
+    if is_soonstudio_provider(provider):
+        if ml in {"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"}:
+            return ("png", "jpeg", "webp", "gif", "svg")
+        if ml == "gpt-image-2.6":
+            return ("png", "jpeg", "webp", "gif")
+        if "nano-banana-3" in ml:
+            return ("png", "jpeg", "webp", "svg")
+        return ()
+    return ()
+
+def normalize_image_output_format(provider, model="", output_format=""):
+    fmt = str(output_format or "").strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    allowed = supported_image_output_formats(provider, model)
+    return fmt if fmt and fmt in allowed else ""
+
+def normalize_soonstudio_gif_params(model="", frame_count=None, frame_duration_ms=None):
+    ml = str(model or "").strip().lower()
+    max_frames = 64 if ml == "gpt-image-2.6" else 16
+    norm_count = None
+    if frame_count is not None and str(frame_count).strip() != "":
+        try:
+            norm_count = max(2, min(max_frames, int(frame_count)))
+        except (TypeError, ValueError):
+            norm_count = None
+    norm_duration = None
+    if frame_duration_ms is not None and str(frame_duration_ms).strip() != "":
+        try:
+            raw_duration = float(frame_duration_ms)
+            rounded = int(round(raw_duration / 10.0) * 10)
+            norm_duration = max(20, min(2000, rounded))
+        except (TypeError, ValueError):
+            norm_duration = None
+    return norm_count, norm_duration
 
 def grsai_result_url(provider):
     return provider_endpoint_url(provider, "image_result_endpoint", "/v1/api/result")
@@ -13962,7 +14181,7 @@ def _grsai_error_payload(response):
         return data
     return None
 
-async def generate_grsai_provider_image(prompt, size, model, reference_images=None, provider=None, aspect_ratio="", resolution="", quality=""):
+async def generate_grsai_provider_image(prompt, size, model, reference_images=None, provider=None, aspect_ratio="", resolution="", quality="", output_format=""):
     """Use Grsai's native /v1/api/generate contract."""
     provider = provider or {}
     base_url = (provider.get("base_url") or "").rstrip("/")
@@ -13995,6 +14214,9 @@ async def generate_grsai_provider_image(prompt, size, model, reference_images=No
                 body["quality"] = q
         else:
             body["aspectRatio"] = grsai_aspect_ratio(size, aspect_ratio, model_value)
+        norm_output_format = normalize_image_output_format(provider, model_value, output_format)
+        if norm_output_format:
+            body["outputFormat"] = norm_output_format
     else:
         body["aspectRatio"] = grsai_aspect_ratio(size, aspect_ratio, model_value)
         body["imageSize"] = grsai_image_size(resolution, model_value, size)
@@ -14161,7 +14383,7 @@ async def generate_chat_completions_provider_image(prompt, size, model, referenc
             detail=f"对话生图接口未返回可识别的图片链接或 Base64{f'：{preview}' if preview else ''}",
         )
 
-async def generate_ai_image(prompt, size, quality, model, reference_images=None, provider_id="comfly", aspect_ratio="", resolution=""):
+async def generate_ai_image(prompt, size, quality, model, reference_images=None, provider_id="comfly", aspect_ratio="", resolution="", output_format="", frame_count=None, frame_duration_ms=None):
     provider = get_api_provider(provider_id)
     if is_tudou_provider(provider):
         model = tudou_image_model_for_request(model)
@@ -14179,7 +14401,10 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
     # provider protocol (for example, a stale Volcengine/Ark selection).
     image_request_mode = effective_image_request_mode(provider, model)
     if image_request_mode == "grsai":
-        return await generate_grsai_provider_image(prompt, size, model, reference_images, provider, aspect_ratio, resolution, quality=quality)
+        return await generate_grsai_provider_image(
+            prompt, size, model, reference_images, provider, aspect_ratio, resolution,
+            quality=quality, output_format=output_format,
+        )
     if effective_protocol(provider, model) == "gemini" and not apimart_gemini_uses_generations(provider, model):
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, aspect_ratio, resolution)
     if is_volcengine_provider(provider):
@@ -14226,13 +14451,32 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
     edit_url = provider_endpoint_url(provider, "image_edit_endpoint", "/v1/images/edits")
     is_soonstudio = is_soonstudio_provider(provider)
     model_lower = str(model or "").strip().lower()
+    if is_soonstudio and model_lower == "midjourney":
+        return await generate_soonstudio_midjourney_image(
+            prompt, size, reference_images, provider, aspect_ratio=aspect_ratio
+        )
     is_soonstudio_seedream = is_soonstudio and ("seedream" in model_lower)
     is_soonstudio_gpt26_ratio = is_soonstudio and model_lower == "gpt-image-2.6"
+    is_soonstudio_nano_banana_3 = is_soonstudio and ("nano-banana-3" in model_lower)
+    norm_output_format = normalize_image_output_format(provider, model, output_format) if is_soonstudio else ""
+    norm_frame_count, norm_frame_duration_ms = (
+        normalize_soonstudio_gif_params(model, frame_count, frame_duration_ms)
+        if (is_soonstudio and norm_output_format == "gif")
+        else (None, None)
+    )
     comfly_async = is_comfly_seedream_async_provider(provider, model)
     if is_soonstudio_seedream and mask_refs:
         raise HTTPException(status_code=400, detail="SoonStudio Seedream 的 JSON 接口未声明蒙版支持，已停止提交，避免忽略局部编辑范围。")
     if is_soonstudio_seedream and len(image_refs) > 10:
         raise HTTPException(status_code=400, detail="SoonStudio Seedream 最多支持 10 张参考图，请减少后重试。")
+    soon_nb3_ratio = ""
+    soon_nb3_image_size = ""
+    if is_soonstudio_nano_banana_3:
+        if len(image_refs) > 14:
+            raise HTTPException(status_code=400, detail="SoonStudio gemini-nano-banana-3 最多支持 14 张参考图，请减少后重试。")
+        quality = ""
+        soon_nb3_ratio = _snap_ratio_to_allowed(size, aspect_ratio, GRSAI_NANO_BANANA_2_ASPECT_RATIOS, allow_auto=False)
+        soon_nb3_image_size = soonstudio_nano_banana_3_image_size(resolution, size)
     if is_soonstudio_gpt26_ratio:
         if mask_refs:
             raise HTTPException(status_code=400, detail="SoonStudio gpt-image-2.6 不支持蒙版局部编辑，请改用 gpt-image-2.6-sunburst 或去除蒙版后重试。")
@@ -14253,6 +14497,20 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
             data = {"model": model, "prompt": prompt, "size": size}
             if quality:
                 data["quality"] = quality
+            if is_soonstudio_nano_banana_3:
+                data["n"] = "1"
+                data["aspect_ratio"] = soon_nb3_ratio
+                data["image_size"] = soon_nb3_image_size
+                data["response_format"] = "url"
+            if is_soonstudio and norm_output_format:
+                data["output_format"] = norm_output_format
+                if norm_output_format == "svg":
+                    data["n"] = "1"
+                elif norm_output_format == "gif":
+                    if norm_frame_count is not None:
+                        data["frame_count"] = str(norm_frame_count)
+                    if norm_frame_duration_ms is not None:
+                        data["frame_duration_ms"] = str(norm_frame_duration_ms)
             return await post_with_safe_proxy_fallback(
                 client,
                 edit_url,
@@ -14332,6 +14590,13 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 "size": size,
                 "n": 1,
             }
+            if norm_output_format:
+                body["output_format"] = norm_output_format
+                if norm_output_format == "gif":
+                    if norm_frame_count is not None:
+                        body["frame_count"] = norm_frame_count
+                    if norm_frame_duration_ms is not None:
+                        body["frame_duration_ms"] = norm_frame_duration_ms
             if image_refs:
                 def _encode_gpt26_refs(ms: int):
                     return [soonstudio_seedream_reference_url(ref, max_size=ms) for ref in image_refs]
@@ -14495,12 +14760,42 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 headers=api_headers(provider=provider, model=model),
                 json=body,
             )
+        elif is_soonstudio_nano_banana_3 and not image_refs and not mask_refs:
+            body = {
+                "model": model,
+                "prompt": prompt,
+                "n": 1,
+                "size": size,
+                "aspect_ratio": soon_nb3_ratio,
+                "image_size": soon_nb3_image_size,
+                "response_format": "url",
+            }
+            if norm_output_format:
+                body["output_format"] = norm_output_format
+            response = await post_with_safe_proxy_fallback(
+                client,
+                gen_url,
+                provider=provider,
+                timeout=request_timeout,
+                params={"async": "true"},
+                headers=api_headers(provider=provider, model=model),
+                json=body,
+            )
         elif is_gpt_family and not image_refs and not mask_refs:
             body = {"model": model, "prompt": prompt}
             if size:
                 body["size"] = size
             if quality:
                 body["quality"] = quality
+            if is_soonstudio and norm_output_format:
+                body["output_format"] = norm_output_format
+                if norm_output_format == "svg":
+                    body["n"] = 1
+                elif norm_output_format == "gif":
+                    if norm_frame_count is not None:
+                        body["frame_count"] = norm_frame_count
+                    if norm_frame_duration_ms is not None:
+                        body["frame_duration_ms"] = norm_frame_duration_ms
             response = await post_with_safe_proxy_fallback(
                 client,
                 gen_url,
@@ -14538,7 +14833,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         return compact_multipart_image_bytes(fname, fbytes, fmime, is_mask=is_mask, force_square_png=is_dalle2 and not is_mask)
                     return fname, fbytes, fmime
 
-                ref_limit = 1 if is_dalle2 else ONLINE_IMAGE_REFERENCE_MAX
+                ref_limit = 1 if is_dalle2 else (14 if is_soonstudio_nano_banana_3 else ONLINE_IMAGE_REFERENCE_MAX)
                 for ref in image_refs[:ref_limit]:
                     ref_url = str(ref.get("url") or "").strip()
                     if ref_url.startswith("data:"):
@@ -14591,6 +14886,11 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         status_code=502,
                         detail="SoonStudio 图片编辑连接中断，任务是否已受理无法确认；请先检查上游任务记录，避免直接重复提交。",
                     ) from edit_failed_exc
+                if is_soonstudio_nano_banana_3:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"SoonStudio gemini-nano-banana-3 编辑接口 /images/edits 调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重试，避免上游可能已扣费后再次请求。"
+                    )
                 if is_gpt_family:
                     model_label = "GPT-Image-2" if is_gpt2 else "GPT-Image-1"
                     raise HTTPException(
@@ -17832,6 +18132,12 @@ async def build_online_image_result(payload: OnlineImageRequest):
         if not image_refs:
             raise HTTPException(status_code=400, detail="请先选择要放大的图片")
         count = 1
+    norm_output_format = normalize_image_output_format(provider, model, payload.output_format)
+    norm_frame_count, norm_frame_duration_ms = (
+        normalize_soonstudio_gif_params(model, payload.frame_count, payload.frame_duration_ms)
+        if (is_soonstudio_provider(provider) and norm_output_format == "gif")
+        else (None, None)
+    )
     async def generate_one(request_index):
         if operation == "upscale":
             image_data, raw_item = await generate_jimeng_upscale_image(image_refs, payload.resolution_type)
@@ -17839,6 +18145,9 @@ async def build_online_image_result(payload: OnlineImageRequest):
             image_data, raw_item = await generate_ai_image(
                 payload.prompt, request_size, payload.quality, model, image_refs, provider["id"],
                 payload.aspect_ratio, payload.resolution,
+                output_format=norm_output_format,
+                frame_count=norm_frame_count,
+                frame_duration_ms=norm_frame_duration_ms,
             )
         try:
             image_items = extract_images(raw_item) if isinstance(raw_item, dict) else [image_data]
@@ -17854,9 +18163,15 @@ async def build_online_image_result(payload: OnlineImageRequest):
                 local_urls.append(local_url)
                 meta = image_output_meta(local_url, item)
                 extension = os.path.splitext(urllib.parse.urlparse(local_url).path)[1].lower()
-                if extension not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"):
+                if extension not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"):
                     mime_type = str(item.get("mime_type") or "").lower()
-                    extension = ".jpg" if "jpeg" in mime_type else ".webp" if "webp" in mime_type else ".png"
+                    extension = (
+                        ".svg" if "svg" in mime_type
+                        else ".gif" if "gif" in mime_type
+                        else ".jpg" if ("jpeg" in mime_type or "jpg" in mime_type)
+                        else ".webp" if "webp" in mime_type
+                        else ".png"
+                    )
                 meta["name"] = name_stem + extension
                 local_items.append(meta)
         return local_urls, local_items, raw_item
@@ -17896,6 +18211,13 @@ async def build_online_image_result(payload: OnlineImageRequest):
         provider_name = provider.get("name") or provider["id"]
         raw_text = json.dumps(raw, ensure_ascii=False)[:800] if isinstance(raw, (dict, list)) else str(raw)[:800]
         raise HTTPException(status_code=502, detail=f"{provider_name} 没有返回图片：{raw_text}")
+    result_params = {"provider_id": provider["id"], "model": model, "size": request_size, "requested_size": payload.size, "quality": payload.quality, "n": count, "reference_images": sanitize_history_value(refs)}
+    if norm_output_format:
+        result_params["output_format"] = norm_output_format
+        if norm_frame_count is not None:
+            result_params["frame_count"] = norm_frame_count
+        if norm_frame_duration_ms is not None:
+            result_params["frame_duration_ms"] = norm_frame_duration_ms
     result = {
         "prompt": payload.prompt,
         "project_name": project_name,
@@ -17909,7 +18231,7 @@ async def build_online_image_result(payload: OnlineImageRequest):
         "provider_name": provider.get("name") or provider["id"],
         "task_id": extract_task_id(raw) if isinstance(raw, dict) else None,
         "request_id": raw.get("id") if isinstance(raw, dict) else None,
-        "params": {"provider_id": provider["id"], "model": model, "size": request_size, "requested_size": payload.size, "quality": payload.quality, "n": count, "reference_images": sanitize_history_value(refs)},
+        "params": result_params,
         "raw_usage": raw.get("usage") if isinstance(raw, dict) else None,
     }
     save_to_history(result)
@@ -17939,6 +18261,462 @@ MIDJOURNEY_ACTION_PATHS = {
     "remix_subtle": "/v1/midjourney/generations/remix-subtle",
     "remix_strong": "/v1/midjourney/generations/remix-strong",
 }
+
+def midjourney_provider(provider_id: str = ""):
+    pid = str(provider_id or "").strip()
+    if pid:
+        provider = get_api_provider_exact(pid)
+        if not (is_soonstudio_provider(provider) or is_apimart_provider(provider)):
+            raise HTTPException(status_code=400, detail="Midjourney 节点仅支持 SoonStudio 或 APIMart 平台。")
+        api_headers(provider=provider, model="Midjourney" if is_soonstudio_provider(provider) else "")
+        return provider
+    providers = load_api_providers()
+    enabled = [p for p in providers if p.get("enabled") is not False]
+    soon_with_mj = next(
+        (p for p in enabled if is_soonstudio_provider(p) and any(str(m or "").strip().lower() == "midjourney" for m in (p.get("image_models") or []))),
+        None,
+    )
+    candidate = soon_with_mj or next((p for p in enabled if is_soonstudio_provider(p)), None) or next((p for p in enabled if is_apimart_provider(p)), None)
+    if not candidate:
+        raise HTTPException(status_code=400, detail="未找到可用的 SoonStudio 或 APIMart 平台，请先在 API 平台管理中启用并配置 API Key。")
+    api_headers(provider=candidate, model="Midjourney" if is_soonstudio_provider(candidate) else "")
+    return candidate
+
+def soonstudio_midjourney_root(provider, speed="fast"):
+    base_url = str((provider or {}).get("base_url") or "https://api.soonstudio.ai").strip()
+    parsed = urllib.parse.urlsplit(base_url)
+    origin = f"{parsed.scheme or 'https'}://{parsed.netloc}" if parsed.netloc else "https://api.soonstudio.ai"
+    sp = str(speed or "fast").strip().lower()
+    if sp == "relax":
+        return f"{origin}/mj-relax/mj"
+    if sp == "turbo":
+        return f"{origin}/mj-turbo/mj"
+    return f"{origin}/mj"
+
+def soonstudio_midjourney_headers(provider):
+    headers = api_headers(provider=provider, model="Midjourney")
+    headers.setdefault("x-studio-channel-group", "default")
+    return headers
+
+def midjourney_effective_speed(speed="fast", version=""):
+    sp = str(speed or "fast").strip().lower()
+    if sp not in MIDJOURNEY_SPEEDS:
+        sp = "fast"
+    ver_clean = re.sub(r"\s+", "", str(version or "").strip().lower())
+    if (ver_clean.startswith(("v8", "8")) or "v8." in ver_clean) and sp == "turbo":
+        return "fast"
+    return sp
+
+def midjourney_version_and_bot(version="7", bot_type=""):
+    raw_v = str(version or "7").strip().lower()
+    explicit_bot = str(bot_type or "").strip().upper()
+    if raw_v.startswith("niji"):
+        num = re.sub(r"^niji\s*", "", raw_v).strip() or "7"
+        return f"--niji {num}", explicit_bot or "NIJI_JOURNEY"
+    num = re.sub(r"^v\s*", "", raw_v).strip() or "7"
+    if explicit_bot == "NIJI_JOURNEY":
+        return f"--niji {num}", "NIJI_JOURNEY"
+    return f"--v {num}", explicit_bot or "MID_JOURNEY"
+
+def _mj_prompt_has_flag(prompt_text: str, *flags: str) -> bool:
+    for fl in flags:
+        if re.search(rf"(?:^|\s){re.escape(fl)}(?:\s|$)", prompt_text, re.I):
+            return True
+    return False
+
+def build_midjourney_prompt(
+    prompt: str = "",
+    size: str = "1:1",
+    version: str = "7",
+    speed: str = "fast",
+    *,
+    bot_type: str = "",
+    no_prompt: str = "",
+    stylize: Optional[int] = None,
+    chaos: Optional[int] = None,
+    weird: Optional[int] = None,
+    iw: Optional[float] = None,
+    ow: Optional[int] = None,
+    cw: Optional[int] = None,
+    sw: Optional[int] = None,
+    sv: str = "",
+    sref_code: str = "",
+    sref_urls: Optional[List[str]] = None,
+    oref_urls: Optional[List[str]] = None,
+    has_image_prompts: bool = False,
+    quality: str = "",
+    seed: Optional[int] = None,
+    repeat: Optional[int] = None,
+    raw_mode: bool = False,
+    tile: bool = False,
+    draft: bool = False,
+    hd_mode: str = "",
+    personalization: str = "",
+    mode: str = "imagine",
+):
+    eff_speed = midjourney_effective_speed(speed, version)
+    ver_flag, resolved_bot = midjourney_version_and_bot(version, bot_type)
+    base = str(prompt or "").strip()
+    if mode == "shorten":
+        parts = [base] if base else []
+        if not _mj_prompt_has_flag(base, "--fast", "--relax", "--turbo"):
+            parts.append(f"--{eff_speed}")
+        return " ".join(parts).strip(), resolved_bot
+
+    parts = [base] if base else []
+    ver_num = re.sub(r"^(?:--v|--niji)\s*", "", ver_flag).strip()
+    is_v7_or_newer = False
+    try:
+        is_v7_or_newer = float(ver_num) >= 7.0
+    except ValueError:
+        is_v7_or_newer = False
+    is_v8_or_newer = False
+    try:
+        is_v8_or_newer = float(ver_num) >= 8.0 and not ver_flag.startswith("--niji")
+    except ValueError:
+        is_v8_or_newer = False
+
+    if str(no_prompt or "").strip() and not _mj_prompt_has_flag(base, "--no"):
+        parts.append(f"--no {str(no_prompt).strip()}")
+
+    clean_oref = [str(u).strip() for u in (oref_urls or []) if str(u).strip()]
+    if clean_oref and not _mj_prompt_has_flag(base, "--oref", "--cref"):
+        if is_v7_or_newer and not ver_flag.startswith("--niji"):
+            parts.append(f"--oref {' '.join(clean_oref)}")
+            if ow is not None and not _mj_prompt_has_flag(base, "--ow"):
+                parts.append(f"--ow {max(1, min(1000, int(ow)))}")
+        else:
+            parts.append(f"--cref {' '.join(clean_oref)}")
+            if cw is not None and not _mj_prompt_has_flag(base, "--cw"):
+                parts.append(f"--cw {max(0, min(100, int(cw)))}")
+
+    sref_tokens = [str(u).strip() for u in (sref_urls or []) if str(u).strip()]
+    code_str = str(sref_code or "").strip()
+    if code_str:
+        sref_tokens.extend(tok for tok in re.split(r"[\s,]+", code_str) if tok)
+    if sref_tokens and not _mj_prompt_has_flag(base, "--sref"):
+        parts.append(f"--sref {' '.join(sref_tokens)}")
+        if sw is not None and not _mj_prompt_has_flag(base, "--sw"):
+            parts.append(f"--sw {max(0, min(1000, int(sw)))}")
+        sv_clean = str(sv or "").strip().lower()
+        if sv_clean and sv_clean != "off" and not _mj_prompt_has_flag(base, "--sv"):
+            parts.append(f"--sv {sv_clean}")
+
+    ar = str(size or "").strip()
+    if mode != "edits" and ar and re.fullmatch(r"\d{1,3}:\d{1,3}", ar) and not _mj_prompt_has_flag(base, "--ar", "--aspect"):
+        parts.append(f"--ar {ar}")
+
+    if mode != "edits" and not _mj_prompt_has_flag(base, "--v", "--version", "--niji"):
+        parts.append(ver_flag)
+
+    if stylize is not None and int(stylize) != 100 and not _mj_prompt_has_flag(base, "--s", "--stylize"):
+        parts.append(f"--stylize {max(0, min(1000, int(stylize)))}")
+    if chaos is not None and int(chaos) > 0 and not _mj_prompt_has_flag(base, "--c", "--chaos"):
+        parts.append(f"--chaos {max(0, min(100, int(chaos)))}")
+    if weird is not None and int(weird) > 0 and not _mj_prompt_has_flag(base, "--w", "--weird"):
+        parts.append(f"--weird {max(0, min(3000, int(weird)))}")
+
+    if has_image_prompts and iw is not None and not _mj_prompt_has_flag(base, "--iw"):
+        iw_val = max(0.0, min(3.0, float(iw)))
+        parts.append(f"--iw {iw_val:g}")
+
+    q_clean = str(quality or "").strip()
+    if q_clean and q_clean != "1" and not _mj_prompt_has_flag(base, "--q", "--quality"):
+        parts.append(f"--q {q_clean}")
+
+    if raw_mode and not _mj_prompt_has_flag(base, "--raw", "--style"):
+        parts.append("--raw")
+    if tile and not _mj_prompt_has_flag(base, "--tile"):
+        parts.append("--tile")
+    if draft and is_v7_or_newer and not _mj_prompt_has_flag(base, "--draft"):
+        parts.append("--draft")
+    hd_clean = str(hd_mode or "").strip().lower()
+    if is_v8_or_newer and hd_clean in {"hd", "sd"} and not _mj_prompt_has_flag(base, "--hd", "--sd"):
+        parts.append(f"--{hd_clean}")
+
+    if seed is not None and int(seed) >= 0 and not _mj_prompt_has_flag(base, "--seed"):
+        parts.append(f"--seed {max(0, min(4294967295, int(seed)))}")
+    if repeat is not None and int(repeat) > 1 and not _mj_prompt_has_flag(base, "--r", "--repeat"):
+        parts.append(f"--r {max(2, min(40, int(repeat)))}")
+    p_clean = str(personalization or "").strip()
+    if p_clean and not _mj_prompt_has_flag(base, "--p", "--profile"):
+        if p_clean.lower() in {"true", "on", "1"}:
+            parts.append("--p")
+        else:
+            parts.append(f"--p {p_clean}")
+
+    if not _mj_prompt_has_flag(base, "--fast", "--relax", "--turbo"):
+        parts.append(f"--{eff_speed}")
+
+    return " ".join(part for part in parts if part).strip(), resolved_bot
+
+def midjourney_soonstudio_base64_array(reference_images, max_count=5):
+    items = []
+    for ref in (reference_images or [])[:max_count]:
+        val = str((ref or {}).get("url") or "").strip()
+        if not val:
+            continue
+        if val.startswith("data:image/"):
+            items.append(val)
+            continue
+        data_url = reference_to_data_url(ref, max_size=1536)
+        if data_url.startswith("data:image/"):
+            items.append(data_url)
+    return items
+
+def _soonstudio_mj_extract_submit(raw):
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=502, detail="SoonStudio Midjourney 返回格式异常。")
+    code = raw.get("code")
+    try:
+        code_int = int(code) if code is not None else 1
+    except (TypeError, ValueError):
+        code_int = -1
+    if code_int in (1, 22):
+        task_id = str(raw.get("result") or "").strip()
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio Midjourney 未返回任务 ID：{json.dumps(raw, ensure_ascii=False)[:400]}")
+        return {"needs_modal": False, "task_id": task_id, "description": str(raw.get("description") or ""), "raw": raw}
+    if code_int == 21:
+        task_id = str(raw.get("result") or "").strip()
+        return {"needs_modal": True, "task_id": task_id, "description": str(raw.get("description") or "请确认或修改提示词"), "raw": raw}
+    if code_int == 23:
+        raise HTTPException(status_code=429, detail=f"Midjourney 队列已满：{raw.get('description') or '请稍后重试或切换速度模式'}")
+    if code_int == 24:
+        raise HTTPException(status_code=400, detail=f"Midjourney 敏感词拦截：{raw.get('description') or '请调整提示词后重试'}")
+    detail = str(raw.get("description") or raw.get("message") or raw.get("error") or f"code={code}")
+    raise HTTPException(status_code=502, detail=f"SoonStudio Midjourney 请求失败：{detail[:400]}")
+
+async def soonstudio_midjourney_post(provider, speed, subpath, body):
+    root = soonstudio_midjourney_root(provider, speed)
+    url = f"{root}/{subpath.lstrip('/')}"
+    timeout = httpx.Timeout(connect=20.0, read=180.0, write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        response = await post_with_safe_proxy_fallback(
+            client,
+            url,
+            provider=provider,
+            timeout=timeout,
+            headers=soonstudio_midjourney_headers(provider),
+            json=body,
+        )
+    try:
+        raw = response.json()
+    except ValueError:
+        raw = {"description": response.text[:500]}
+    if response.status_code >= 400:
+        raise HTTPException(status_code=response.status_code, detail=midjourney_error_detail(raw, f"SoonStudio Midjourney 接口错误（{response.status_code}）"))
+    return _soonstudio_mj_extract_submit(raw)
+
+async def soonstudio_midjourney_get(provider, speed, subpath):
+    root = soonstudio_midjourney_root(provider, speed)
+    url = f"{root}/{subpath.lstrip('/')}"
+    timeout = httpx.Timeout(connect=20.0, read=120.0, write=60.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        response = await _poll_with_live_client_and_fallback(
+            client,
+            "GET",
+            url,
+            provider=provider,
+            attempts=2,
+            retry_delay=0.6,
+            hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+            timeout=timeout,
+            headers=soonstudio_midjourney_headers(provider),
+        )
+    try:
+        raw = response.json()
+    except ValueError:
+        raw = {"description": response.text[:500]}
+    if response.status_code >= 400:
+        raise HTTPException(status_code=response.status_code, detail=midjourney_error_detail(raw, f"查询 SoonStudio Midjourney 任务失败（{response.status_code}）"))
+    return raw
+
+async def soonstudio_midjourney_upload_refs(provider, speed, refs, max_count=4):
+    b64s = midjourney_soonstudio_base64_array(refs, max_count=max_count)
+    if not b64s:
+        return []
+    root = soonstudio_midjourney_root(provider, speed)
+    url = f"{root}/submit/upload"
+    timeout = httpx.Timeout(connect=20.0, read=120.0, write=120.0, pool=20.0)
+    body = {"base64Array": b64s, "instanceId": "", "notifyHook": ""}
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        response = await post_with_safe_proxy_fallback(
+            client,
+            url,
+            provider=provider,
+            timeout=timeout,
+            headers=soonstudio_midjourney_headers(provider),
+            json=body,
+        )
+    try:
+        raw = response.json()
+    except ValueError:
+        raw = {"description": response.text[:500]}
+    if response.status_code >= 400:
+        raise HTTPException(status_code=response.status_code, detail=f"SoonStudio Midjourney 参考图上传失败：{midjourney_error_detail(raw)}")
+    res = raw.get("result")
+    if isinstance(res, list):
+        urls = [str(u).strip() for u in res if str(u or "").strip().startswith(("http://", "https://"))]
+        if urls:
+            return urls
+    if isinstance(res, str) and res.strip().startswith(("http://", "https://")):
+        return [res.strip()]
+    task_id = str(res or "").strip()
+    if not task_id:
+        raise HTTPException(status_code=502, detail="SoonStudio Midjourney 上传参考图未返回 URL 或任务 ID。")
+    deadline = time.monotonic() + 45.0
+    while time.monotonic() < deadline:
+        fetched = await soonstudio_midjourney_get(provider, speed, f"/task/{urllib.parse.quote(task_id, safe='')}/fetch")
+        status = str(fetched.get("status") or "").strip().upper()
+        if status == "SUCCESS":
+            urls = midjourney_remote_images(fetched)
+            if urls:
+                return urls
+        if status in IMAGE_TASK_FAILED_STATUSES:
+            raise HTTPException(status_code=502, detail=f"SoonStudio Midjourney 参考图上传失败：{fetched.get('failReason') or 'upload failed'}")
+        await asyncio.sleep(1.2)
+    raise HTTPException(status_code=504, detail="SoonStudio Midjourney 参考图上传超时，请稍后重试。")
+
+def soonstudio_midjourney_normalize_buttons(raw):
+    buttons = []
+    source = raw.get("buttons") if isinstance(raw, dict) else []
+    if not isinstance(source, list):
+        return buttons
+    for btn in source:
+        if not isinstance(btn, dict):
+            continue
+        custom_id = str(btn.get("customId") or "").strip()
+        if not custom_id:
+            continue
+        buttons.append({
+            "customId": custom_id,
+            "label": str(btn.get("label") or "").strip(),
+            "emoji": str(btn.get("emoji") or "").strip(),
+            "type": btn.get("type"),
+            "style": btn.get("style"),
+        })
+    return buttons
+
+async def soonstudio_midjourney_fetch_result(provider, task_id: str, speed="fast", canvas_id="", prompt=""):
+    safe_task_id = str(task_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", safe_task_id):
+        raise HTTPException(status_code=400, detail="Midjourney 任务 ID 不合法。")
+    eff_speed = midjourney_effective_speed(speed)
+    raw = await soonstudio_midjourney_get(provider, eff_speed, f"/task/{urllib.parse.quote(safe_task_id, safe='')}/fetch")
+    status = str(raw.get("status") or midjourney_task_status(raw) or "").strip().upper()
+    progress = str(raw.get("progress") or "").strip()
+    fail_reason = str(raw.get("failReason") or raw.get("fail_reason") or "").strip()
+    if status in IMAGE_TASK_FAILED_STATUSES:
+        return {
+            "status": "failed",
+            "task_id": safe_task_id,
+            "speed": eff_speed,
+            "progress": progress,
+            "error": fail_reason or midjourney_error_detail(raw, "Midjourney 任务失败"),
+            "raw": raw,
+        }
+    if status != "SUCCESS":
+        msg = f"Midjourney 生成中 ({progress})" if progress else "Midjourney 任务仍在生成中"
+        return {
+            "status": "running",
+            "task_id": safe_task_id,
+            "speed": eff_speed,
+            "progress": progress,
+            "raw_status": status,
+            "message": msg,
+            "raw": raw,
+        }
+    remote_urls = midjourney_remote_images(raw)
+    buttons = soonstudio_midjourney_normalize_buttons(raw)
+    action_type = str(raw.get("action") or "").strip().upper()
+    prompt_en = str(raw.get("promptEn") or raw.get("prompt") or "").strip()
+    text_output = ""
+    if action_type in {"DESCRIBE", "SHORTEN"} or not remote_urls:
+        text_output = str(raw.get("promptEn") or raw.get("prompt") or raw.get("description") or "").strip()
+    if not remote_urls and not text_output:
+        if fail_reason:
+            return {"status": "failed", "task_id": safe_task_id, "speed": eff_speed, "error": fail_reason, "raw": raw}
+        return {
+            "status": "running",
+            "task_id": safe_task_id,
+            "speed": eff_speed,
+            "progress": progress or "99%",
+            "raw_status": status,
+            "message": "Midjourney 正在整理结果…",
+            "raw": raw,
+        }
+    local_urls, image_items = [], []
+    project_name = generated_image_project_name(canvas_id) if canvas_id else ""
+    for idx, remote_url in enumerate(remote_urls, 1):
+        name_stem = generated_image_name_stem(project_name, prompt or prompt_en or "midjourney", idx) if project_name else ""
+        local_url = await save_ai_image_to_output({"type": "url", "value": remote_url}, prefix="midjourney_", name_stem=name_stem)
+        if local_url:
+            local_urls.append(local_url)
+            item = image_output_meta(local_url)
+            item["mj_task_id"] = safe_task_id
+            item["mj_speed"] = eff_speed
+            item["mj_provider_id"] = provider["id"]
+            if buttons:
+                item["mj_buttons"] = buttons
+            image_items.append(item)
+    return {
+        "status": "succeeded",
+        "task_id": safe_task_id,
+        "speed": eff_speed,
+        "progress": progress or "100%",
+        "action": action_type,
+        "images": local_urls,
+        "image_items": image_items,
+        "buttons": buttons,
+        "text": text_output,
+        "prompt_en": prompt_en,
+        "provider_id": provider["id"],
+        "provider_name": provider.get("name") or provider["id"],
+        "raw": raw,
+    }
+
+async def generate_soonstudio_midjourney_image(prompt, size, reference_images=None, provider=None, aspect_ratio=""):
+    eff_speed = "fast"
+    ar = soonstudio_gpt_image_26_ratio(size, aspect_ratio)
+    if ar == "auto":
+        ar = "1:1"
+    b64_refs = midjourney_soonstudio_base64_array(reference_images, max_count=5)
+    final_prompt, bot_type = build_midjourney_prompt(
+        prompt=prompt,
+        size=ar,
+        version="7",
+        speed=eff_speed,
+        has_image_prompts=bool(b64_refs),
+        mode="imagine",
+    )
+    body = {
+        "prompt": final_prompt,
+        "base64Array": b64_refs,
+        "notifyHook": "",
+        "state": "",
+        "botType": bot_type,
+    }
+    submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/imagine", body)
+    task_id = submitted.get("task_id") or ""
+    await report_canvas_task_progress(
+        stage="polling",
+        upstream_task_id=task_id,
+        provider_id=(provider or {}).get("id", "soonstudio"),
+        model="Midjourney",
+    )
+    started = time.monotonic()
+    deadline = started + 900.0
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2.0 if (time.monotonic() - started) < 40.0 else 3.0)
+        res = await soonstudio_midjourney_fetch_result(provider, task_id, speed=eff_speed, prompt=prompt)
+        st = res.get("status")
+        if st == "failed":
+            raise HTTPException(status_code=502, detail=res.get("error") or "Midjourney 生图失败")
+        if st == "succeeded" and res.get("images"):
+            img_url = res["images"][0]
+            return {"type": "url", "value": img_url}, res.get("raw") or res
+    raise HTTPException(status_code=504, detail=f"SoonStudio Midjourney 生图超时，task_id={task_id}")
 
 def apimart_midjourney_provider(provider_id: str):
     provider = get_api_provider_exact(provider_id)
@@ -17972,12 +18750,16 @@ def midjourney_task_status(raw):
     return str(data.get("status") or data.get("task_status") or "").strip().upper()
 
 def midjourney_error_detail(raw, fallback="Midjourney 请求失败"):
+    if not isinstance(raw, dict):
+        return fallback
     data = midjourney_response_data(raw)
     error = data.get("error") if isinstance(data.get("error"), dict) else {}
     return str(
         error.get("message")
         or data.get("message")
         or data.get("fail_reason")
+        or data.get("failReason")
+        or raw.get("description")
         or (raw.get("message") if isinstance(raw, dict) else "")
         or fallback
     )
@@ -18105,6 +18887,118 @@ async def midjourney_result(provider, task_id: str):
 
 @app.post("/api/midjourney/submit")
 async def submit_midjourney(payload: MidjourneySubmitRequest):
+    provider = midjourney_provider(payload.provider_id)
+    if is_soonstudio_provider(provider):
+        mode = str(payload.mode or "imagine").strip().lower()
+        if mode not in {"imagine", "blend", "describe", "shorten", "edit", "edits"}:
+            raise HTTPException(status_code=400, detail="不支持的 Midjourney 节点模式。")
+        eff_speed = midjourney_effective_speed(payload.speed, payload.version)
+        refs = [ref.dict() for ref in (payload.reference_images or []) if ref.url]
+        b64_refs = midjourney_soonstudio_base64_array(refs, max_count=5)
+        prompt = str(payload.prompt or "").strip()
+        if mode == "blend":
+            if not 2 <= len(b64_refs) <= 5:
+                raise HTTPException(status_code=400, detail="Midjourney 多图融合需要 2 到 5 张图片。")
+            dim = str(payload.dimensions or "SQUARE").strip().upper()
+            if dim not in {"SQUARE", "PORTRAIT", "LANDSCAPE"}:
+                dim = "SQUARE"
+            submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/blend", {
+                "base64Array": b64_refs,
+                "dimensions": dim,
+            })
+        elif mode == "describe":
+            if not b64_refs:
+                raise HTTPException(status_code=400, detail="Midjourney 图片反推提示词需要上传 1 张图片。")
+            submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/describe", {
+                "base64Array": b64_refs[:1],
+                "instanceId": "",
+                "notifyHook": "",
+            })
+        elif mode == "shorten":
+            if not prompt:
+                raise HTTPException(status_code=400, detail="Midjourney 提示词精简需要输入提示词。")
+            final_prompt, bot_type = build_midjourney_prompt(
+                prompt=prompt, version=payload.version, speed=eff_speed, bot_type=payload.bot_type, mode="shorten"
+            )
+            submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/shorten", {
+                "prompt": final_prompt,
+                "base64Array": [],
+                "notifyHook": "",
+                "state": "",
+                "botType": bot_type,
+            })
+        elif mode in {"edit", "edits"}:
+            if not prompt:
+                raise HTTPException(status_code=400, detail="Midjourney 图片编辑需要输入提示词。")
+            if not b64_refs:
+                raise HTTPException(status_code=400, detail="Midjourney 图片编辑需要至少 1 张参考图。")
+            final_prompt, bot_type = build_midjourney_prompt(
+                prompt=prompt, size=payload.size, version=payload.version, speed=eff_speed,
+                bot_type=payload.bot_type, no_prompt=payload.no_prompt, stylize=payload.stylize,
+                chaos=payload.chaos, weird=payload.weird, seed=payload.seed,
+                raw_mode=payload.raw_mode, mode="edits",
+            )
+            submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/edits", {
+                "prompt": final_prompt,
+                "base64Array": b64_refs,
+                "notifyHook": "",
+                "state": "",
+                "botType": bot_type,
+            })
+        else:
+            sref_list = [ref.dict() for ref in (payload.sref_images or []) if ref.url]
+            oref_list = [ref.dict() for ref in (payload.oref_images or []) if ref.url]
+            sref_urls = await soonstudio_midjourney_upload_refs(provider, eff_speed, sref_list, max_count=4) if sref_list else []
+            oref_urls = await soonstudio_midjourney_upload_refs(provider, eff_speed, oref_list, max_count=1) if oref_list else []
+            if not prompt and not b64_refs:
+                raise HTTPException(status_code=400, detail="Midjourney 绘图需要输入提示词或参考图。")
+            final_prompt, bot_type = build_midjourney_prompt(
+                prompt=prompt,
+                size=payload.size,
+                version=payload.version,
+                speed=eff_speed,
+                bot_type=payload.bot_type,
+                no_prompt=payload.no_prompt,
+                stylize=payload.stylize,
+                chaos=payload.chaos,
+                weird=payload.weird,
+                iw=payload.iw,
+                ow=payload.ow,
+                cw=payload.cw,
+                sw=payload.sw,
+                sv=payload.sv,
+                sref_code=payload.sref_code,
+                sref_urls=sref_urls,
+                oref_urls=oref_urls,
+                has_image_prompts=bool(b64_refs),
+                quality=payload.quality,
+                seed=payload.seed,
+                repeat=payload.repeat,
+                raw_mode=payload.raw_mode,
+                tile=payload.tile,
+                draft=payload.draft,
+                hd_mode=payload.hd_mode,
+                personalization=payload.personalization,
+                mode="imagine",
+            )
+            submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/imagine", {
+                "prompt": final_prompt,
+                "base64Array": b64_refs,
+                "notifyHook": "",
+                "state": "",
+                "botType": bot_type,
+            })
+        return {
+            "task_id": submitted["task_id"],
+            "status": "modal" if submitted.get("needs_modal") else "queued",
+            "needs_modal": bool(submitted.get("needs_modal")),
+            "description": submitted.get("description", ""),
+            "provider_id": provider["id"],
+            "speed": eff_speed,
+            "mode": mode,
+            "raw": submitted.get("raw"),
+        }
+
     provider = apimart_midjourney_provider(payload.provider_id)
     speed = str(payload.speed or "relax").strip().lower()
     if speed not in MIDJOURNEY_SPEEDS:
@@ -18141,6 +19035,30 @@ async def submit_midjourney(payload: MidjourneySubmitRequest):
 
 @app.post("/api/midjourney/actions")
 async def submit_midjourney_action(payload: MidjourneyActionRequest):
+    provider = midjourney_provider(payload.provider_id)
+    if is_soonstudio_provider(provider):
+        task_id = str(payload.task_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", task_id):
+            raise HTTPException(status_code=400, detail="Midjourney 任务 ID 不合法。")
+        custom_id = str(payload.custom_id or "").strip()
+        if not custom_id:
+            raise HTTPException(status_code=400, detail="SoonStudio Midjourney 动作必须提供真实的 buttons[].customId。")
+        eff_speed = midjourney_effective_speed(payload.speed)
+        submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/action", {
+            "taskId": task_id,
+            "customId": custom_id,
+        })
+        return {
+            "task_id": submitted["task_id"],
+            "status": "modal" if submitted.get("needs_modal") else "queued",
+            "needs_modal": bool(submitted.get("needs_modal")),
+            "description": submitted.get("description", ""),
+            "provider_id": provider["id"],
+            "speed": eff_speed,
+            "action": payload.action,
+            "raw": submitted.get("raw"),
+        }
+
     provider = apimart_midjourney_provider(payload.provider_id)
     action = str(payload.action or "").strip().lower()
     if action not in MIDJOURNEY_ACTION_PATHS:
@@ -18181,6 +19099,29 @@ async def submit_midjourney_action(payload: MidjourneyActionRequest):
 
 @app.post("/api/midjourney/modal")
 async def submit_midjourney_modal(payload: MidjourneyModalRequest):
+    provider = midjourney_provider(payload.provider_id)
+    if is_soonstudio_provider(provider):
+        task_id = str(payload.task_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", task_id):
+            raise HTTPException(status_code=400, detail="Midjourney 任务 ID 不合法。")
+        eff_speed = midjourney_effective_speed(payload.speed)
+        body = {
+            "taskId": task_id,
+            "prompt": str(payload.prompt or "").strip(),
+        }
+        if payload.mask_image and payload.mask_image.url:
+            mask_url = await midjourney_modal_mask_url(payload.mask_image)
+            if mask_url:
+                body["maskBase64"] = mask_url
+        submitted = await soonstudio_midjourney_post(provider, eff_speed, "/submit/modal", body)
+        return {
+            "task_id": submitted["task_id"],
+            "status": "queued",
+            "provider_id": provider["id"],
+            "speed": eff_speed,
+            "raw": submitted.get("raw"),
+        }
+
     provider = apimart_midjourney_provider(payload.provider_id)
     task_id = str(payload.task_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", task_id):
@@ -18202,9 +19143,75 @@ async def submit_midjourney_modal(payload: MidjourneyModalRequest):
     return {"task_id": submitted_task_id, "status": midjourney_task_status(raw) or "submitted", "provider_id": provider["id"], "raw": raw}
 
 @app.get("/api/midjourney/tasks/{task_id}")
-async def get_midjourney_task(task_id: str, provider_id: str):
+async def get_midjourney_task(task_id: str, provider_id: str = "", speed: str = "fast", canvas_id: str = "", prompt: str = ""):
+    provider = midjourney_provider(provider_id)
+    if is_soonstudio_provider(provider):
+        return await soonstudio_midjourney_fetch_result(provider, task_id, speed=speed, canvas_id=canvas_id, prompt=prompt)
     provider = apimart_midjourney_provider(provider_id)
     return await midjourney_result(provider, task_id)
+
+@app.get("/api/midjourney/tasks/{task_id}/seed")
+async def get_midjourney_task_seed(task_id: str, provider_id: str = "", speed: str = "fast"):
+    provider = midjourney_provider(provider_id)
+    if not is_soonstudio_provider(provider):
+        raise HTTPException(status_code=400, detail="当前平台不支持获取 Midjourney Seed。")
+    safe_task_id = str(task_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,240}", safe_task_id):
+        raise HTTPException(status_code=400, detail="Midjourney 任务 ID 不合法。")
+    eff_speed = midjourney_effective_speed(speed)
+    raw = await soonstudio_midjourney_get(provider, eff_speed, f"/task/{urllib.parse.quote(safe_task_id, safe='')}/image-seed")
+    seed = ""
+    if isinstance(raw, dict):
+        if raw.get("result") is not None:
+            seed = str(raw.get("result")).strip()
+        elif isinstance(raw.get("data"), dict) and raw["data"].get("seed") is not None:
+            seed = str(raw["data"]["seed"]).strip()
+    if not seed:
+        raise HTTPException(status_code=502, detail=f"未获取到 Midjourney Seed：{midjourney_error_detail(raw)}")
+    return {"task_id": safe_task_id, "seed": seed, "provider_id": provider["id"], "speed": eff_speed, "raw": raw}
+
+@app.post("/api/midjourney/split-grid")
+async def split_midjourney_grid(payload: MidjourneySplitGridRequest):
+    source_url = str(payload.url or "").strip()
+    local_path = output_file_from_url(source_url) or resolve_reference_local_path(source_url)
+    if (not local_path or not os.path.isfile(local_path)) and source_url.startswith(("http://", "https://")):
+        if not await asyncio.to_thread(public_canvas_image_url, source_url):
+            raise HTTPException(status_code=400, detail="待拆分的图片地址不合法")
+        local_path = await asyncio.to_thread(persist_public_canvas_image, source_url)
+    if not local_path or not os.path.isfile(local_path):
+        raise HTTPException(status_code=404, detail="找不到待拆分的 Midjourney 宫格图片")
+
+    def _crop_four():
+        with Image.open(local_path) as img:
+            oriented = ImageOps.exif_transpose(img)
+            w, h = oriented.size
+            if w < 16 or h < 16:
+                raise HTTPException(status_code=400, detail="图片尺寸过小，无法 2×2 拆分")
+            mx, my = w // 2, h // 2
+            boxes = [(0, 0, mx, my), (mx, 0, w, my), (0, my, mx, h), (mx, my, w, h)]
+            project_name = generated_image_project_name(payload.canvas_id) if payload.canvas_id else ""
+            urls = []
+            items = []
+            for idx, box in enumerate(boxes, 1):
+                tile_img = oriented.crop(box)
+                if tile_img.mode not in ("RGB", "RGBA"):
+                    tile_img = tile_img.convert("RGBA" if image_has_alpha(tile_img) else "RGB")
+                stem = (
+                    generated_image_name_stem(project_name, payload.prompt or "midjourney_split", idx)
+                    if project_name
+                    else f"midjourney_split_{uuid.uuid4().hex[:10]}_{idx}"
+                )
+                fname = f"{stem}.png"
+                out_path = output_path_for(fname, "output")
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                tile_img.save(out_path, format="PNG")
+                out_url = output_url_for(fname, "output")
+                urls.append(out_url)
+                items.append(image_output_meta(out_url))
+            return urls, items
+
+    urls, items = await asyncio.to_thread(_crop_four)
+    return {"images": urls, "image_items": items}
 
 async def _finalize_recovered_image_query(
     image_items: list,
@@ -18770,12 +19777,15 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
     is_dalle3 = engine == "api" and is_dalle3_model(model)
     is_dalle2 = engine == "api" and is_dalle2_model(model)
     is_seedream_flash = "dola-seedream-5.0-flash" in model_lower
+    is_soonstudio_nb3 = engine == "api" and is_soonstudio_provider(provider) and "nano-banana-3" in model_lower
     if is_seedream_flash:
         image_resolutions = [
             {"value": "1k", "label": "1K"},
             {"value": "1.5k", "label": "1.5K"},
             {"value": "2k", "label": "2K"},
         ]
+    elif is_soonstudio_nb3:
+        image_resolutions = IMAGE_PARAM_RESOLUTIONS + [{"value": "8k", "label": "8K"}]
     elif gpt_auto_size:
         image_resolutions = [{"value": "auto", "label": "自动"}] + IMAGE_PARAM_RESOLUTIONS
     else:
@@ -18795,7 +19805,7 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
         "key": "n", "type": "int", "label": "数量", "control": "chips",
         "options": [1, 2, 3, 4], "default": 1,
     }
-    max_refs = 0 if (is_dalle3 or "z-image" in model_lower or "-t2i" in model_lower) else (1 if is_dalle2 or "kontext" in model_lower else ONLINE_IMAGE_REFERENCE_MAX)
+    max_refs = 0 if (is_dalle3 or "z-image" in model_lower or "-t2i" in model_lower) else (1 if is_dalle2 or "kontext" in model_lower else (14 if is_soonstudio_nb3 else ONLINE_IMAGE_REFERENCE_MAX))
     refs_field = {"key": "reference_images", "type": "refs", "label": "参考图", "max": max_refs}
 
     if engine == "runninghub":
@@ -18813,7 +19823,7 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
             ],
             "default": "standard",
         })
-    elif engine in ("api", "volcengine") and not is_dalle2:
+    elif engine in ("api", "volcengine") and not is_dalle2 and not is_soonstudio_nb3:
         fields.append({
             "key": "quality", "type": "select", "label": "质量", "control": "chips",
             "options": [
@@ -18823,6 +19833,13 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
                 {"value": "high", "label": "高"},
             ],
             "default": "auto",
+        })
+    output_formats = supported_image_output_formats(provider, model) if engine == "api" else ()
+    if output_formats:
+        fields.append({
+            "key": "output_format", "type": "select", "label": "输出格式", "control": "chips",
+            "options": [{"value": fmt, "label": fmt.upper()} for fmt in output_formats],
+            "default": "png",
         })
     fields.append(count_field)
     if max_refs > 0:
@@ -18850,7 +19867,7 @@ async def image_params(provider_id: str = "", model: str = ""):
 # --- Canvas Video ---
 
 VIDEO_URL_KEYS = (
-    "url", "video_url", "videoUrl", "mp4_url", "mp4Url",
+    "url", "video_url", "videoUrl", "videoURL", "mp4_url", "mp4Url",
     "output", "output_url", "outputUrl", "download_url", "downloadUrl",
     "video", "src", "uri", "preview_url", "previewUrl", "path",
     "last_frame_url", "lastFrameUrl", "remixed_from_video_id",
@@ -19679,6 +20696,752 @@ def volcengine_video_prompt_text(prompt, aspect_ratio="", duration=None):
     suffix_text = " ".join(suffixes)
     return f"{text} {suffix_text}".strip() if text else suffix_text
 
+def grsai_video_media_url(value, max_image_size=1536, is_image=True):
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://", "data:")):
+        return raw
+    encoded = reference_to_data_url({"url": raw}, max_size=max_image_size if is_image else None)
+    return encoded or ""
+
+def grsai_video_aspect_ratio(aspect_ratio: str, model: str) -> str:
+    lower = str(model or "").strip().lower()
+    ar = str(aspect_ratio or "").strip()
+    if lower == "minimax-h3":
+        if ar.lower() in {"portrait", "9:16", "3:4", "4:5", "2:3", "9:21", "1:2"}:
+            return "portrait"
+        return "landscape"
+    allowed = {"adaptive", "16:9", "9:16", "21:9", "4:3", "1:1", "3:4"}
+    if ar in allowed:
+        return ar
+    if ar == "9:21":
+        return "9:16"
+    return "adaptive"
+
+def grsai_video_resolution(resolution: str, model: str) -> str:
+    lower = str(model or "").strip().lower()
+    res = str(resolution or "").strip().lower()
+    if lower == "minimax-h3":
+        if res == "720p":
+            res = "768p"
+        return res if res in {"480p", "768p", "1080p"} else "768p"
+    if res == "768p":
+        res = "720p"
+    return res if res in {"480p", "720p", "1080p"} else "720p"
+
+def grsai_video_duration(duration: int, resolution: str, model: str) -> int:
+    lower = str(model or "").strip().lower()
+    try:
+        dur = int(duration or 5)
+    except (TypeError, ValueError):
+        dur = 5
+    if lower == "minimax-h3":
+        cap = 10 if resolution == "1080p" else 15
+        return max(1, min(cap, dur))
+    if lower == "wan-3.0":
+        return max(2, min(30, dur))
+    return max(2, min(45, dur))
+
+def build_grsai_video_payload(payload: CanvasVideoRequest, requested_model: str) -> dict:
+    model_val = str(requested_model or "").strip() or "happywan"
+    lower = model_val.lower()
+    resolution = grsai_video_resolution(payload.resolution, model_val)
+    duration = grsai_video_duration(payload.duration, resolution, model_val)
+    aspect_ratio = grsai_video_aspect_ratio(payload.aspect_ratio, model_val)
+    body = {
+        "model": model_val,
+        "prompt": str(payload.prompt or ""),
+        "aspectRatio": aspect_ratio,
+        "resolution": resolution,
+        "duration": duration,
+        "replyType": "async",
+    }
+    if payload.seed is not None:
+        body["seed"] = int(payload.seed)
+
+    first_frame = ""
+    last_frame = ""
+    image_urls = []
+    img_limit = 9 if lower == "minimax-h3" else (10 if lower == "wan-3.0" else 50)
+    for ref in (payload.images or [])[:img_limit]:
+        ref_url = str(getattr(ref, "url", "") or "").strip()
+        if not ref_url:
+            continue
+        encoded = grsai_video_media_url(ref_url, max_image_size=1536, is_image=True)
+        if not encoded:
+            continue
+        role = str(getattr(ref, "role", "") or "").strip().lower()
+        if role == "first_frame" and not first_frame:
+            first_frame = encoded
+        elif role == "last_frame" and not last_frame:
+            last_frame = encoded
+        image_urls.append(encoded)
+
+    audio_limit = 3 if lower == "minimax-h3" else (5 if lower == "wan-3.0" else 10)
+    audio_urls = []
+    for raw_audio in (payload.audios or [])[:audio_limit]:
+        aud = grsai_video_media_url(raw_audio, is_image=False)
+        if aud:
+            audio_urls.append(aud)
+
+    if lower == "minimax-h3":
+        if payload.enhance_prompt:
+            body["promptSkill"] = True
+        if first_frame and last_frame and not audio_urls:
+            body["firstFrame"] = first_frame
+            body["lastFrame"] = last_frame
+        else:
+            if image_urls:
+                body["images"] = image_urls[:9]
+            if audio_urls:
+                body["audios"] = audio_urls[:3]
+        return body
+
+    if payload.generate_audio:
+        body["audio"] = True
+    video_limit = 5 if lower == "wan-3.0" else 10
+    video_urls = []
+    for raw_video in (payload.videos or [])[:video_limit]:
+        vid = grsai_video_media_url(raw_video, is_image=False)
+        if vid:
+            video_urls.append({"url": vid})
+
+    if first_frame and not audio_urls and not video_urls:
+        body["firstFrame"] = first_frame
+        if last_frame:
+            body["lastFrame"] = last_frame
+    else:
+        if image_urls:
+            body["images"] = image_urls[:img_limit]
+        if audio_urls:
+            body["audios"] = audio_urls[:audio_limit]
+        if video_urls:
+            body["videos"] = video_urls
+    return body
+
+def _grsai_video_unwrap(raw):
+    if not isinstance(raw, dict):
+        return {}
+    data = raw.get("data")
+    if isinstance(data, dict) and not (raw.get("id") or raw.get("task_id") or raw.get("status")):
+        return data
+    return raw
+
+async def generate_grsai_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    generate_url = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/api/generate")
+    result_url = grsai_result_url(provider)
+    model_val = str(requested_model or "").strip() or "happywan"
+    body = build_grsai_video_payload(payload, model_val)
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        response = await post_with_safe_proxy_fallback(
+            client,
+            generate_url,
+            provider=provider,
+            timeout=timeout,
+            follow_redirects=True,
+            headers=api_headers(provider=provider, model=model_val),
+            json=body,
+        )
+        if response.status_code == 400:
+            err_payload = _grsai_error_payload(response)
+            if err_payload:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Grsai 视频失败：{err_payload.get('error') or err_payload.get('message') or err_payload.get('msg') or err_payload.get('status')}",
+                )
+        response.raise_for_status()
+        raw = response.json()
+        node = _grsai_video_unwrap(raw)
+        status = str((node.get("status") or (raw.get("status") if isinstance(raw, dict) else "") or "")).strip().lower()
+        err_text = (
+            node.get("error") or node.get("message") or node.get("msg")
+            or (raw.get("error") or raw.get("message") or raw.get("msg") if isinstance(raw, dict) else "")
+        )
+        if status in {"failed", "failure", "violation", "error"}:
+            raise HTTPException(status_code=502, detail=f"Grsai 视频失败：{err_text or status}")
+        urls = video_output_urls(raw)
+        task_id = str(
+            node.get("id") or node.get("task_id")
+            or (raw.get("id") or raw.get("task_id") if isinstance(raw, dict) else "")
+            or ""
+        ).strip()
+        result = raw
+        if not urls:
+            if not task_id:
+                raise HTTPException(status_code=502, detail=f"Grsai 未返回视频任务 ID：{raw}")
+            deadline = time.monotonic() + max(1200.0, float(VIDEO_POLL_TIMEOUT))
+            started = time.monotonic()
+            consecutive_poll_errors = 0
+            is_live_client = _is_live_scoped_http_client(client)
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2.5 if (time.monotonic() - started) < 40.0 else 4.0)
+                try:
+                    poll = await _poll_with_live_client_and_fallback(
+                        client,
+                        "GET",
+                        result_url,
+                        provider=provider,
+                        attempts=3,
+                        retry_delay=0.8,
+                        hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                        timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                        params={"id": task_id},
+                        headers=api_headers(provider=provider, model=model_val),
+                    )
+                    if poll.status_code == 400:
+                        err_payload = _grsai_error_payload(poll)
+                        if err_payload:
+                            raise HTTPException(
+                                status_code=502,
+                                detail=f"Grsai 视频失败：{err_payload.get('error') or err_payload.get('message') or err_payload.get('msg') or err_payload.get('status')}",
+                            )
+                    poll.raise_for_status()
+                    consecutive_poll_errors = 0
+                except httpx.HTTPStatusError:
+                    raise
+                except httpx.HTTPError as exc:
+                    if is_live_client and consecutive_poll_errors < IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS:
+                        consecutive_poll_errors += 1
+                        LOG.warning(
+                            "grsai_video_poll_transient_retry task_id=%s consecutive=%s/%s err=%s",
+                            task_id,
+                            consecutive_poll_errors,
+                            IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(min(2.0 * consecutive_poll_errors, max(0.0, deadline - time.monotonic())))
+                        continue
+                    raise
+                last = poll.json()
+                poll_node = _grsai_video_unwrap(last)
+                poll_status = str((poll_node.get("status") or (last.get("status") if isinstance(last, dict) else "") or "")).strip().lower()
+                poll_err = (
+                    poll_node.get("error") or poll_node.get("message") or poll_node.get("msg")
+                    or (last.get("error") or last.get("message") or last.get("msg") if isinstance(last, dict) else "")
+                )
+                if poll_status in {"failed", "failure", "violation", "error"}:
+                    raise HTTPException(status_code=502, detail=f"Grsai 视频失败：{poll_err or poll_status}")
+                candidate_urls = video_output_urls(last)
+                if candidate_urls:
+                    urls = candidate_urls
+                    result = last
+                    break
+                if poll_status == "succeeded":
+                    result = last
+                    break
+            if not urls:
+                raise HTTPException(status_code=504, detail=f"Grsai 视频任务超时或未返回地址，task_id={task_id}")
+    local_urls = [await save_remote_video_to_output(url, prefix="grsai_video_") for url in urls]
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+def soonstudio_origin(provider: dict) -> str:
+    base_url = str((provider or {}).get("base_url") or "https://api.soonstudio.ai").strip()
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.netloc:
+        return f"{parsed.scheme or 'https'}://{parsed.netloc}"
+    return "https://api.soonstudio.ai"
+
+def is_soonstudio_runware_video_model(model: str) -> bool:
+    raw = str(model or "").strip().lower()
+    return raw.startswith(("klingai:", "alibaba:", "runware:")) or "@" in raw
+
+def is_soonstudio_openrouter_video_model(model: str) -> bool:
+    raw = str(model or "").strip()
+    return "/" in raw and not is_soonstudio_runware_video_model(raw)
+
+async def soonstudio_video_media_url(value: str, is_image: bool = False) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://")):
+        return raw
+    if is_image:
+        if raw.startswith("data:image/"):
+            return raw
+        encoded = reference_to_data_url({"url": raw}, max_size=1536)
+        return encoded or ""
+    uploaded = await upload_local_video_to_cloud(raw, "auto")
+    return str((uploaded or {}).get("url") or "").strip()
+
+RUNWARE_KLING45_DIMENSIONS = {
+    "480p": {
+        "21:9": (976, 416),
+        "16:9": (848, 480),
+        "4:3": (720, 544),
+        "1:1": (640, 640),
+        "3:4": (544, 720),
+        "9:16": (480, 848),
+        "9:21": (480, 848),
+    },
+    "1080p": {
+        "21:9": (2176, 928),
+        "16:9": (1888, 1072),
+        "4:3": (1648, 1248),
+        "1:1": (1440, 1440),
+        "3:4": (1248, 1648),
+        "9:16": (1072, 1888),
+        "9:21": (1072, 1888),
+    },
+}
+
+RUNWARE_HAPPYWAN_DIMENSIONS = {
+    "480p": {
+        "16:9": (854, 480),
+        "9:16": (480, 854),
+        "9:21": (480, 854),
+        "1:1": (640, 640),
+        "4:3": (752, 560),
+        "3:4": (560, 752),
+        "21:9": (992, 432),
+    },
+    "720p": {
+        "16:9": (1280, 720),
+        "9:16": (720, 1280),
+        "9:21": (720, 1280),
+        "1:1": (960, 960),
+        "4:3": (1112, 834),
+        "3:4": (834, 1112),
+        "21:9": (1470, 630),
+    },
+    "1080p": {
+        "16:9": (1920, 1080),
+        "9:16": (1080, 1920),
+        "9:21": (1080, 1920),
+        "1:1": (1440, 1440),
+        "4:3": (1664, 1248),
+        "3:4": (1248, 1664),
+        "21:9": (2206, 946),
+    },
+}
+
+def _runware_error_message(raw: Any) -> str:
+    if not isinstance(raw, dict):
+        return ""
+    errs = raw.get("errors")
+    if isinstance(errs, list) and errs:
+        parts = []
+        for err in errs:
+            if isinstance(err, dict):
+                parts.append(str(err.get("message") or err.get("error") or err.get("code") or err))
+            else:
+                parts.append(str(err))
+        return "; ".join(p for p in parts if p)
+    return ""
+
+async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, requested_model: str, task_uuid: str) -> dict:
+    model_val = str(requested_model or "").strip()
+    lower = model_val.lower()
+    is_kling45 = lower.startswith("klingai:kling-video@4.5")
+    try:
+        raw_dur = int(payload.duration or (10 if is_kling45 else 5))
+    except (TypeError, ValueError):
+        raw_dur = 10 if is_kling45 else 5
+    dur = max(3, min(45, raw_dur)) if is_kling45 else max(2, min(45, raw_dur))
+
+    req_res = str(payload.resolution or "").strip().lower()
+    if is_kling45:
+        res_tier = "480p" if req_res == "480p" else "1080p"
+    else:
+        if req_res == "768p":
+            req_res = "720p"
+        res_tier = req_res if req_res in {"480p", "720p", "1080p"} else "720p"
+
+    frame_images = []
+    ref_images = []
+    for ref in (payload.images or [])[: (2 if is_kling45 else 50)]:
+        ref_url = str(getattr(ref, "url", "") or "").strip()
+        if not ref_url:
+            continue
+        encoded = await soonstudio_video_media_url(ref_url, is_image=True)
+        if not encoded:
+            continue
+        role = str(getattr(ref, "role", "") or "").strip().lower()
+        if is_kling45:
+            if role == "first_frame":
+                frame_images.append({"image": encoded, "frame": "first"})
+            elif role == "last_frame":
+                frame_images.append({"image": encoded, "frame": "last"})
+            else:
+                has_first = any(item.get("frame") == "first" for item in frame_images)
+                frame_images.append({"image": encoded, "frame": "first" if not has_first else "last"})
+        else:
+            if role in {"first_frame", "last_frame"}:
+                frame_images.append({"image": encoded, "frame": "first" if role == "first_frame" else "last"})
+            ref_images.append(encoded)
+
+    ref_videos = []
+    ref_audios = []
+    if not is_kling45:
+        for v_url in (payload.videos or [])[:10]:
+            pub = await soonstudio_video_media_url(v_url, is_image=False)
+            if pub:
+                ref_videos.append(pub)
+        for a_url in (payload.audios or [])[:10]:
+            pub = await soonstudio_video_media_url(a_url, is_image=False)
+            if pub:
+                ref_audios.append(pub)
+
+    inputs = {}
+    if is_kling45:
+        if frame_images:
+            inputs["frameImages"] = frame_images[:2]
+    else:
+        has_first_frame = any(item.get("frame") == "first" for item in frame_images)
+        if has_first_frame and not ref_videos and not ref_audios:
+            inputs["frameImages"] = frame_images[:2]
+        else:
+            if ref_images:
+                inputs["referenceImages"] = ref_images[:50]
+            if ref_videos:
+                inputs["referenceVideos"] = ref_videos
+            if ref_audios:
+                inputs["referenceAudios"] = ref_audios
+
+    task = {
+        "taskType": "videoInference",
+        "taskUUID": task_uuid,
+        "deliveryMethod": "async",
+        "model": model_val,
+        "duration": dur,
+        "numberResults": 1,
+        "outputType": "URL",
+        "outputFormat": "MP4",
+        "outputQuality": 95,
+        "includeCost": True,
+    }
+    prompt_text = str(payload.prompt or "").strip()
+    if prompt_text:
+        task["positivePrompt"] = prompt_text
+    if inputs:
+        task["inputs"] = inputs
+    if not is_kling45 and payload.generate_audio:
+        task["settings"] = {"audio": True}
+
+    ar = str(payload.aspect_ratio or "").strip()
+    if is_kling45:
+        if inputs:
+            task["resolution"] = res_tier
+        else:
+            tier_dims = RUNWARE_KLING45_DIMENSIONS.get(res_tier, {})
+            task["width"], task["height"] = tier_dims.get(ar) or tier_dims["16:9"]
+    else:
+        dims = RUNWARE_HAPPYWAN_DIMENSIONS.get(res_tier, {}).get(ar)
+        if not inputs and dims:
+            task["width"], task["height"] = dims
+        else:
+            task["resolution"] = res_tier
+    return task
+
+async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    api_key = provider_env_key_value(provider["id"])
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "x-studio-channel-group": "runware",
+        "x-studio-request-model": "runware/*",
+        "Content-Type": "application/json",
+    }
+    task_uuid = str(uuid.uuid4())
+    task_body = await build_soonstudio_runware_video_task(payload, requested_model, task_uuid)
+    submit_url = f"{origin}/runware/v1"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client,
+            submit_url,
+            provider=provider,
+            timeout=timeout,
+            follow_redirects=True,
+            headers=headers,
+            json=[task_body],
+        )
+        resp.raise_for_status()
+        raw = resp.json()
+        err_msg = _runware_error_message(raw)
+        if err_msg:
+            raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频提交失败：{err_msg}")
+        urls = video_output_urls(raw)
+        status_url = ""
+        if isinstance(raw, dict):
+            data_list = raw.get("data") if isinstance(raw.get("data"), list) else []
+            first = next((it for it in data_list if isinstance(it, dict)), {})
+            task_uuid = str(first.get("taskUUID") or raw.get("task_uuid") or raw.get("taskUUID") or task_uuid).strip()
+            status_url = str(first.get("status_url") or raw.get("status_url") or "").strip()
+        result = raw
+        if not urls:
+            poll_url = status_url or f"{origin}/runware/requests/{urllib.parse.quote(task_uuid, safe='')}"
+            poll_headers = {
+                "Authorization": f"Bearer {api_key}",
+                "x-studio-channel-group": "runware",
+            }
+            deadline = time.monotonic() + max(1200.0, float(VIDEO_POLL_TIMEOUT))
+            started = time.monotonic()
+            consecutive_poll_errors = 0
+            is_live_client = _is_live_scoped_http_client(client)
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2.5 if (time.monotonic() - started) < 40.0 else 4.0)
+                try:
+                    poll_resp = await _poll_with_live_client_and_fallback(
+                        client,
+                        "GET",
+                        poll_url,
+                        provider=provider,
+                        attempts=3,
+                        retry_delay=0.8,
+                        hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                        timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                        headers=poll_headers,
+                    )
+                    poll_resp.raise_for_status()
+                    consecutive_poll_errors = 0
+                except httpx.HTTPStatusError:
+                    raise
+                except httpx.HTTPError as exc:
+                    if is_live_client and consecutive_poll_errors < IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS:
+                        consecutive_poll_errors += 1
+                        LOG.warning(
+                            "soonstudio_runware_poll_transient_retry task_uuid=%s consecutive=%s/%s err=%s",
+                            task_uuid,
+                            consecutive_poll_errors,
+                            IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(min(2.0 * consecutive_poll_errors, max(0.0, deadline - time.monotonic())))
+                        continue
+                    raise
+                last = poll_resp.json()
+                poll_err = _runware_error_message(last)
+                if poll_err:
+                    raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频失败：{poll_err}")
+                data_items = last.get("data") if isinstance(last, dict) and isinstance(last.get("data"), list) else []
+                first_item = next((it for it in data_items if isinstance(it, dict)), {})
+                st = str(first_item.get("status") or (last.get("status") if isinstance(last, dict) else "") or "").strip().lower()
+                if st in {"error", "failed"}:
+                    raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频生成失败：{last}")
+                candidate_urls = video_output_urls(last)
+                if candidate_urls:
+                    urls = candidate_urls
+                    result = last
+                    break
+                if st in {"success", "partial", "completed", "succeeded"}:
+                    result = last
+                    break
+            if not urls:
+                raise HTTPException(status_code=504, detail=f"SoonStudio Runware 视频生成超时，taskUUID={task_uuid}")
+    local_urls = [await save_remote_video_to_output(url, prefix="soon_rw_") for url in urls]
+    return {"videos": local_urls, "task_id": task_uuid, "raw": result}
+
+async def build_soonstudio_openrouter_video_payload(payload: CanvasVideoRequest, requested_model: str) -> dict:
+    model_val = str(requested_model or "").strip()
+    try:
+        raw_dur = int(payload.duration or 5)
+    except (TypeError, ValueError):
+        raw_dur = 5
+    dur = max(4, min(30, raw_dur))
+    req_res = str(payload.resolution or "").strip().lower()
+    if req_res in {"768p", "1080p"}:
+        req_res = "720p"
+    resolution = req_res if req_res in {"480p", "720p"} else "720p"
+
+    body = {
+        "model": model_val,
+        "prompt": str(payload.prompt or "").strip(),
+        "resolution": resolution,
+        "duration": dur,
+    }
+    ar = str(payload.aspect_ratio or "").strip()
+    if ar in {"16:9", "4:3", "1:1", "3:4", "9:16", "21:9"}:
+        body["aspect_ratio"] = ar
+    if payload.generate_audio:
+        body["generate_audio"] = True
+    if payload.seed is not None:
+        body["seed"] = int(payload.seed)
+
+    ref_videos = []
+    for v_url in (payload.videos or [])[:3]:
+        pub = await soonstudio_video_media_url(v_url, is_image=False)
+        if pub:
+            ref_videos.append(pub)
+    ref_audios = []
+    for a_url in (payload.audios or [])[:3]:
+        pub = await soonstudio_video_media_url(a_url, is_image=False)
+        if pub:
+            ref_audios.append(pub)
+    has_av_refs = bool(ref_videos or ref_audios)
+
+    resolved_images = []
+    for ref in (payload.images or [])[:9]:
+        ref_url = str(getattr(ref, "url", "") or "").strip()
+        if not ref_url:
+            continue
+        encoded = await soonstudio_video_media_url(ref_url, is_image=True)
+        if not encoded:
+            continue
+        role = str(getattr(ref, "role", "") or "").strip().lower()
+        resolved_images.append((encoded, role))
+
+    frame_images = []
+    input_references = []
+    if has_av_refs:
+        for encoded, _ in resolved_images:
+            input_references.append({"type": "image_url", "image_url": {"url": encoded}})
+    else:
+        has_role_tags = any(role in {"first_frame", "last_frame"} for _, role in resolved_images)
+        if has_role_tags:
+            for encoded, role in resolved_images:
+                if role in {"first_frame", "last_frame"} and len(frame_images) < 2:
+                    frame_images.append({"type": "image_url", "image_url": {"url": encoded}, "frame_type": role})
+        elif payload.multimodal or len(resolved_images) > 2:
+            for encoded, _ in resolved_images:
+                input_references.append({"type": "image_url", "image_url": {"url": encoded}})
+        else:
+            for encoded, _ in resolved_images[:2]:
+                frame_images.append({
+                    "type": "image_url",
+                    "image_url": {"url": encoded},
+                    "frame_type": "first_frame" if not frame_images else "last_frame",
+                })
+
+    for pub in ref_videos:
+        input_references.append({"type": "video_url", "video_url": {"url": pub}})
+    for pub in ref_audios:
+        input_references.append({"type": "audio_url", "audio_url": {"url": pub}})
+
+    if frame_images:
+        body["frame_images"] = frame_images[:2]
+    if input_references:
+        body["input_references"] = input_references
+    return body
+
+async def generate_soonstudio_openrouter_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    api_key = provider_env_key_value(provider["id"])
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "x-studio-channel-group": "openrouter",
+        "x-studio-request-model": requested_model,
+        "Content-Type": "application/json",
+    }
+    poll_headers = {
+        "Authorization": f"Bearer {api_key}",
+        "x-studio-channel-group": "openrouter",
+    }
+    body = await build_soonstudio_openrouter_video_payload(payload, requested_model)
+    submit_url = f"{origin}/openrouter/v1/videos"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client,
+            submit_url,
+            provider=provider,
+            timeout=timeout,
+            follow_redirects=True,
+            headers=headers,
+            json=body,
+        )
+        resp.raise_for_status()
+        raw = resp.json()
+        job_id = str(raw.get("id") or raw.get("job_id") or "").strip() if isinstance(raw, dict) else ""
+        if not job_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio OpenRouter 未返回任务 ID：{raw}")
+        poll_url = str(raw.get("polling_url") or "").strip() if isinstance(raw, dict) else ""
+        if not poll_url:
+            poll_url = f"{origin}/openrouter/v1/videos/{urllib.parse.quote(job_id, safe='')}"
+        result = raw
+        urls = video_output_urls(raw)
+        if not urls:
+            deadline = time.monotonic() + max(1200.0, float(VIDEO_POLL_TIMEOUT))
+            started = time.monotonic()
+            completed = False
+            consecutive_poll_errors = 0
+            is_live_client = _is_live_scoped_http_client(client)
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2.5 if (time.monotonic() - started) < 40.0 else 4.0)
+                try:
+                    poll_resp = await _poll_with_live_client_and_fallback(
+                        client,
+                        "GET",
+                        poll_url,
+                        provider=provider,
+                        attempts=3,
+                        retry_delay=0.8,
+                        hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                        timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                        headers=poll_headers,
+                    )
+                    poll_resp.raise_for_status()
+                    consecutive_poll_errors = 0
+                except httpx.HTTPStatusError:
+                    raise
+                except httpx.HTTPError as exc:
+                    if is_live_client and consecutive_poll_errors < IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS:
+                        consecutive_poll_errors += 1
+                        LOG.warning(
+                            "soonstudio_openrouter_poll_transient_retry job_id=%s consecutive=%s/%s err=%s",
+                            job_id,
+                            consecutive_poll_errors,
+                            IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(min(2.0 * consecutive_poll_errors, max(0.0, deadline - time.monotonic())))
+                        continue
+                    raise
+                last = poll_resp.json()
+                st = str(last.get("status") or "").strip().lower() if isinstance(last, dict) else ""
+                if st in {"failed", "cancelled", "expired", "error"}:
+                    raise HTTPException(status_code=502, detail=f"SoonStudio OpenRouter 视频失败：{last.get('error') or last.get('message') or st}")
+                if st in {"completed", "succeeded"}:
+                    result = last
+                    urls = video_output_urls(last)
+                    completed = True
+                    break
+                candidate = video_output_urls(last)
+                if candidate:
+                    result = last
+                    urls = candidate
+                    completed = True
+                    break
+            if not completed:
+                raise HTTPException(status_code=504, detail=f"SoonStudio OpenRouter 视频超时，job_id={job_id}")
+        if not urls:
+            urls = [f"{origin}/openrouter/v1/videos/{urllib.parse.quote(job_id, safe='')}/content?index=0"]
+    origin_host = (urllib.parse.urlsplit(origin).hostname or "").lower()
+    local_urls = []
+    for url in urls:
+        url_host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+        dl_headers = poll_headers if (origin_host and url_host == origin_host) else None
+        local_urls.append(await save_remote_video_to_output(url, prefix="soon_or_", extra_headers=dl_headers))
+    return {"videos": local_urls, "task_id": job_id, "raw": result}
+
+def friendly_video_error_detail(text, model="", provider=None):
+    raw_text = str(text or "")
+    lower_text = raw_text.lower()
+    payload = parse_error_payload_text(raw_text)
+    rw_err = _runware_error_message(payload)
+    if rw_err:
+        return f"视频接口错误：{rw_err}"
+    err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    msg = str(err_obj.get("message") or payload.get("message") or payload.get("msg") or "").strip()
+    if "insufficient_user_quota" in lower_text:
+        return "上游账户余额不足，无法支付本次视频生成费用；请检查余额或换用其他模型。"
+    if "unauthorized" in lower_text or "401" in lower_text:
+        return "API Key 无效或已过期，请到「API 设置」检查 Key。"
+    if "rate limit" in lower_text or "429" in lower_text:
+        return "请求过于频繁，已被上游限流，请稍后再试。"
+    if "model_not_found" in lower_text or "channel not found" in lower_text:
+        return f"上游平台找不到模型「{model}」可用通道，请检查模型或账户权限。"
+    return msg
+
+async def generate_soonstudio_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    model_val = str(requested_model or "").strip()
+    if is_soonstudio_runware_video_model(model_val):
+        return await generate_soonstudio_runware_video(payload, provider, model_val)
+    if is_soonstudio_openrouter_video_model(model_val):
+        return await generate_soonstudio_openrouter_video(payload, provider, model_val)
+    raise HTTPException(status_code=400, detail=f"SoonStudio 暂不支持视频模型：{model_val}")
+
 @app.post("/api/canvas-video")
 async def canvas_video(payload: CanvasVideoRequest):
     provider = get_api_provider(payload.provider_id)
@@ -19711,6 +21474,25 @@ async def canvas_video(payload: CanvasVideoRequest):
     submit_urls = video_submit_url_candidates(provider, base_url)
     submit_url = submit_urls[0]
     requested_model = selected_model(payload.model, "agnes-video-v2.0" if is_agnes else "veo3-fast")
+    if is_grsai_provider(provider):
+        try:
+            return await generate_grsai_video(payload, provider, requested_model)
+        except httpx.HTTPStatusError as exc:
+            text = exc.response.text
+            raise HTTPException(status_code=exc.response.status_code, detail=f"Grsai 视频接口错误：{text}") from exc
+        except httpx.HTTPError as exc:
+            log_net_error(f"视频(Grsai) 网络/TLS错误 model={requested_model}", exc)
+            raise HTTPException(status_code=502, detail=f"请求 Grsai 视频接口失败：{exc}") from exc
+    if is_soonstudio_provider(provider):
+        try:
+            return await generate_soonstudio_video(payload, provider, requested_model)
+        except httpx.HTTPStatusError as exc:
+            text = exc.response.text
+            friendly = friendly_video_error_detail(text, requested_model, provider)
+            raise HTTPException(status_code=exc.response.status_code, detail=friendly or f"SoonStudio 视频接口错误：{text}") from exc
+        except httpx.HTTPError as exc:
+            log_net_error(f"视频(SoonStudio) 网络/TLS错误 model={requested_model}", exc)
+            raise HTTPException(status_code=502, detail=f"请求 SoonStudio 视频接口失败：{exc}") from exc
     if is_tudou_provider(provider) and is_tudou_video_model(requested_model):
         try:
             async with httpx.AsyncClient(timeout=VIDEO_POLL_TIMEOUT) as tudou_client:

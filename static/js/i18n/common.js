@@ -28,6 +28,7 @@
         "nav.imageEdit": { zh: "图片编辑", en: "Image Edit" },
         "nav.angle": { zh: "角度控制", en: "Angle Control" },
         "nav.online": { zh: "在线生图", en: "Online Image" },
+        "nav.midjourney": { zh: "Midjourney", en: "Midjourney" },
         "nav.gpt": { zh: "Agent智能改图", en: "Agent Image Edit" },
         "nav.canvas": { zh: "无限画布", en: "Infinite Canvas" },
         "nav.assetManager": { zh: "素材库", en: "Assets" },

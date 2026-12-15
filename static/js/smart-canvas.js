@@ -22,6 +22,7 @@ const runBtn = document.getElementById('runBtn');
 const cascadeRunBtn = document.getElementById('cascadeRunBtn');
 const fileInput = document.getElementById('fileInput');
 const apiKindToggle = document.getElementById('apiKindToggle');
+const composerContextBadge = document.getElementById('composerContextBadge');
 const inputThumbsRow = document.getElementById('inputThumbsRow');
 const SMART_UPLOAD_MAX = 20;
 const SMART_REFERENCE_IMAGE_MAX = 20;
@@ -412,6 +413,9 @@ let settings = {
     customWidth:'',
     customHeight:'',
     quality:'auto',
+    outputFormat:'png',
+    gifFrameCount:9,
+    gifFrameDurationMs:200,
     count:1,
     videoProvider:'',
     videoModel:'',
@@ -464,15 +468,15 @@ const MS_GEN_MODELS = {
     custom: { label:tr('smart.custom') || '自定义', modelId:'', acceptsImage:true, endpoint:'/api/ms/generate' }
 };
 const SIZE_MAP = {
-    square: {'1k':'1024x1024','1.5k':'1536x1536','2k':'2048x2048','3k':'2496x2496','4k':'4096x4096'},
-    portrait: {'1k':'1024x1536','1.5k':'1152x1728','2k':'1360x2048','3k':'2032x3040','4k':'2352x3520'},
-    portrait43: {'1k':'1008x1344','1.5k':'1296x1728','2k':'1536x2048','3k':'2160x2880','4k':'2448x3264'},
-    landscape43: {'1k':'1344x1008','1.5k':'1728x1296','2k':'2048x1536','3k':'2880x2160','4k':'3264x2448'},
-    landscape: {'1k':'1536x1024','1.5k':'1728x1152','2k':'2048x1360','3k':'3040x2032','4k':'3520x2352'},
-    story: {'1k':'720x1280','1.5k':'960x1712','2k':'1152x2048','3k':'1616x2880','4k':'2160x3840'},
-    wide: {'1k':'1280x720','1.5k':'1712x960','2k':'2048x1152','3k':'2880x1616','4k':'3840x2160'},
-    ultrawide: {'1k':'1280x544','1.5k':'1792x768','2k':'2048x880','3k':'2880x1232','4k':'3840x1648'},
-    ultratall: {'1k':'544x1280','1.5k':'768x1792','2k':'880x2048','3k':'1232x2880','4k':'1648x3840'}
+    square: {'1k':'1024x1024','1.5k':'1536x1536','2k':'2048x2048','3k':'2496x2496','4k':'4096x4096','8k':'8192x8192'},
+    portrait: {'1k':'1024x1536','1.5k':'1152x1728','2k':'1360x2048','3k':'2032x3040','4k':'2352x3520','8k':'4704x7040'},
+    portrait43: {'1k':'1008x1344','1.5k':'1296x1728','2k':'1536x2048','3k':'2160x2880','4k':'2448x3264','8k':'4896x6528'},
+    landscape43: {'1k':'1344x1008','1.5k':'1728x1296','2k':'2048x1536','3k':'2880x2160','4k':'3264x2448','8k':'6528x4896'},
+    landscape: {'1k':'1536x1024','1.5k':'1728x1152','2k':'2048x1360','3k':'3040x2032','4k':'3520x2352','8k':'7040x4704'},
+    story: {'1k':'720x1280','1.5k':'960x1712','2k':'1152x2048','3k':'1616x2880','4k':'2160x3840','8k':'4320x7680'},
+    wide: {'1k':'1280x720','1.5k':'1712x960','2k':'2048x1152','3k':'2880x1616','4k':'3840x2160','8k':'7680x4320'},
+    ultrawide: {'1k':'1280x544','1.5k':'1792x768','2k':'2048x880','3k':'2880x1232','4k':'3840x1648','8k':'7680x3296'},
+    ultratall: {'1k':'544x1280','1.5k':'768x1792','2k':'880x2048','3k':'1232x2880','4k':'1648x3840','8k':'3296x7680'}
 };
 const API_RATIO_VALUES = {
     square:'1:1',
@@ -485,8 +489,8 @@ const API_RATIO_VALUES = {
     ultrawide:'21:9',
     ultratall:'9:21'
 };
-const RES_LONG_SIDE = { '1k':1536, '1.5k':1792, '2k':2048, '3k':2880, '4k':3840 };
-const RES_PIXEL_LIMIT = { '1k':1572864, '1.5k':2621440, '2k':4194304, '3k':6220800, '4k':8294400 };
+const RES_LONG_SIDE = { '1k':1536, '1.5k':1792, '2k':2048, '3k':2880, '4k':3840, '8k':8192 };
+const RES_PIXEL_LIMIT = { '1k':1572864, '1.5k':2621440, '2k':4194304, '3k':6220800, '4k':8294400, '8k':67108864 };
 function tr(key){ return window.StudioI18n?.t ? window.StudioI18n.t(key) : key; }
 function trf(key, values={}){
     return Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), tr(key));
@@ -579,7 +583,7 @@ function smartMediaPreviewUrl(itemOrUrl, size=512){
         return `/api/media-preview?w=${width}&url=${encodeURIComponent(raw)}`;
     }
     if(!raw.startsWith('/output/') && !raw.startsWith('/assets/') && !raw.startsWith('/api/storage-files/')) return displayUrl;
-    if(!/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|mp4|webm|mov|m4v|avi|mkv)(\?|#|$)/i.test(raw)) return displayUrl;
+    if(!/\.(png|jpe?g|webp|bmp|avif|tiff?|mp4|webm|mov|m4v|avi|mkv)(\?|#|$)/i.test(raw)) return displayUrl;
     const width = Math.max(64, Math.min(2048, Math.round(Number(size) || 512)));
     return `/api/media-preview?w=${width}&url=${encodeURIComponent(raw)}`;
 }
@@ -837,10 +841,77 @@ function smartApiResolutionOptions(providerId, model){
     const ml = String(model || '').trim().toLowerCase();
     if(ml === 'dola-seedream-5.0-flash') return ['1k', '1.5k', '2k'];
     if(ml.includes('seedream') && ml.includes('v5.5')) return ['1k', '1.5k', '2k', '3k', '4k'];
+    if(isSoonStudioProviderId(providerId) && ml.includes('nano-banana-3')) return ['1k', '2k', '4k', '8k'];
     return ['1k', '2k', '4k'];
 }
 function supportsExtendedQuality(model){
     return /gpt-?image-?2(?:\.\d+)?-(?:sunburst|flare|vip)/i.test(String(model || '').trim());
+}
+function isGrsaiProviderId(providerId){
+    const pid = String(providerId || '').trim().toLowerCase();
+    if(pid === 'grsai') return true;
+    const p = typeof apiProviderById === 'function' ? apiProviderById(providerId) : null;
+    if(!p) return false;
+    if(String(p.image_request_mode || '').trim().toLowerCase() === 'grsai') return true;
+    const base = String(p.base_url || '').trim().toLowerCase();
+    return base.includes('grsaiapi.com') || base.includes('grsai.dakka.com.cn');
+}
+function isSoonStudioProviderId(providerId){
+    const pid = String(providerId || '').trim().toLowerCase();
+    if(pid === 'soonstudio') return true;
+    const p = typeof apiProviderById === 'function' ? apiProviderById(providerId) : null;
+    if(!p) return false;
+    const base = String(p.base_url || '').trim().toLowerCase();
+    return base.includes('soonstudio.ai');
+}
+function smartApiOutputFormatProfile(providerId, model){
+    const ml = String(model || '').trim().toLowerCase();
+    if(!ml) return null;
+    if(isGrsaiProviderId(providerId)){
+        if(ml === 'gpt-image-2.6'){
+            return {formats:['png','gif','svg'], defaultFormat:'png', supportsGifTiming:false, gifMaxFrames:0, svgSingleOnly:false};
+        }
+        if(ml === 'gpt-image-2.6-flare' || ml === 'gpt-image-2.6-sunburst'){
+            return {formats:['png','gif'], defaultFormat:'png', supportsGifTiming:false, gifMaxFrames:0, svgSingleOnly:false};
+        }
+        return null;
+    }
+    if(isSoonStudioProviderId(providerId)){
+        if(ml === 'gpt-image-2.6-sunburst' || ml === 'gpt-image-2.6-flare'){
+            return {formats:['png','jpeg','webp','gif','svg'], defaultFormat:'png', supportsGifTiming:true, gifMaxFrames:16, svgSingleOnly:true};
+        }
+        if(ml === 'gpt-image-2.6'){
+            return {formats:['png','jpeg','webp','gif'], defaultFormat:'png', supportsGifTiming:true, gifMaxFrames:64, svgSingleOnly:false};
+        }
+        if(ml.includes('nano-banana-3')){
+            return {formats:['png','jpeg','webp','svg'], defaultFormat:'png', supportsGifTiming:false, gifMaxFrames:0, svgSingleOnly:false};
+        }
+        return null;
+    }
+    return null;
+}
+function normalizeSmartOutputFormatSettings(target=settings){
+    if(!target || typeof target !== 'object') return target;
+    const profile = smartApiOutputFormatProfile(target.provider_id, target.model);
+    if(!profile){
+        target.outputFormat = 'png';
+        return target;
+    }
+    let fmt = String(target.outputFormat || profile.defaultFormat || 'png').trim().toLowerCase();
+    if(fmt === 'jpg') fmt = 'jpeg';
+    if(!profile.formats.includes(fmt)) fmt = profile.defaultFormat || 'png';
+    target.outputFormat = fmt;
+    if(profile.supportsGifTiming){
+        const rawFrames = Number(target.gifFrameCount);
+        target.gifFrameCount = Number.isFinite(rawFrames) && rawFrames > 0
+            ? Math.max(2, Math.min(profile.gifMaxFrames || 16, Math.round(rawFrames)))
+            : 9;
+        const rawDur = Number(target.gifFrameDurationMs);
+        target.gifFrameDurationMs = Number.isFinite(rawDur) && rawDur > 0
+            ? Math.max(20, Math.min(2000, Math.round(rawDur / 10) * 10))
+            : 200;
+    }
+    return target;
 }
 function mediaItemForStorage(item){
     if(!item || typeof item !== 'object') return item;
@@ -1414,6 +1485,7 @@ function playGenerationCompleteSound(){
 function selectedNode(){ return nodes.find(n => n.id === selectedId) || null; }
 function clearSelection(){
     savePromptDraftForCurrent();
+    if(typeof closeSmartToolbarPopovers === 'function') closeSmartToolbarPopovers();
     selectedId = '';
     selectedIds = [];
     selectedImage = {nodeId:'', index:-1};
@@ -2457,10 +2529,18 @@ function syncNodeLineageAndStageBadges(stageInfoMap, lineageState){
         const nid = el.dataset.id;
         const scopeId = smartGroupScopeId(nid) || nid;
         const info = stageInfoMap?.get(nid) || stageInfoMap?.get(scopeId) || null;
-        if(info && info.stageLabel && !isSmartGroupCompactMember(nodes.find(n => n.id === nid))){
-            if(el.dataset.iterStage !== info.stageLabel) el.dataset.iterStage = info.stageLabel;
+        const stageLabel = (info && info.stageLabel && !isSmartGroupCompactMember(nodes.find(n => n.id === nid)))
+            ? String(info.stageLabel)
+            : '';
+        if(stageLabel){
+            if(el.dataset.iterStage !== stageLabel) el.dataset.iterStage = stageLabel;
         } else if(el.hasAttribute('data-iter-stage')){
             el.removeAttribute('data-iter-stage');
+        }
+        const stageBadgeEl = el.querySelector('.node-outer-stage');
+        if(stageBadgeEl){
+            if(stageBadgeEl.textContent !== stageLabel) stageBadgeEl.textContent = stageLabel;
+            stageBadgeEl.hidden = !stageLabel;
         }
         const isAnc = activeLineage && (lineage.ancestors.has(nid) || lineage.ancestors.has(scopeId)) && !isNodeSelected(nid);
         const isDesc = activeLineage && (lineage.descendants.has(nid) || lineage.descendants.has(scopeId)) && !isNodeSelected(nid);
@@ -3216,6 +3296,7 @@ function sanitizeSmartApiSelection(target=settings){
         const allowAuto = isGptImageAutoSizeModel(target.model);
         if(!target.resolution) target.resolution = allowAuto ? defaultSmartApiResolution(target.model) : '1k';
         if(!allowAuto && target.resolution === 'auto') target.resolution = '1k';
+        normalizeSmartOutputFormatSettings(target);
     }
     if(target.videoProvider){
         const models = providerVideoModels(target.videoProvider);
@@ -3249,6 +3330,45 @@ function volcengineVideoModels(){
     const provider = (apiProviders || []).find(p => p.id === 'volcengine');
     return [...new Set(provider?.video_models || DEFAULT_VIDEO_MODELS)];
 }
+function videoModelDisplayLabel(providerId, model){
+    const key = String(model || '').trim();
+    if(!key) return '';
+    const provider = videoProviderById(providerId);
+    const mapped = provider?.model_names?.[key];
+    return String(mapped || '').trim() || key;
+}
+function videoModelDurationSpec(model, resolution=''){
+    const lower = String(model || '').trim().toLowerCase();
+    const resLower = String(resolution || '').trim().toLowerCase();
+    if(lower === 'minimax-h3'){
+        const maxSec = resLower === '1080p' ? 10 : 15;
+        return { min:1, max:maxSec, quick: resLower === '1080p' ? [3, 5, 8, 10] : [3, 5, 8, 10, 12, 15] };
+    }
+    if(lower === 'happywan' || lower === 'alibaba:happywan@0' || lower.startsWith('klingai:kling-video@4.5')){
+        const minSec = lower.startsWith('klingai:kling-video@4.5') ? 3 : 2;
+        return { min:minSec, max:45, quick:[5, 8, 10, 15, 20, 30, 45] };
+    }
+    if(lower === 'bytedance/seedance-2.5-flash'){
+        return { min:4, max:30, quick:[4, 5, 8, 10, 15, 20, 30] };
+    }
+    return { min:1, max:60, quick:[3, 4, 5, 6, 8, 10, 12, 15] };
+}
+function videoModelResolutionOptions(model){
+    const lower = String(model || '').trim().toLowerCase();
+    if(lower === 'minimax-h3'){
+        return [['', '自动 (768P)'], ['480p', '480P'], ['768p', '768P'], ['1080p', '1080P (≤10s)']];
+    }
+    if(lower === 'happywan' || lower === 'alibaba:happywan@0'){
+        return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
+    }
+    if(lower.startsWith('klingai:kling-video@4.5')){
+        return [['', '自动 (1080P)'], ['480p', '480P (草稿)'], ['1080p', '1080P']];
+    }
+    if(lower === 'bytedance/seedance-2.5-flash'){
+        return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P']];
+    }
+    return [['', tr('smart.videoResAuto')], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
+}
 function renderVideoProviderControl(providers){
     const current = (providers || []).find(p => p.id === settings.videoProvider) || videoProviderById(settings.videoProvider);
     return `<div class="smart-control provider-control">
@@ -3262,29 +3382,31 @@ function renderVideoProviderControl(providers){
     </div>`;
 }
 function renderVideoModelControl(models){
+    const currentLabel = videoModelDisplayLabel(settings.videoProvider, settings.videoModel) || tr('smart.model');
     return `<div class="smart-control model-control">
-        <button class="smart-pill" type="button"><i data-lucide="film"></i><span class="sub">${escapeHtml(settings.videoModel || tr('smart.model'))}</span></button>
+        <button class="smart-pill" type="button" title="${escapeAttr(settings.videoModel || '')}"><i data-lucide="film"></i><span class="sub">${escapeHtml(currentLabel)}</span></button>
         <div class="smart-popover compact-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.videoModel'))}</div>
             <div class="model-list">
-                ${models.map(m => `<button type="button" class="direct-option ${m === settings.videoModel ? 'active' : ''}" data-smart-param="videoModel" data-smart-value="${escapeHtml(m)}"><span>${escapeHtml(m)}</span></button>`).join('') || `<div class="muted-note">${escapeHtml(tr('smart.noVideoModel'))}</div>`}
+                ${models.map(m => `<button type="button" class="direct-option ${m === settings.videoModel ? 'active' : ''}" data-smart-param="videoModel" data-smart-value="${escapeHtml(m)}" title="${escapeAttr(m)}"><span>${escapeHtml(videoModelDisplayLabel(settings.videoProvider, m))}</span></button>`).join('') || `<div class="muted-note">${escapeHtml(tr('smart.noVideoModel'))}</div>`}
             </div>
         </div>
     </div>`;
 }
 function renderVideoDurationControl(){
-    const v = Math.max(1, Math.min(60, Number(settings.videoDuration) || 5));
-    const quick = [3, 4, 5, 6, 8, 10, 12, 15];
+    const spec = videoModelDurationSpec(settings.videoModel, settings.videoResolution);
+    const v = Math.max(spec.min, Math.min(spec.max, Number(settings.videoDuration) || 5));
+    settings.videoDuration = v;
     return `<div class="smart-control duration-control" title="${escapeHtml(tr('smart.videoDurationTip'))}">
         <button class="smart-pill" type="button"><i data-lucide="timer"></i><span>${v}s</span></button>
         <div class="smart-popover compact-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.videoDuration'))}</div>
             <div class="duration-grid">
-                ${quick.map(n => `<button type="button" class="duration-option ${n === v ? 'active' : ''}" data-smart-param="videoDuration" data-smart-value="${n}">${n}s</button>`).join('')}
+                ${spec.quick.map(n => `<button type="button" class="duration-option ${n === v ? 'active' : ''}" data-smart-param="videoDuration" data-smart-value="${n}">${n}s</button>`).join('')}
             </div>
             <label class="duration-custom">
                 <span>${escapeHtml(tr('smart.custom'))}</span>
-                <input type="number" min="1" max="60" step="1" data-param="videoDuration" value="${v}">
+                <input type="number" min="${spec.min}" max="${spec.max}" step="1" data-param="videoDuration" value="${v}">
             </label>
         </div>
     </div>`;
@@ -3307,8 +3429,12 @@ function renderVideoAspectControl(){
     </div>`;
 }
 function renderVideoResolutionControl(){
-    const options = [['', tr('smart.videoResAuto')], ['480p','480P'], ['720p','720P'], ['1080p','1080P']];
-    const value = settings.videoResolution || '';
+    const options = videoModelResolutionOptions(settings.videoModel);
+    let value = settings.videoResolution || '';
+    if(!options.some(([optVal]) => optVal === value)){
+        value = '';
+        settings.videoResolution = '';
+    }
     const labelMap = Object.fromEntries(options);
     return `<div class="smart-control resolution-control">
         <button class="smart-pill" type="button"><i data-lucide="monitor"></i><span>${escapeHtml(labelMap[value] || value || tr('smart.videoResAuto'))}</span></button>
@@ -3319,6 +3445,73 @@ function renderVideoResolutionControl(){
             </div>
         </div>
     </div>`;
+}
+function videoModelCapabilities(providerId, model){
+    const pid = String(providerId || '').trim().toLowerCase();
+    const m = String(model || '').trim().toLowerCase();
+    const none = {
+        enhancePrompt:false,
+        enableUpsample:false,
+        generateAudio:false,
+        cameraFixed:false,
+        watermark:false,
+        multimodal:false,
+        frameRoles:false,
+        trustedAsset:false
+    };
+    const all = {
+        enhancePrompt:true,
+        enableUpsample:true,
+        generateAudio:true,
+        cameraFixed:true,
+        watermark:true,
+        multimodal:true,
+        frameRoles:true,
+        trustedAsset:true
+    };
+    if((typeof isJimengProviderId === 'function' && isJimengProviderId(providerId)) || pid.includes('jimeng')){
+        return {...none, multimodal:true, frameRoles:true};
+    }
+    const provider = (pid && pid !== 'volcengine' && typeof videoProviderById === 'function')
+        ? videoProviderById(providerId)
+        : null;
+    const baseUrl = String(provider?.base_url || '').trim().toLowerCase();
+    if(pid === 'volcengine' || baseUrl.includes('volces.com')){
+        return {...none, generateAudio:true, cameraFixed:true, watermark:true, multimodal:true, frameRoles:true, trustedAsset:true};
+    }
+    if(pid === 'soonstudio' || baseUrl.includes('soonstudio.ai')){
+        if(m.startsWith('klingai:kling-video@4.5')) return {...none, frameRoles:true};
+        if(m.includes('happywan')) return {...none, generateAudio:true, frameRoles:true};
+        if(m.includes('seedance')) return {...none, generateAudio:true, multimodal:true, frameRoles:true};
+        return {...none, generateAudio:true, multimodal:true, frameRoles:true};
+    }
+    if(pid === 'grsai' || baseUrl.includes('grsai') || baseUrl.includes('dakka.com.cn')){
+        if(m === 'minimax-h3') return {...none, enhancePrompt:true, frameRoles:true};
+        return {...none, generateAudio:true, frameRoles:true};
+    }
+    if(pid === 'apimart' || baseUrl.includes('apimart')){
+        if(m.includes('veo3.1') || m.includes('veo-3.1')) return {...none};
+        return {...none, generateAudio:true, frameRoles:true, trustedAsset:true};
+    }
+    if(pid === 'runninghub'){
+        return {...none, generateAudio:true, watermark:true, frameRoles:true};
+    }
+    if(pid === 'yuli' || baseUrl.includes('yuli.host')){
+        if(m.includes('veo3.1')) return {...none, watermark:true};
+        return {...none, enableUpsample:true, watermark:true};
+    }
+    if(pid === 'tudou' || baseUrl.includes('tudou')){
+        if(m.includes('grok')) return {...none};
+        if(m.includes('pixverse')) return {...none, frameRoles:true};
+        return {...none, generateAudio:true};
+    }
+    if(pid === 'agnes' || m.includes('agnes')){
+        return {...none, multimodal:true, frameRoles:true};
+    }
+    if(pid === 'lingjing'){
+        return {...none, watermark:true};
+    }
+    return all;
 }
 function renderVideoToggleControl(key, label){
     const on = !!settings[key];
@@ -3342,6 +3535,19 @@ function renderVideoTrustedAssetControl(){
         <button type="button" class="smart-pill trusted-src-pill ${src === 'manual' ? 'active' : ''}" data-trusted-source="manual" title="手动输入媒体 URL 或 asset:// 地址"><i data-lucide="link"></i><span>输入网址</span></button>
     </div>`;
     return html;
+}
+function renderVideoCapabilityToggles(providerId, model){
+    const caps = videoModelCapabilities(providerId, model);
+    const parts = [];
+    if(caps.enhancePrompt) parts.push(renderVideoToggleControl('videoEnhancePrompt', tr('smart.videoEnhancePrompt')));
+    if(caps.enableUpsample) parts.push(renderVideoToggleControl('videoEnableUpsample', tr('smart.videoUpsample')));
+    if(caps.generateAudio) parts.push(renderVideoToggleControl('videoGenerateAudio', tr('smart.videoGenerateAudio')));
+    if(caps.cameraFixed) parts.push(renderVideoToggleControl('videoCameraFixed', tr('smart.videoCameraFixed')));
+    if(caps.watermark) parts.push(renderVideoToggleControl('videoWatermark', tr('smart.videoWatermark')));
+    if(caps.multimodal) parts.push(renderVideoToggleControl('videoMultimodal', tr('smart.videoMultimodal')));
+    if(caps.frameRoles) parts.push(renderVideoToggleControl('videoUseFrameRoles', tr('smart.videoUseFrameRoles')));
+    if(caps.trustedAsset) parts.push(renderVideoTrustedAssetControl());
+    return parts.join('');
 }
 function optionHtml(value, label, selected){
     return `<option value="${escapeHtml(value)}" ${String(value) === String(selected) ? 'selected' : ''}>${escapeHtml(label ?? value)}</option>`;
@@ -3512,12 +3718,14 @@ function renderApiParams(){
     if(!settings.model || !models.includes(settings.model)) settings.model = models[0] || '';
     // 切换平台/模型时保留用户已选的分辨率（记忆），normalizeApiSizeSettings 只会修正非法的 auto。
     normalizeApiSizeSettings('');
+    normalizeSmartOutputFormatSettings(settings);
     const outpaintLocked = settings.outpaintResolutionLocked === true;
     dynamicParams.innerHTML = `
         ${renderProviderControl(providers)}
         ${renderModelControl(models)}
         ${renderSizePickerControl('', true)}
         ${renderQualityControl()}
+        ${renderOutputFormatControl()}
         ${renderCountVisualControl()}
         ${isJimengProviderId(settings.provider_id) ? renderJimengUpscaleControl() : ''}
     `;
@@ -3542,14 +3750,7 @@ function renderApiVideoParams(){
         ${renderVideoResolutionControl()}
         ${renderVideoAspectControl()}
         ${renderVideoDurationControl()}
-        ${renderVideoToggleControl('videoEnhancePrompt', tr('smart.videoEnhancePrompt'))}
-        ${renderVideoToggleControl('videoEnableUpsample', tr('smart.videoUpsample'))}
-        ${renderVideoToggleControl('videoGenerateAudio', tr('smart.videoGenerateAudio'))}
-        ${renderVideoToggleControl('videoCameraFixed', tr('smart.videoCameraFixed'))}
-        ${renderVideoToggleControl('videoWatermark', tr('smart.videoWatermark'))}
-        ${renderVideoToggleControl('videoMultimodal', tr('smart.videoMultimodal'))}
-        ${renderVideoToggleControl('videoUseFrameRoles', tr('smart.videoUseFrameRoles'))}
-        ${isJimengProviderId(settings.videoProvider) ? '' : renderVideoTrustedAssetControl()}
+        ${renderVideoCapabilityToggles(settings.videoProvider, settings.videoModel)}
     `;
 }
 function renderVolcengineParams(){
@@ -3580,14 +3781,7 @@ function renderVolcengineVideoParams(){
         ${renderVideoResolutionControl()}
         ${renderVideoAspectControl()}
         ${renderVideoDurationControl()}
-        ${renderVideoToggleControl('videoEnhancePrompt', tr('smart.videoEnhancePrompt'))}
-        ${renderVideoToggleControl('videoEnableUpsample', tr('smart.videoUpsample'))}
-        ${renderVideoToggleControl('videoGenerateAudio', tr('smart.videoGenerateAudio'))}
-        ${renderVideoToggleControl('videoCameraFixed', tr('smart.videoCameraFixed'))}
-        ${renderVideoToggleControl('videoWatermark', tr('smart.videoWatermark'))}
-        ${renderVideoToggleControl('videoMultimodal', tr('smart.videoMultimodal'))}
-        ${renderVideoToggleControl('videoUseFrameRoles', tr('smart.videoUseFrameRoles'))}
-        ${renderVideoTrustedAssetControl()}
+        ${renderVideoCapabilityToggles('volcengine', settings.videoModel)}
     `;
 }
 function renderRunningHubParams(){
@@ -4048,6 +4242,40 @@ function renderQualityControl(){
             <div class="seg-row">
                 ${Object.entries(labels).map(([k, l]) => `<button type="button" class="${k === value ? 'active' : ''}" data-smart-param="quality" data-smart-value="${escapeHtml(k)}">${escapeHtml(l)}</button>`).join('')}
             </div>
+        </div>
+    </div>`;
+}
+function renderOutputFormatControl(){
+    const profile = smartApiOutputFormatProfile(settings.provider_id, settings.model);
+    if(!profile) return '';
+    normalizeSmartOutputFormatSettings(settings);
+    const value = settings.outputFormat || profile.defaultFormat || 'png';
+    const frames = Number(settings.gifFrameCount || 9);
+    const durMs = Number(settings.gifFrameDurationMs || 200);
+    const pillSuffix = (profile.supportsGifTiming && value === 'gif') ? ` · ${frames}f` : '';
+    const gifSection = (profile.supportsGifTiming && value === 'gif') ? `
+        <div class="format-gif-fields">
+            <label class="format-gif-row">
+                <span>${escapeHtml(tr('smart.gifFrameCount'))} (2-${profile.gifMaxFrames})</span>
+                <input type="number" min="2" max="${profile.gifMaxFrames}" step="1" data-param="gifFrameCount" value="${frames}">
+            </label>
+            <label class="format-gif-row">
+                <span>${escapeHtml(tr('smart.gifFrameDuration'))} (20-2000)</span>
+                <input type="number" min="20" max="2000" step="10" data-param="gifFrameDurationMs" value="${durMs}">
+            </label>
+        </div>` : '';
+    const svgHint = (profile.svgSingleOnly && value === 'svg')
+        ? `<div class="format-hint">${escapeHtml(tr('smart.svgSingleHint'))}</div>` : '';
+    const cols = Math.min(5, Math.max(2, profile.formats.length));
+    return `<div class="smart-control output-format-control">
+        <button class="smart-pill" type="button" title="${escapeAttr(tr('smart.outputFormat'))}"><i data-lucide="file-image"></i><span>${escapeHtml(value.toUpperCase() + pillSuffix)}</span></button>
+        <div class="smart-popover compact-popover">
+            <div class="smart-popover-title">${escapeHtml(tr('smart.outputFormat'))}</div>
+            <div class="seg-row" style="grid-template-columns:repeat(${cols}, minmax(0, 1fr));">
+                ${profile.formats.map(fmt => `<button type="button" class="${fmt === value ? 'active' : ''}" data-smart-param="outputFormat" data-smart-value="${escapeHtml(fmt)}">${escapeHtml(fmt.toUpperCase())}</button>`).join('')}
+            </div>
+            ${gifSection}
+            ${svgHint}
         </div>
     </div>`;
 }
@@ -4698,10 +4926,13 @@ function smartComfyRandomValue(field){
     return Math.floor(value);
 }
 function setDynamicSetting(key, value){
-    const numericKeys = new Set(['count','width','height','videoDuration','enhanceStrength','enhanceUpscaleRes','editUpscaleRes','customRatioWidth','customRatioHeight','customWidth','customHeight','msCustomRatioWidth','msCustomRatioHeight','msCustomWidth','msCustomHeight']);
-    const layoutKeys = new Set(['provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoProvider','videoModel','videoAspect','videoResolution','comfyMode','comfyWorkflow','quality','count','enhanceUpscaleRes','editUpscaleRes','jimengUpscaleRes','rhConfigKey','rhPayment','rhInstanceType']);
+    const numericKeys = new Set(['count','width','height','videoDuration','enhanceStrength','enhanceUpscaleRes','editUpscaleRes','customRatioWidth','customRatioHeight','customWidth','customHeight','msCustomRatioWidth','msCustomRatioHeight','msCustomWidth','msCustomHeight','gifFrameCount','gifFrameDurationMs']);
+    const layoutKeys = new Set(['provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoProvider','videoModel','videoAspect','videoResolution','comfyMode','comfyWorkflow','quality','outputFormat','count','enhanceUpscaleRes','editUpscaleRes','jimengUpscaleRes','rhConfigKey','rhPayment','rhInstanceType']);
     settings[key] = numericKeys.has(key) && value !== '' ? Number(value) : value;
     if(key === 'provider_id') settings.model = '';
+    if(key === 'provider_id' || key === 'model' || key === 'outputFormat' || key === 'gifFrameCount' || key === 'gifFrameDurationMs'){
+        normalizeSmartOutputFormatSettings(settings);
+    }
     if(key === 'videoProvider') settings.videoModel = '';
     if(key === 'videoMultimodal') settings._videoMultimodalUserSet = true;
     if(key === 'videoMultimodal' && settings.videoMultimodal) settings.videoUseFrameRoles = false;
@@ -4755,6 +4986,7 @@ function setDynamicSetting(key, value){
 }
 function closeAllSmartPopovers(){
     document.querySelectorAll('.smart-control.pinned, .smart-control.interacting').forEach(c => c.classList.remove('pinned', 'interacting'));
+    if(typeof closeSmartToolbarPopovers === 'function') closeSmartToolbarPopovers();
 }
 // 悬浮打开弹层后点了里面的参数：标记 interacting，让它熬过重渲染不收起；鼠标真正离开该控件时才关闭。
 function markControlInteracting(el){
@@ -10097,9 +10329,9 @@ function nodeBodyHtml(node, layout){
         const maxHeight = visibleRows * Number(layout.thumb || 96) + Math.max(0, visibleRows - 1) * 8;
         return `<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${selectedImage.nodeId === node.id && selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`).join('')}</div>${smartPendingStatusStripHtml(node)}`;
     }
-    if(imgs[0]) return `<div class="image-wrap has-outside-image-name ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${imageNameBadgeHtml(imgs[0], {outside:true})}${imageResolutionBadgeHtml(imgs[0])}<button class="mini-x image-delete" type="button" data-image-index="0" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>${smartPendingStatusStripHtml(node)}`;
+    if(imgs[0]) return `<div class="image-wrap ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}</div>${smartPendingStatusStripHtml(node)}`;
     return `<div class="node-drop" data-upload-action="files">
-        <span class="upload-node-main"><i data-lucide="upload-cloud"></i></span>
+        <span class="upload-node-main"><i data-lucide="image-plus"></i></span>
         <span class="upload-node-title">${escapeHtml(tr('smart.createImportNode'))}</span>
         <span class="upload-node-sub">拖拽 / 粘贴 / 点击上传</span>
     </div>`;
@@ -10144,30 +10376,638 @@ function smartNodeToolbarImageIndex(node){
     }
     return 0;
 }
+const SMART_GROUP_COLOR_PRESETS = [
+    {id:'default', label:'默认石墨', swatch:'#71717a'},
+    {id:'blue', label:'雾蓝', swatch:'#3b82f6'},
+    {id:'violet', label:'薰衣草紫', swatch:'#8b5cf6'},
+    {id:'emerald', label:'森绿', swatch:'#10b981'},
+    {id:'amber', label:'琥珀金', swatch:'#f59e0b'},
+    {id:'rose', label:'玫瑰红', swatch:'#f43f5e'},
+    {id:'cyan', label:'冰青', swatch:'#06b6d4'}
+];
+function smartGroupColorPreset(colorId){
+    return SMART_GROUP_COLOR_PRESETS.find(item => item.id === colorId) || SMART_GROUP_COLOR_PRESETS[0];
+}
+function smartCardResolutionText(img){
+    const w = Math.round(Number(img?.natural_w || img?.width || img?.w || 0));
+    const h = Math.round(Number(img?.natural_h || img?.height || img?.h || 0));
+    return w > 0 && h > 0 ? `${w} × ${h}` : '';
+}
+function smartCardKind(node){
+    if(!node) return 'empty';
+    if(node.type === 'smart-group') return 'group';
+    if(node.type === 'smart-prompt') return 'prompt';
+    if(node.type === 'smart-loop') return 'loop';
+    if(node.type === 'smart-minimax') return 'minimax';
+    const imgs = node.images || [];
+    const hasPendingTasks = typeof smartPendingTasks === 'function' ? smartPendingTasks(node).length > 0 : false;
+    const isPending = imgs.length === 0 && (Boolean(node.pending) || Boolean(node.queued) || Boolean(node.jimengPending?.submitId) || hasPendingTasks);
+    if(isPending) return 'pending';
+    if(!imgs.length) return 'empty';
+    if(imgs.length > 1) return 'image-group';
+    const first = typeof imageForDisplay === 'function' ? imageForDisplay(imgs[0]) : imgs[0];
+    const kind = typeof mediaKindForItem === 'function' ? mediaKindForItem(first) : 'image';
+    if(kind === 'video') return 'video';
+    if(kind === 'audio') return 'audio';
+    if(kind === 'file' || kind === 'text') return 'file';
+    return 'image';
+}
+function smartCardVisualMeta(node){
+    const cardKind = smartCardKind(node);
+    const imgs = (node?.images || []).map(img => typeof imageForDisplay === 'function' ? imageForDisplay(img) : img).filter(Boolean);
+    const firstImg = imgs[0] || null;
+    if(cardKind === 'group'){
+        const members = typeof smartGroupMembers === 'function' ? smartGroupMembers(node) : [];
+        const total = imgs.length + members.length;
+        return {
+            cardKind,
+            icon:'layout-grid',
+            typeLabel:'智能分组',
+            metaText: total ? `${total} 项` : '空分组',
+            toneClass:'tone-group'
+        };
+    }
+    if(cardKind === 'prompt'){
+        const text = String(node?.text || '').trim();
+        const segCount = node?.promptSplitEnabled && typeof promptNodePromptItems === 'function'
+            ? promptNodePromptItems(node).length
+            : 0;
+        const metaParts = [];
+        if(node?.llmEnabled) metaParts.push('LLM');
+        if(segCount) metaParts.push(`${segCount} 段`);
+        else if(text.length) metaParts.push(`${text.length} 字`);
+        return {
+            cardKind,
+            icon:node?.llmEnabled ? 'sparkles' : 'file-text',
+            typeLabel:node?.llmEnabled ? 'LLM 提示词' : '提示词',
+            metaText:metaParts.join(' · '),
+            toneClass:'tone-prompt'
+        };
+    }
+    if(cardKind === 'loop'){
+        const count = typeof smartLoopCount === 'function' ? smartLoopCount(node) : Math.max(1, Number(node?.count || 1));
+        return {
+            cardKind,
+            icon:'repeat-2',
+            typeLabel:'循环控制',
+            metaText:`${count} 轮 · ${node?.mode === 'parallel' ? '并行' : '串行'}`,
+            toneClass:'tone-loop'
+        };
+    }
+    if(cardKind === 'minimax'){
+        const segCount = Array.isArray(node?.segments) ? node.segments.length : 1;
+        return {
+            cardKind,
+            icon:'clapperboard',
+            typeLabel:'MiniMax 时间轴',
+            metaText:`${segCount} 片段`,
+            toneClass:'tone-video'
+        };
+    }
+    if(cardKind === 'pending'){
+        return {
+            cardKind,
+            icon:'loader-2',
+            typeLabel:'生成中',
+            metaText:node?.queued ? '排队中' : '生成中…',
+            toneClass:'tone-pending'
+        };
+    }
+    if(cardKind === 'empty'){
+        return {
+            cardKind,
+            icon:'image-plus',
+            typeLabel:'新建媒体',
+            metaText:'上传或生成',
+            toneClass:'tone-empty'
+        };
+    }
+    if(cardKind === 'image-group'){
+        return {
+            cardKind,
+            icon:'images',
+            typeLabel:'多图组',
+            metaText:`${imgs.length} 张`,
+            toneClass:'tone-image'
+        };
+    }
+    if(cardKind === 'video'){
+        return {
+            cardKind,
+            icon:'film',
+            typeLabel:'视频',
+            metaText:smartCardResolutionText(firstImg) || 'VIDEO',
+            toneClass:'tone-video'
+        };
+    }
+    if(cardKind === 'audio'){
+        return {
+            cardKind,
+            icon:'volume-2',
+            typeLabel:'音频',
+            metaText:'AUDIO',
+            toneClass:'tone-audio'
+        };
+    }
+    if(cardKind === 'file'){
+        const isTxt = typeof isTextMediaItem === 'function' && isTextMediaItem(firstImg);
+        return {
+            cardKind,
+            icon:'file-text',
+            typeLabel:isTxt ? '文本文件' : '文件',
+            metaText:isTxt ? 'TEXT' : 'FILE',
+            toneClass:'tone-file'
+        };
+    }
+    return {
+        cardKind:'image',
+        icon:'image',
+        typeLabel:'图片',
+        metaText:smartCardResolutionText(firstImg),
+        toneClass:'tone-image'
+    };
+}
+function smartNodeOuterBarHtml(node, titleHtml=''){
+    if(!node) return '';
+    const meta = smartCardVisualMeta(node);
+    const safeTitle = titleHtml || escapeHtml(typeof smartSemanticNodeTitle === 'function' ? smartSemanticNodeTitle(node) : (node.title || meta.typeLabel));
+    const colorPreset = meta.cardKind === 'group' ? smartGroupColorPreset(node.groupColor) : null;
+    const colorDot = colorPreset && colorPreset.id !== 'default'
+        ? `<span class="node-group-color-dot" style="background:${escapeAttr(colorPreset.swatch)}" title="${escapeAttr(colorPreset.label)}"></span>`
+        : '';
+    return `<div class="node-outer-bar ${meta.toneClass}" data-card-kind="${escapeAttr(meta.cardKind)}">
+        <div class="node-outer-left">
+            <span class="node-type-icon" title="${escapeAttr(meta.typeLabel)}"><i data-lucide="${escapeAttr(meta.icon)}"></i></span>
+            <span class="node-outer-stage" hidden></span>
+            ${colorDot}
+            <div class="node-outer-title" data-rename-node="${escapeHtml(node.id)}" title="双击修改节点名称">${safeTitle}</div>
+        </div>
+        <div class="node-outer-right">${meta.metaText ? `<span class="node-outer-meta">${escapeHtml(meta.metaText)}</span>` : '<span class="node-outer-meta"></span>'}</div>
+    </div>`;
+}
+function smartToolbarItemsHtml(node, items=[]){
+    return items.map(item => {
+        if(!item) return '';
+        if(item.type === 'sep') return '<span class="smart-toolbar-sep" aria-hidden="true"></span>';
+        if(item.type === 'star'){
+            return `<button type="button" class="smart-tb-btn is-icon-only sa-node-star-btn ${node.starred ? 'active is-active' : ''}" data-star-node="${escapeAttr(node.id)}" title="${node.starred ? '取消定稿标记' : '标记为定稿'}"><i data-lucide="star"></i></button>`;
+        }
+        if(item.type === 'popover'){
+            const btnCls = [
+                'smart-tb-btn',
+                item.primary ? 'is-primary' : '',
+                item.iconOnly ? 'is-icon-only' : '',
+                item.hasChevron ? 'has-chevron' : ''
+            ].filter(Boolean).join(' ');
+            const dotHtml = item.swatch ? `<span class="smart-tb-color-dot" style="background:${escapeAttr(item.swatch)}"></span>` : '';
+            const iconHtml = item.icon ? `<i data-lucide="${escapeAttr(item.icon)}"></i>` : '';
+            const labelHtml = !item.iconOnly && item.label ? `<span>${escapeHtml(item.label)}</span>` : '';
+            const chevHtml = item.hasChevron ? `<i class="smart-tb-chevron" data-lucide="chevron-down"></i>` : '';
+            return `<div class="smart-toolbar-dropdown" data-toolbar-dropdown="${escapeAttr(item.key)}">
+                <button type="button" class="${btnCls}" data-toolbar-popover-toggle="${escapeAttr(item.key)}" data-node-id="${escapeAttr(node.id)}" title="${escapeAttr(item.title || item.label || '')}">${dotHtml}${iconHtml}${labelHtml}${chevHtml}</button>
+                <div class="smart-toolbar-popover ${item.popoverClass || ''}" role="menu">${item.popoverHtml || ''}</div>
+            </div>`;
+        }
+        const cls = [
+            'smart-tb-btn',
+            item.primary ? 'is-primary' : '',
+            item.active ? 'is-active' : '',
+            item.danger ? 'is-danger' : '',
+            item.iconOnly ? 'is-icon-only' : ''
+        ].filter(Boolean).join(' ');
+        const actionAttr = item.groupAction
+            ? `data-smart-group-action="${escapeAttr(item.key)}"`
+            : item.nodeAction
+            ? `data-smart-node-action="${escapeAttr(item.key)}"`
+            : '';
+        return `<button type="button" class="${cls}" ${actionAttr} data-smart-card-action="${escapeAttr(item.key)}" data-node-id="${escapeAttr(node.id)}" ${item.disabled ? 'disabled' : ''} title="${escapeAttr(item.title || item.label || '')}">
+            <i data-lucide="${escapeAttr(item.icon)}"></i>${item.iconOnly ? '' : `<span>${escapeHtml(item.label || '')}</span>`}
+        </button>`;
+    }).join('');
+}
+function smartPopoverMenuHtml(nodeId, items=[]){
+    return items.map(item => {
+        if(!item) return '';
+        if(item.type === 'sep') return '<div class="smart-popover-sep"></div>';
+        return `<button type="button" class="smart-popover-item ${item.danger ? 'is-danger' : ''}" data-smart-card-action="${escapeAttr(item.key)}" data-node-id="${escapeAttr(nodeId)}" ${item.disabled ? 'disabled' : ''}>
+            <span class="smart-popover-icon ${item.toneClass || ''}"><i data-lucide="${escapeAttr(item.icon)}"></i></span>
+            <span class="smart-popover-label">${escapeHtml(item.label)}</span>
+        </button>`;
+    }).join('');
+}
+function smartGroupColorPopoverHtml(node){
+    const current = smartGroupColorPreset(node?.groupColor).id;
+    return `<div class="smart-color-popover-title">分组颜色</div>
+        <div class="smart-color-grid">${SMART_GROUP_COLOR_PRESETS.map(preset => `
+            <button type="button" class="smart-color-chip ${current === preset.id ? 'active' : ''}" data-group-color-pick="${escapeAttr(preset.id)}" data-node-id="${escapeAttr(node.id)}" title="${escapeAttr(preset.label)}">
+                <span class="smart-color-swatch" style="background:${escapeAttr(preset.swatch)}"></span>
+                <span>${escapeHtml(preset.label)}</span>
+            </button>`).join('')}
+        </div>`;
+}
+function smartCardFloatingToolbarHtml(node){
+    if(!node) return '';
+    const cardKind = smartCardKind(node);
+    const images = node.images || [];
+    const validImages = images.filter(img => img?.url);
+    const hasUpscale = typeof jimengImageProviderId === 'function' && Boolean(jimengImageProviderId());
+    if(cardKind === 'pending') return '';
+    if(cardKind === 'empty'){
+        const items = [
+            {key:'upload', icon:'upload-cloud', label:'上传媒体'},
+            {key:'open-assets', icon:'library', label:'资产库'},
+            {type:'sep'},
+            {key:'mode-image', icon:'image', label:'文生图'},
+            {key:'mode-video', icon:'film', label:'文生视频'},
+            {type:'sep'},
+            {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="empty">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'image'){
+        const morePopover = smartPopoverMenuHtml(node.id, [
+            {key:'save-asset', icon:'bookmark-plus', label:'存入资产库', toneClass:'tone-prompt'},
+            {key:'canvas', icon:'copy-plus', label:'复制为新节点', toneClass:'tone-image'},
+            {type:'sep'},
+            {key:'spawn-image', icon:'image-plus', label:'生成下游图片', toneClass:'tone-image'},
+            {key:'spawn-video', icon:'film', label:'生成下游视频', toneClass:'tone-video'},
+            {type:'sep'},
+            {key:'delete', icon:'trash-2', label:'删除节点', danger:true}
+        ]);
+        const items = [
+            {key:'to-video', icon:'clapperboard', label:'转视频'},
+            ...(hasUpscale ? [{key:'upscale', nodeAction:true, icon:'sparkles', label:typeof tr === 'function' ? tr('smart.jimengUpscaleAction') : '超清'}] : []),
+            {type:'sep'},
+            {key:'crop', nodeAction:true, icon:'crop', label:'裁剪'},
+            {key:'outpaint', nodeAction:true, icon:'expand', label:'扩图'},
+            {key:'mask', nodeAction:true, icon:'wand-2', label:'遮罩'},
+            {key:'brush', nodeAction:true, icon:'paintbrush', label:'画笔'},
+            {key:'grid', nodeAction:true, icon:'grid-3x3', label:'宫格切分'},
+            {type:'sep'},
+            {type:'star'},
+            {key:'preview', nodeAction:true, icon:'eye', iconOnly:true, title:'全屏预览'},
+            {key:'download', nodeAction:true, icon:'download', iconOnly:true, title:'下载原图'},
+            {type:'popover', key:'more', icon:'ellipsis', iconOnly:true, title:'更多操作', popoverHtml:morePopover}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="image">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'image-group'){
+        const imageCount = validImages.filter(img => mediaKindForItem(imageForDisplay(img)) === 'image').length;
+        const morePopover = smartPopoverMenuHtml(node.id, [
+            {key:'save-asset', icon:'bookmark-plus', label:'选中图存资产库', toneClass:'tone-prompt'},
+            {type:'sep'},
+            {key:'delete', icon:'trash-2', label:'删除节点', danger:true}
+        ]);
+        const items = [
+            {key:'preview', nodeAction:true, icon:'eye', label:'预览'},
+            {key:'grid', nodeAction:true, icon:'grid-3x3', label:'宫格拼接', disabled:imageCount <= 1},
+            {key:'canvas', nodeAction:true, icon:'external-link', label:'拆出选中'},
+            {type:'sep'},
+            {key:'download-zip', icon:'archive', label:'打包下载'},
+            {type:'star'},
+            {key:'download', nodeAction:true, icon:'download', iconOnly:true, title:'下载当前选中'},
+            {type:'popover', key:'more', icon:'ellipsis', iconOnly:true, title:'更多操作', popoverHtml:morePopover}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="image-group">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'video'){
+        const items = [
+            {key:'preview', nodeAction:true, icon:'play', label:'播放预览'},
+            {key:'to-video', icon:'clapperboard', label:'续写 / 参考视频', primary:true},
+            {type:'sep'},
+            {type:'star'},
+            {key:'save-asset', icon:'bookmark-plus', iconOnly:true, title:'存入资产库'},
+            {key:'canvas', nodeAction:true, icon:'copy-plus', iconOnly:true, title:'复制为新节点'},
+            {key:'download', nodeAction:true, icon:'download', iconOnly:true, title:'下载视频'},
+            {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="video">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'audio'){
+        const items = [
+            {key:'spawn-video', icon:'clapperboard', label:'用于视频配音', primary:true},
+            {key:'canvas', nodeAction:true, icon:'copy-plus', label:'复制节点'},
+            {type:'sep'},
+            {type:'star'},
+            {key:'download', nodeAction:true, icon:'download', iconOnly:true, title:'下载音频'},
+            {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="audio">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'file'){
+        const items = [
+            {key:'canvas', nodeAction:true, icon:'copy-plus', label:'复制节点'},
+            {key:'download', nodeAction:true, icon:'download', label:'下载文件'},
+            {type:'sep'},
+            {type:'star'},
+            {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="file">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'prompt'){
+        const createPopover = smartPopoverMenuHtml(node.id, [
+            {key:'prompt-spawn-image', icon:'image', label:'连接生成图片', toneClass:'tone-image'},
+            {key:'prompt-spawn-video', icon:'film', label:'连接生成视频', toneClass:'tone-video'},
+            {key:'prompt-spawn-loop', icon:'repeat-2', label:'接入循环控制', toneClass:'tone-loop'}
+        ]);
+        const items = [
+            {type:'popover', key:'prompt-create', icon:'sparkles', label:'继续创作', hasChevron:true, primary:true, popoverHtml:createPopover},
+            {type:'sep'},
+            {key:'prompt-toggle-llm', icon:'bot', label:'LLM', active:Boolean(node.llmEnabled)},
+            ...(node.llmEnabled ? [{key:'prompt-run-llm', icon:node.running ? 'loader-2' : 'play', label:node.running ? '生成中' : '运行', primary:true, disabled:Boolean(node.running)}] : []),
+            {key:'prompt-templates', icon:'library', label:'模板库'},
+            {key:'prompt-toggle-split', icon:'split', label:'拆分', active:Boolean(node.promptSplitEnabled)},
+            {type:'sep'},
+            {key:'prompt-save-preset', icon:'bookmark-plus', iconOnly:true, title:'存为提示词预设'},
+            {key:'prompt-copy', icon:'copy', iconOnly:true, title:'复制文本'},
+            {type:'star'},
+            {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="prompt">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'group'){
+        const hasContent = validImages.length > 0 || (typeof smartGroupMembers === 'function' ? smartGroupMembers(node).length > 0 : false);
+        const imageCount = validImages.length;
+        const colorPreset = smartGroupColorPreset(node.groupColor);
+        const items = [
+            {type:'popover', key:'group-color', swatch:colorPreset.swatch, icon:'', hasChevron:true, title:'分组颜色', popoverClass:'is-color-popover', popoverHtml:smartGroupColorPopoverHtml(node)},
+            {key:'arrange', groupAction:true, icon:'layout-grid', label:'整理排列', disabled:!hasContent},
+            {key:'preview', groupAction:true, icon:'eye', label:'预览', disabled:imageCount === 0},
+            {key:'grid', groupAction:true, icon:'grid-3x3', label:'宫格拼接', disabled:imageCount <= 1},
+            {type:'sep'},
+            {key:'download', groupAction:true, icon:'archive', iconOnly:true, title:'批量下载', disabled:imageCount === 0},
+            {key:'ungroup', groupAction:true, icon:'ungroup', iconOnly:true, title:'解散分组'},
+            {type:'star'},
+            {key:'run-group', icon:'play', label:'整组生成', primary:true}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-group-menu="1" data-toolbar-kind="group">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'loop'){
+        const count = typeof smartLoopCount === 'function' ? smartLoopCount(node) : Math.max(1, Number(node.count || 1));
+        const running = typeof smartCascadeIsLoopRunning === 'function' ? smartCascadeIsLoopRunning(node.id) : false;
+        const items = [
+            {key:'loop-toggle-mode', icon:'shuffle', label:node.mode === 'parallel' ? '并行' : '串行', title:'切换串行/并行执行'},
+            {key:'loop-toggle-image', icon:'images', label:'图批', active:Boolean(node.imageInput), title:'启用/关闭图片批处理输入'},
+            {key:'loop-toggle-prompt', icon:'text-cursor-input', label:'词变量', active:Boolean(node.showPrompt), title:'启用/关闭循环提示词变量'},
+            {key:'loop-spawn-downstream', icon:'arrow-right-circle', label:'接下游', title:'在右侧创建并连接下游生成节点'},
+            {type:'sep'},
+            {key:'loop-run', icon:running ? 'square' : 'play', label:running ? '停止' : `运行 ${count} 轮`, primary:!running, danger:running},
+            {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="loop">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    if(cardKind === 'minimax'){
+        const items = [
+            {key:'minimax-play', icon:node.timelinePlaying ? 'pause' : 'play', label:node.timelinePlaying ? '暂停' : '播放'},
+            {key:'minimax-add-seg', icon:'plus', label:'添加片段'},
+            {type:'sep'},
+            {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
+        ];
+        return `<div class="smart-node-floating-menu" data-smart-node-menu="1" data-toolbar-kind="minimax">${smartToolbarItemsHtml(node, items)}</div>`;
+    }
+    return '';
+}
 function smartNodeToolbarHtml(node){
-    const isImageNode = node?.type === 'smart-image' || !node?.type;
-    const images = node?.images || [];
-    if(!isImageNode || !images.some(img => img?.url)) return '';
-    const item = imageForDisplay(images[smartNodeToolbarImageIndex(node)] || images.find(img => img?.url));
-    if(!item?.url) return '';
-    const kind = mediaKindForItem(item);
-    const canEditImage = kind === 'image';
-    const imageCount = images.filter(img => mediaKindForItem(imageForDisplay(img)) === 'image' && imageForDisplay(img)?.url).length;
-    const gridLabel = imageCount > 1 ? '宫格拼接' : '宫格切分';
-    const actions = [
-        {key:'preview', icon:'eye', label:'预览', enabled:kind === 'image' || kind === 'video'},
-        {key:'crop', icon:'crop', label:'裁剪', enabled:canEditImage},
-        {key:'outpaint', icon:'expand', label:'扩图', enabled:canEditImage},
-        {key:'mask', icon:'brush', label:'遮罩', enabled:canEditImage},
-        {key:'brush', icon:'paintbrush', label:'画笔', enabled:canEditImage},
-        {key:'grid', icon:'grid-3x3', label:gridLabel, enabled:canEditImage},
-        ...(jimengImageProviderId() ? [{key:'upscale', icon:'maximize-2', label:tr('smart.jimengUpscaleAction'), enabled:canEditImage}] : []),
-        {key:'download', icon:'download', label:'下载', enabled:true}
-    ];
-    return `<div class="smart-node-floating-menu" data-smart-node-menu="1">${actions.map(action => `
-        <button type="button" data-smart-node-action="${escapeAttr(action.key)}" data-node-id="${escapeAttr(node.id)}" ${action.enabled ? '' : 'disabled'} title="${escapeAttr(action.label)}">
-            <i data-lucide="${escapeAttr(action.icon)}"></i><span>${escapeHtml(action.label)}</span>
-        </button>`).join('')}</div>`;
+    return smartCardFloatingToolbarHtml(node);
+}
+function smartGroupToolbarHtml(){
+    return '';
+}
+function closeSmartToolbarPopovers(exceptDropdown=null){
+    document.querySelectorAll('.smart-toolbar-dropdown.is-open').forEach(el => {
+        if(exceptDropdown && el === exceptDropdown) return;
+        el.classList.remove('is-open');
+    });
+}
+function focusComposerInMode(node, apiKind='image'){
+    if(!node) return;
+    selectedId = node.id;
+    selectedIds = [];
+    selectedImage = {nodeId:'', index:-1};
+    render();
+    settings = smartSettingsForNode(node);
+    if(apiKind === 'video'){
+        if(!isApiLikeEngine(settings.engine)) settings.engine = 'api';
+        settings.apiKind = 'video';
+    } else if(isApiLikeEngine(settings.engine)){
+        settings.apiKind = 'image';
+    }
+    persistActiveSmartSettings();
+    syncApiKindToggleVisibility();
+    renderDynamicParams();
+    updateComposer();
+    scheduleSave();
+    requestAnimationFrame(() => promptInput?.focus?.());
+}
+function spawnConnectedDownstreamNode(sourceNode, mode='image'){
+    if(!sourceNode) return null;
+    pushUndo();
+    const rect = nodeRect(sourceNode);
+    let created = null;
+    undoSuppressed = true;
+    try {
+        if(mode === 'loop'){
+            created = createLoopNode(Math.round(rect.x + rect.width + 180), Math.round(rect.y + rect.height / 2 - 84), {select:true, skipUndo:true});
+        } else {
+            created = createImageNodeAt({x:Math.round(rect.x + rect.width + 180), y:Math.round(rect.y + rect.height / 2)}, [], {select:true, skipUndo:true});
+            const base = cloneSmartSettings(settings || canvasDefaultSmartSettings || {});
+            if(mode === 'video'){
+                if(!isApiLikeEngine(base.engine)) base.engine = 'api';
+                base.apiKind = 'video';
+            } else if(isApiLikeEngine(base.engine)){
+                base.apiKind = 'image';
+            }
+            created.runSettings = settingsForStorage(base);
+        }
+    } finally {
+        undoSuppressed = false;
+    }
+    if(created){
+        connectInputNode(sourceNode.id, created.id);
+        commitPendingUndo();
+        selectedId = created.id;
+        selectedIds = [];
+        selectedImage = {nodeId:'', index:-1};
+        render();
+        scheduleSave();
+        if(mode !== 'loop'){
+            requestAnimationFrame(() => promptInput?.focus?.());
+        }
+    } else {
+        discardPendingUndo();
+    }
+    return created;
+}
+function runSmartCardToolbarAction(nodeId, action){
+    const node = nodes.find(n => n.id === nodeId);
+    if(!node) return;
+    closeSmartToolbarPopovers();
+    if(document.activeElement && document.activeElement.closest?.('.image-node') && ['prompt-toggle-llm', 'prompt-toggle-split', 'loop-toggle-mode', 'loop-toggle-image', 'loop-toggle-prompt'].includes(action)){
+        document.activeElement.blur?.();
+    }
+    if(action === 'delete'){
+        deleteNodeFromButton(nodeId);
+        return;
+    }
+    if(action === 'upload'){
+        selectedId = nodeId;
+        selectedIds = [];
+        selectedImage = {nodeId:'', index:-1};
+        uploadTargetId = nodeId;
+        pendingGroupUploadPoint = null;
+        pickMediaForSmartNode(nodeId);
+        return;
+    }
+    if(action === 'open-assets'){
+        toggleAssetLibrary(true);
+        return;
+    }
+    if(action === 'mode-image'){
+        focusComposerInMode(node, 'image');
+        return;
+    }
+    if(action === 'mode-video'){
+        focusComposerInMode(node, 'video');
+        return;
+    }
+    if(action === 'to-video'){
+        focusComposerInMode(node, 'video');
+        return;
+    }
+    if(action === 'spawn-image'){
+        spawnConnectedDownstreamNode(node, 'image');
+        return;
+    }
+    if(action === 'spawn-video'){
+        spawnConnectedDownstreamNode(node, 'video');
+        return;
+    }
+    if(action === 'save-asset'){
+        const index = smartNodeToolbarImageIndex(node);
+        const item = imageForDisplay(node.images?.[index] || node.images?.find(img => img?.url));
+        if(!item?.url){ toast('没有可保存的素材'); return; }
+        Promise.resolve(addUrlToAssetLibrary(item.url, item.name || smartSemanticNodeTitle(node))).catch(err => {
+            toast(err?.message || '保存资产失败');
+        });
+        return;
+    }
+    if(action === 'download-zip'){
+        zipDownloadImageItems(smartSemanticNodeTitle(node), (node.images || []).map(imageForDisplay));
+        return;
+    }
+    if(action === 'run-group'){
+        selectedId = nodeId;
+        selectedIds = [];
+        selectedImage = {nodeId:'', index:-1};
+        syncSelectionUi();
+        updateComposer();
+        runGeneration();
+        return;
+    }
+    if(action === 'prompt-spawn-image'){
+        spawnConnectedDownstreamNode(node, 'image');
+        return;
+    }
+    if(action === 'prompt-spawn-video'){
+        spawnConnectedDownstreamNode(node, 'video');
+        return;
+    }
+    if(action === 'prompt-spawn-loop'){
+        spawnConnectedDownstreamNode(node, 'loop');
+        return;
+    }
+    if(action === 'prompt-toggle-llm'){
+        node.llmEnabled = !node.llmEnabled;
+        if(node.llmEnabled){
+            node.llmProvider = resolveChatProviderId(node.llmProvider || '');
+            node.llmModel = resolveChatModel(node.llmModel || '', node.llmProvider);
+            node.h = Math.max(Number(node.h) || 0, promptNodeExpandedHeight(node));
+            node.w = Math.max(Number(node.w) || 0, 316);
+        } else {
+            node.h = promptNodeMinHeight(node);
+            node.w = Math.max(Number(node.w) || 0, 316);
+        }
+        render();
+        scheduleSave();
+        return;
+    }
+    if(action === 'prompt-run-llm'){
+        runPromptLLMNode(node.id);
+        return;
+    }
+    if(action === 'prompt-templates'){
+        editPromptPresetForNode(node);
+        return;
+    }
+    if(action === 'prompt-toggle-split'){
+        const prevExtra = promptNodeSplitExtraHeight(node);
+        node.promptSplitEnabled = node.promptSplitEnabled !== true;
+        if(node.promptSplitEnabled) node.promptSeparator = promptNodeSeparator(node);
+        syncPromptNodeHeightForSplit(node, prevExtra);
+        render();
+        scheduleSave();
+        return;
+    }
+    if(action === 'prompt-save-preset'){
+        const text = String(node.text || '').trim();
+        openPromptPresetPanel(node.id, node.promptPresetId || '', text ? {status:'可将当前文本存为新预设', tone:'ok'} : {});
+        if(text && promptPresetName && promptPresetText){
+            promptPresetName.value = smartSemanticNodeTitle(node);
+            promptPresetText.value = node.text || '';
+        }
+        return;
+    }
+    if(action === 'prompt-copy'){
+        const text = String(node.text || '').trim();
+        if(!text){ toast('暂无可复制的提示词'); return; }
+        copyTextToClipboard(text).then(ok => toast(ok ? '已复制提示词' : '复制失败'));
+        return;
+    }
+    if(action === 'loop-toggle-mode'){
+        node.mode = node.mode === 'parallel' ? 'serial' : 'parallel';
+        render();
+        scheduleSave();
+        return;
+    }
+    if(action === 'loop-toggle-image'){
+        node.imageInput = !node.imageInput;
+        fitSmartLoopNode(node);
+        render();
+        scheduleSave();
+        return;
+    }
+    if(action === 'loop-toggle-prompt'){
+        node.showPrompt = !node.showPrompt;
+        if(node.showPrompt && !smartLoopInputPromptItems(node).length && !smartLoopActivePromptFieldValues(node).length){
+            setSmartLoopPromptFieldValues(node, [smartLoopDefaultPromptText()]);
+        }
+        fitSmartLoopNode(node);
+        render();
+        scheduleSave();
+        return;
+    }
+    if(action === 'loop-spawn-downstream'){
+        spawnConnectedDownstreamNode(node, 'image');
+        return;
+    }
+    if(action === 'loop-run'){
+        if(smartCascadeIsLoopRunning(node.id)) requestSmartCascadeStop(node.id);
+        else runSmartCascadeFromLoop(node.id);
+        return;
+    }
+    if(action === 'minimax-play'){
+        world.querySelector(`.image-node[data-id="${CSS.escape(node.id)}"] [data-minimax-play-timeline]`)?.click();
+        return;
+    }
+    if(action === 'minimax-add-seg'){
+        world.querySelector(`.image-node[data-id="${CSS.escape(node.id)}"] [data-minimax-add-segment]`)?.click();
+        return;
+    }
+    if(isSmartGroupNode(node)){
+        runSmartGroupToolbarAction(nodeId, action);
+        return;
+    }
+    runSmartNodeToolbarAction(nodeId, action);
 }
 function duplicateSmartNodeMediaToCanvas(node, imageIndex){
     const source = node?.images?.[imageIndex];
@@ -10263,24 +11103,6 @@ async function runJimengUpscale(node, index){
         render();
         scheduleSave();
     }
-}
-// 智能分组顶部小菜单：整理排列 / 预览（整组左右切换）/ 宫格拼接 / 批量下载 / 解散分组。
-// 与多图节点的 smart-node-floating-menu 同款样式与定位（选中分组时浮在卡片上方）。
-function smartGroupToolbarHtml(node){
-    if(!isSmartGroupNode(node)) return '';
-    const hasContent = (node.images || []).some(img => img?.url) || smartGroupMembers(node).length > 0;
-    const imageCount = (node.images || []).filter(img => img?.url).length;
-    const actions = [
-        {key:'arrange', icon:'layout-grid', label:'整理排列', enabled:hasContent},
-        {key:'preview', icon:'eye', label:'预览', enabled:imageCount > 0},
-        {key:'grid', icon:'grid-3x3', label:'宫格拼接', enabled:imageCount > 1},
-        {key:'download', icon:'archive', label:'批量下载', enabled:imageCount > 0},
-        {key:'ungroup', icon:'ungroup', label:'解散分组', enabled:true}
-    ];
-    return `<div class="smart-node-floating-menu" data-smart-group-menu="1">${actions.map(action => `
-        <button type="button" data-smart-group-action="${escapeAttr(action.key)}" data-node-id="${escapeAttr(node.id)}" ${action.enabled ? '' : 'disabled'} title="${escapeAttr(action.label)}">
-            <i data-lucide="${escapeAttr(action.icon)}"></i><span>${escapeHtml(action.label)}</span>
-        </button>`).join('')}</div>`;
 }
 function runSmartGroupToolbarAction(nodeId, action){
     const group = nodes.find(n => n.id === nodeId);
@@ -10519,14 +11341,14 @@ function render(){
         }
         const title = escapeHtml(smartSemanticNodeTitle(node));
         const body = nodeBodyHtml(node, layout);
+        const cardMeta = smartCardVisualMeta(node);
         const starBtn = (!isEmpty && !isLoop) ? `<button class="mini-x sa-node-star-btn ${node.starred ? 'active' : ''}" type="button" data-star-node="${escapeHtml(node.id)}" title="${node.starred ? '取消定稿标记' : '标记为定稿'}"><i data-lucide="star"></i></button>` : '';
-        const deleteBtn = (isGroup || isMinimax) ? '' : `<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button>`;
         const hint = isSmartGroup ? '双击添加 · 拖入归组 · 选中后生成' : isMinimax ? 'Timeline editing' : isPending ? escapeHtml(tr('smart.hintPending')) : (imgs.length > 1 ? escapeHtml(tr('smart.hintMulti')) : imgs.length ? escapeHtml(tr('smart.hintSingle')) : escapeHtml(tr('smart.hintEmpty')));
-        const html = `<div class="${clsName}" data-id="${escapeHtml(node.id)}" style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
-
-            <div class="node-head"><div class="node-title" data-rename-node="${escapeHtml(node.id)}" title="双击修改节点名称">${title}</div><div class="node-actions">${starBtn}${deleteBtn}</div></div>
-            ${!isEmpty && !isGroup && !isMinimax ? `<div class="floating-node-actions">${starBtn}<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
-            ${smartNodeToolbarHtml(node)}${smartGroupToolbarHtml(node)}
+        const groupColorAttr = isSmartGroup ? ` data-group-color="${escapeAttr(smartGroupColorPreset(node.groupColor).id)}"` : '';
+        const html = `<div class="${clsName}" data-id="${escapeHtml(node.id)}" data-card-kind="${escapeAttr(cardMeta.cardKind)}"${groupColorAttr} style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
+            ${!isCompactMember ? smartNodeOuterBarHtml(node, title) : ''}
+            ${!isEmpty && !isGroup && !isMinimax && !isSmartGroup && !isCompactMember ? `<div class="floating-node-actions">${starBtn}<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
+            ${!isCompactMember ? smartCardFloatingToolbarHtml(node) : ''}
             ${runTimePillHtml(node)}
             <div class="node-body">${body}</div>
             ${isCompactMember && (isPrompt || isLoop) ? '<div class="smart-group-member-grab" title="拖动移出分组"></div>' : ''}
@@ -10545,7 +11367,13 @@ function render(){
         el.style.width = `${layout.width}px`;
         el.style.height = `${layout.height}px`;
         if(el.className !== clsName) el.className = clsName;
-        el.querySelectorAll('.sa-node-star-btn').forEach(btn => btn.classList.toggle('active', Boolean(node.starred)));
+        const kind = smartCardKind(node);
+        if(el.dataset.cardKind !== kind) el.dataset.cardKind = kind;
+        if(isSmartGroupNode(node)) el.dataset.groupColor = smartGroupColorPreset(node.groupColor).id;
+        el.querySelectorAll('.sa-node-star-btn').forEach(btn => {
+            btn.classList.toggle('active', Boolean(node.starred));
+            btn.classList.toggle('is-active', Boolean(node.starred));
+        });
     });
 
     // Update or mount SVG connections layer in place (skip full rebuild during pure viewport pan if <= 80 connections)
@@ -10634,6 +11462,8 @@ function render(){
                 const info = cachedNodeStageInfoMap.get(nid) || cachedNodeStageInfoMap.get(scopeId) || null;
                 if(info && info.stageLabel && !isSmartGroupCompactMember(nodes.find(n => n.id === nid))){
                     el.dataset.iterStage = info.stageLabel;
+                    const stageBadgeEl = el.querySelector('.node-outer-stage');
+                    if(stageBadgeEl){ stageBadgeEl.textContent = info.stageLabel; stageBadgeEl.hidden = false; }
                 }
             });
         }
@@ -10645,13 +11475,13 @@ function smartNodeRenderSignature(node, layout, isCompactMember, isEmpty, isGrou
     const imgs = (node.images || []).map(img => `${img?.url || ''}|${img?.name || ''}|${img?.natural_w || 0}x${img?.natural_h || 0}|${img?.mediaKind || ''}|${img?.recoverTaskId || ''}`).join(';');
     const pendingStr = (node.pendingTasks || []).map(t => `${t?.taskId || ''}:${t?.stage || ''}:${t?.recoverTaskId || ''}`).join(',');
     const extra = node.type === 'smart-prompt'
-        ? `${node.prompt || ''}|${node.text || ''}|${node.promptMode || ''}|${node.llmInstruction || ''}|${node.llmModel || ''}|${node.llmProvider || ''}|${node.llmInstructionHeight || 0}|${node.promptSplitPreviewHeight || 0}|${JSON.stringify(node.promptSegments || [])}|${JSON.stringify(node.promptRefs || [])}`
+        ? `${node.prompt || ''}|${node.text || ''}|${node.promptMode || ''}|${node.llmEnabled ? 1 : 0}|${node.llmSystemEnabled ? 1 : 0}|${node.promptSplitEnabled ? 1 : 0}|${node.promptSeparator || ''}|${node.llmInstruction || ''}|${node.llmModel || ''}|${node.llmProvider || ''}|${node.llmInstructionHeight || 0}|${node.promptSplitPreviewHeight || 0}|${JSON.stringify(node.promptSegments || [])}|${JSON.stringify(node.promptRefs || [])}`
         : node.type === 'smart-loop'
-            ? `${node.loopCount || ''}|${node.loopBatch || ''}|${node.loopMode || ''}|${JSON.stringify(node.loopPromptVars || [])}|${JSON.stringify(node.loopRunState || null)}`
+            ? `${node.count || ''}|${node.mode || ''}|${node.imageInput ? 1 : 0}|${node.showPrompt ? 1 : 0}|${node.loopCount || ''}|${node.loopBatch || ''}|${node.loopMode || ''}|${JSON.stringify(node.loopPromptVars || [])}|${JSON.stringify(node.loopRunState || null)}`
             : node.type === 'smart-minimax'
                 ? `${node.minimaxDuration || ''}|${Boolean(node.timelinePlaying)}|${JSON.stringify(node.minimaxTimeline || null)}`
                 : node.type === 'smart-group'
-                    ? `${JSON.stringify(node.items || [])}|${node.groupMode || ''}|${node._memberZoom || 1}`
+                    ? `${JSON.stringify(node.items || [])}|${node.groupMode || ''}|${node.groupColor || 'default'}|${node._memberZoom || 1}`
                     : '';
     return [
         node.type || 'smart-image',
@@ -10712,6 +11542,10 @@ function measureSmartNodeImages(targetScope=null){
                 delete image.layout_h;
                 applyThumbDisplaySizeToElement(itemEl, image, Math.max(itemEl?.clientWidth || 0, itemEl?.clientHeight || 0));
                 updateImageResolutionBadgeElement(itemEl, image);
+                if(nodeEl && !isSmartGroupNode(node) && (node.images || []).length === 1){
+                    const metaEl = nodeEl.querySelector('.node-outer-meta');
+                    if(metaEl) metaEl.textContent = smartCardResolutionText(image) || metaEl.textContent;
+                }
                 if(!isSmartGroupNode(node) && (node.images || []).length === 1 && !node.w && !node.h){
                     const layout = singleImageLayout(image, node, mediaNodeDefaultScale(node));
                     node.w = layout.width;
@@ -10742,6 +11576,10 @@ function measureSmartNodeImages(targetScope=null){
             }
             applyThumbDisplaySizeToElement(itemEl, image, Math.max(itemEl?.clientWidth || 0, itemEl?.clientHeight || 0));
             updateImageResolutionBadgeElement(itemEl, image);
+            if(nodeEl && !isSmartGroupNode(node) && (node.images || []).length === 1){
+                const metaEl = nodeEl.querySelector('.node-outer-meta');
+                if(metaEl) metaEl.textContent = smartCardResolutionText(image) || metaEl.textContent;
+            }
             if(!isSmartGroupNode(node) && (node.images || []).length === 1 && !node.w && !node.h){
                 const layout = singleImageLayout(image, node, mediaNodeDefaultScale(node));
                 node.w = layout.width;
@@ -11814,6 +12652,7 @@ function bindSingleNodeEvents(el){
         }
         el.onclick = e => {
             e.stopPropagation();
+            if(!e.target.closest('.smart-toolbar-dropdown')) closeSmartToolbarPopovers();
             if(Date.now() < suppressNodeClickUntil) return;
             const node = nodes.find(n => n.id === id);
             hideRunTimerForNode(node);
@@ -11858,7 +12697,7 @@ function bindSingleNodeEvents(el){
                 deleteNodeFromButton(id);
             });
         });
-        el.querySelectorAll('[data-smart-node-action]').forEach(btn => {
+        el.querySelectorAll('[data-toolbar-popover-toggle]').forEach(btn => {
             btn.addEventListener('mousedown', e => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -11866,15 +12705,39 @@ function bindSingleNodeEvents(el){
             btn.addEventListener('click', e => {
                 e.preventDefault();
                 e.stopPropagation();
-                runSmartNodeToolbarAction(btn.dataset.nodeId || id, btn.dataset.smartNodeAction);
+                const dropdown = btn.closest('.smart-toolbar-dropdown');
+                if(!dropdown) return;
+                const willOpen = !dropdown.classList.contains('is-open');
+                closeSmartToolbarPopovers(dropdown);
+                dropdown.classList.toggle('is-open', willOpen);
             });
         });
-        el.querySelectorAll('[data-smart-group-action]').forEach(btn => {
-            btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
+        el.querySelectorAll('[data-group-color-pick]').forEach(btn => {
+            btn.addEventListener('mousedown', e => {
+                e.preventDefault();
+                e.stopPropagation();
+            }, true);
             btn.addEventListener('click', e => {
                 e.preventDefault();
                 e.stopPropagation();
-                runSmartGroupToolbarAction(btn.dataset.nodeId || id, btn.dataset.smartGroupAction);
+                const targetGroup = nodes.find(n => n.id === (btn.dataset.nodeId || id));
+                if(!isSmartGroupNode(targetGroup)) return;
+                pushUndo();
+                targetGroup.groupColor = smartGroupColorPreset(btn.dataset.groupColorPick).id;
+                closeSmartToolbarPopovers();
+                render();
+                scheduleSave();
+            });
+        });
+        el.querySelectorAll('.smart-node-floating-menu [data-smart-card-action]').forEach(btn => {
+            btn.addEventListener('mousedown', e => {
+                e.preventDefault();
+                e.stopPropagation();
+            }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                runSmartCardToolbarAction(btn.dataset.nodeId || id, btn.dataset.smartCardAction);
             });
         });
         el.querySelectorAll('[data-jimeng-query]').forEach(btn => {
@@ -15274,6 +16137,83 @@ function scheduleComposerUpdate(delay=120){
         updateComposer();
     }, Math.max(0, Number(delay) || 0));
 }
+function composerContextMeta(node, activeSettings=settings){
+    const cardKind = smartCardKind(node);
+    const isVideoKind = Boolean(isApiLikeEngine(activeSettings?.engine) && activeSettings?.apiKind === 'video');
+    if(cardKind === 'group'){
+        return {
+            context:'group',
+            kind:isVideoKind ? 'video' : 'image',
+            icon:'layout-grid',
+            label:isVideoKind ? '分组协同生视频' : '分组协同生图',
+            placeholder:'描述如何结合分组内提示词与图片继续生成…'
+        };
+    }
+    if(cardKind === 'video'){
+        return {
+            context:'video',
+            kind:isVideoKind ? 'video' : 'image',
+            icon:'film',
+            label:isVideoKind ? '视频续写参考' : '视频参考生图',
+            placeholder:isVideoKind ? '描述视频延续动作、运镜与音效提示词…' : '结合当前视频画面继续创作图片…'
+        };
+    }
+    if(cardKind === 'audio'){
+        return {
+            context:'audio',
+            kind:isVideoKind ? 'video' : 'image',
+            icon:'volume-2',
+            label:'音频驱动',
+            placeholder:'描述结合音频对口型或氛围的画面内容…'
+        };
+    }
+    if(cardKind === 'image-group'){
+        const count = (node?.images || []).filter(img => img?.url).length;
+        return {
+            context:'image-group',
+            kind:isVideoKind ? 'video' : 'image',
+            icon:'images',
+            label:`多图融合 · ${count} 张`,
+            placeholder:isVideoKind ? '描述首尾帧/多图融合视频动态…' : '描述如何融合或参考多张图片生成新图…'
+        };
+    }
+    if(cardKind === 'image'){
+        return {
+            context:'image',
+            kind:isVideoKind ? 'video' : 'image',
+            icon:isVideoKind ? 'clapperboard' : 'wand-2',
+            label:isVideoKind ? '图生视频' : '参考改图',
+            placeholder:isVideoKind ? '描述基于当前图片的动态变化、运镜与时长效果…' : '描述想对当前图片做的修改或延续生成…'
+        };
+    }
+    return {
+        context:'empty',
+        kind:isVideoKind ? 'video' : 'image',
+        icon:isVideoKind ? 'film' : 'sparkles',
+        label:isVideoKind ? '文生视频' : '文生图',
+        placeholder:isVideoKind ? '描述想生成的视频场景、主体动作与镜头语言…' : tr('smart.promptPlaceholder')
+    };
+}
+function syncComposerContextUi(node){
+    if(!composer) return;
+    const meta = composerContextMeta(node, settings);
+    composer.dataset.composerContext = meta.context;
+    composer.dataset.composerKind = meta.kind;
+    if(composerContextBadge){
+        composerContextBadge.hidden = !node;
+        const nextIcon = meta.icon || 'sparkles';
+        const iconChanged = composerContextBadge.dataset.badgeIcon !== nextIcon || !composerContextBadge.querySelector('svg,i');
+        if(iconChanged || composerContextBadge.dataset.badgeLabel !== meta.label){
+            composerContextBadge.dataset.badgeIcon = nextIcon;
+            composerContextBadge.dataset.badgeLabel = meta.label;
+            composerContextBadge.innerHTML = `<i data-lucide="${escapeAttr(nextIcon)}"></i><span>${escapeHtml(meta.label)}</span>`;
+            if(iconChanged) refreshIcons();
+        }
+    }
+    if(promptInput && meta.placeholder && promptInput.getAttribute('data-placeholder') !== meta.placeholder){
+        promptInput.setAttribute('data-placeholder', meta.placeholder);
+    }
+}
 function updateComposer(){
     if(composerUpdateTimer){
         clearTimeout(composerUpdateTimer);
@@ -15322,6 +16262,7 @@ function updateComposer(){
         loadPromptDraft(subject);
     }
     setPromptInputLocked(false);
+    syncComposerContextUi(node);
     syncCascadeRunButton(node);
     positionComposerForNode(node);
     applyPromptHeight();
@@ -16098,6 +17039,19 @@ function promptHtmlWithMentionTokens(text, refs=[]){
         index += 1;
     }
     return html;
+}
+function renderVideoCapabilityToggles(providerId, model){
+    const caps = videoModelCapabilities(providerId, model);
+    const parts = [];
+    if(caps.enhancePrompt) parts.push(renderVideoToggleControl('videoEnhancePrompt', tr('smart.videoEnhancePrompt')));
+    if(caps.enableUpsample) parts.push(renderVideoToggleControl('videoEnableUpsample', tr('smart.videoUpsample')));
+    if(caps.generateAudio) parts.push(renderVideoToggleControl('videoGenerateAudio', tr('smart.videoGenerateAudio')));
+    if(caps.cameraFixed) parts.push(renderVideoToggleControl('videoCameraFixed', tr('smart.videoCameraFixed')));
+    if(caps.watermark) parts.push(renderVideoToggleControl('videoWatermark', tr('smart.videoWatermark')));
+    if(caps.multimodal) parts.push(renderVideoToggleControl('videoMultimodal', tr('smart.videoMultimodal')));
+    if(caps.frameRoles) parts.push(renderVideoToggleControl('videoUseFrameRoles', tr('smart.videoUseFrameRoles')));
+    if(caps.trustedAsset) parts.push(renderVideoTrustedAssetControl());
+    return parts.join('');
 }
 function snapshotRunMeta(prompt, sourceId, displayPrompt='', refs=[]){
     return {
@@ -18785,11 +19739,28 @@ async function runApiGeneration(prompt, refs, runSettings=settings){
         model:runSettings.model,
         size:sizeForRun(runSettings),
         aspect_ratio:API_RATIO_VALUES[runSettings.ratio] || ((runSettings.ratio === 'custom' || runSettings.ratio === 'source') ? String(runSettings.customRatio || '').trim() : ''),
-        resolution:['1k','1.5k','2k','3k','4k'].includes(runSettings.resolution) ? runSettings.resolution : '',
+        resolution:['1k','1.5k','2k','3k','4k','8k'].includes(runSettings.resolution) ? runSettings.resolution : '',
         quality:runSettings.quality || 'auto',
         n:1,
         reference_images:imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX)
     };
+    const formatProfile = smartApiOutputFormatProfile(runSettings.provider_id, runSettings.model);
+    if(formatProfile){
+        let fmt = String(runSettings.outputFormat || formatProfile.defaultFormat || 'png').trim().toLowerCase();
+        if(fmt === 'jpg') fmt = 'jpeg';
+        if(!formatProfile.formats.includes(fmt)) fmt = formatProfile.defaultFormat || 'png';
+        payload.output_format = fmt;
+        if(formatProfile.supportsGifTiming && fmt === 'gif'){
+            const fc = Number(runSettings.gifFrameCount);
+            if(Number.isFinite(fc) && fc > 0){
+                payload.frame_count = Math.max(2, Math.min(formatProfile.gifMaxFrames || 16, Math.round(fc)));
+            }
+            const fd = Number(runSettings.gifFrameDurationMs);
+            if(Number.isFinite(fd) && fd > 0){
+                payload.frame_duration_ms = Math.max(20, Math.min(2000, Math.round(fd / 10) * 10));
+            }
+        }
+    }
     const tasks = await Promise.all(Array.from({length:count}, () => fetch('/api/canvas-image-tasks', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(async r => {
         if(!r.ok) throw new Error(await r.text());
         return r.json();
@@ -18880,7 +19851,8 @@ async function runApiVideoGeneration(prompt, refs, runSettings=settings){
     if(!runSettings.videoModel) throw new Error(tr('smart.errNoVideoModel'));
     try {
         const uploadedRefs = applyUploadedUrlsToSmartRefs(refs, runSettings);
-        const trustedMode = Boolean(runSettings.videoTrustedAsset);
+        const caps = videoModelCapabilities(runSettings.videoProvider || 'comfly', runSettings.videoModel || 'veo3-fast');
+        const trustedMode = Boolean(caps.trustedAsset && runSettings.videoTrustedAsset);
         const trustedSource = trustedMode ? (['library','cloud','manual'].includes(runSettings.videoTrustedSource) ? runSettings.videoTrustedSource : 'library') : 'none';
         // 仅「素材库链接」来源才走 asset:// 认证地址 + 后端可信素材路由；上传云端/手动网址走普通直链。
         const useAssetUris = trustedSource === 'library';
@@ -18897,7 +19869,7 @@ async function runApiVideoGeneration(prompt, refs, runSettings=settings){
         };
         const refImages = imageRefsOnly(uploadedRefs).map((ref, i) => {
             const item = {url:effUrl(ref), name:ref.name || `图${i + 1}`};
-            if(runSettings.videoUseFrameRoles){
+            if(caps.frameRoles && runSettings.videoUseFrameRoles){
                 if(i === 0) item.role = 'first_frame';
                 else if(i === 1) item.role = 'last_frame';
             }
@@ -18905,26 +19877,28 @@ async function runApiVideoGeneration(prompt, refs, runSettings=settings){
         });
         // 云端上传/手动链接只替换素材 URL，不能改变原引用的媒体类型。
         // 否则图片的云端 URL 会被无条件塞进 videos，导致 APIMart 把 PNG 当参考视频解析。
+        const maxAudios = /happywan/i.test(runSettings.videoModel || '') ? 10 : 3;
         const refVideos = videoRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean);
-        const refAudios = audioRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean).slice(0, 3);
+        const refAudios = audioRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean).slice(0, maxAudios);
         if(mismatchedAsset) toast('部分认证素材属于其它平台，已回退为普通素材。切换到对应平台的视频接口才能用 asset:// 认证地址。');
+        const durSpec = typeof videoModelDurationSpec === 'function' ? videoModelDurationSpec(runSettings.videoModel, runSettings.videoResolution) : { min:1, max:60 };
         const payload = {
             prompt,
             provider_id: runSettings.videoProvider || 'comfly',
             model: runSettings.videoModel || 'veo3-fast',
-            duration: Math.max(1, Math.min(60, Number(runSettings.videoDuration) || 5)),
+            duration: Math.max(durSpec.min, Math.min(durSpec.max, Number(runSettings.videoDuration) || 5)),
             aspect_ratio: runSettings.videoAspect || '16:9',
             resolution: runSettings.videoResolution || '',
             images: refImages,
             videos: refVideos,
             audios: refAudios,
-            enhance_prompt: Boolean(runSettings.videoEnhancePrompt),
-            enable_upsample: Boolean(runSettings.videoEnableUpsample),
-            watermark: Boolean(runSettings.videoWatermark),
-            camerafixed: Boolean(runSettings.videoCameraFixed),
-            generate_audio: Boolean(runSettings.videoGenerateAudio),
-            multimodal: Boolean(runSettings.videoMultimodal),
-            trusted_asset: useAssetUris
+            enhance_prompt: Boolean(caps.enhancePrompt && runSettings.videoEnhancePrompt),
+            enable_upsample: Boolean(caps.enableUpsample && runSettings.videoEnableUpsample),
+            watermark: Boolean(caps.watermark && runSettings.videoWatermark),
+            camerafixed: Boolean(caps.cameraFixed && runSettings.videoCameraFixed),
+            generate_audio: Boolean(caps.generateAudio && runSettings.videoGenerateAudio),
+            multimodal: Boolean(caps.multimodal && runSettings.videoMultimodal),
+            trusted_asset: Boolean(caps.trustedAsset && useAssetUris)
         };
         const result = await fetch('/api/canvas-video', {
             method:'POST',
@@ -20106,8 +21080,8 @@ function closeCreateMenu(){
 }
 function compatiblePortDropTypes(sourceNode, fromPort){
     const items = [
-        {type:'image', icon:'image', label:'图片 / 生成'},
-        {type:'prompt', icon:'text-cursor-input', label:'提示词'}
+        {type:'image', icon:'image', toneClass:'tone-image', label:'图片 / 生成'},
+        {type:'prompt', icon:'file-text', toneClass:'tone-prompt', label:'提示词'}
     ];
     const isOut = fromPort === 'out';
     if(isOut){
@@ -20115,13 +21089,13 @@ function compatiblePortDropTypes(sourceNode, fromPort){
             || sourceNode?.type === 'smart-prompt'
             || (isSmartGroupNode(sourceNode) && (imagesForNode(sourceNode).some(img => img?.url) || promptTextItemsForNode(sourceNode).some(Boolean)))
             || (sourceNode?.type === 'smart-loop' && (sourceNode.imageInput || sourceNode.showPrompt));
-        if(loopOk) items.push({type:'loop', icon:'repeat-2', label:'循环'});
-        items.push({type:'group', icon:'group', label:'智能分组'});
-        items.push({type:'minimax', icon:'clapperboard', label:'MiniMax 视频'});
+        if(loopOk) items.push({type:'loop', icon:'repeat-2', toneClass:'tone-loop', label:'循环'});
+        items.push({type:'group', icon:'layout-grid', toneClass:'tone-group', label:'智能分组'});
+        items.push({type:'minimax', icon:'clapperboard', toneClass:'tone-video', label:'MiniMax 视频'});
     } else if(sourceNode?.type !== 'smart-loop'){
-        items.push({type:'loop', icon:'repeat-2', label:'循环'});
-        items.push({type:'group', icon:'group', label:'智能分组'});
-        items.push({type:'minimax', icon:'clapperboard', label:'MiniMax 视频'});
+        items.push({type:'loop', icon:'repeat-2', toneClass:'tone-loop', label:'循环'});
+        items.push({type:'group', icon:'layout-grid', toneClass:'tone-group', label:'智能分组'});
+        items.push({type:'minimax', icon:'clapperboard', toneClass:'tone-video', label:'MiniMax 视频'});
     }
     return items;
 }
@@ -20179,7 +21153,7 @@ function openPortDropMenu(drag, worldPoint, event){
     const items = compatiblePortDropTypes(sourceNode, drag.fromPort);
     portDropMenu.innerHTML = `<div class="port-drop-menu-list">${items.map(item => `
         <button class="port-drop-menu-item" type="button" data-port-drop-type="${escapeAttr(item.type)}">
-            <span class="smart-menu-icon-box"><i data-lucide="${escapeAttr(item.icon)}"></i></span>
+            <span class="smart-menu-icon-box ${escapeAttr(item.toneClass || '')}"><i data-lucide="${escapeAttr(item.icon)}"></i></span>
             <span>${escapeHtml(item.label)}</span>
         </button>`).join('')}</div>`;
     const menuW = 192;
@@ -20333,7 +21307,7 @@ function renderNodeContextMenu(){
             <span class="node-context-menu-icon"><i data-lucide="copy-plus"></i></span><span>原地复制</span><span class="node-context-menu-kbd">${escapeHtml(mod)}D</span>
         </button>
         ${canGroup ? `<button class="node-context-menu-item" type="button" data-node-menu-action="group">
-            <span class="node-context-menu-icon"><i data-lucide="group"></i></span><span>合并为分组</span><span class="node-context-menu-kbd">${escapeHtml(mod)}G</span>
+            <span class="node-context-menu-icon tone-group"><i data-lucide="layout-grid"></i></span><span>合并为分组</span><span class="node-context-menu-kbd">${escapeHtml(mod)}G</span>
         </button>` : ''}
         <div class="node-context-menu-sep"></div>
         <button class="node-context-menu-item danger" type="button" data-node-menu-action="delete">
@@ -20495,13 +21469,14 @@ function triggerSmartQuickUpload(){
     return true;
 }
 const SMART_CANVAS_PAN_OVERLAY_SELECTOR = '.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop';
-const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.node-drop,.mini-x,.smart-node-floating-menu,.node-resize-handle,.thumb-item,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,.image-name-badge,.image-delete,.smart-group-member-grab';
-const SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR = '.mini-x,.smart-node-floating-menu,.node-resize-handle,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,[contenteditable="true"],.image-name-badge,.image-delete,.smart-group-member-grab';
+const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.node-drop,.mini-x,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.thumb-item,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,.image-name-badge,.image-delete,.smart-group-member-grab';
+const SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR = '.mini-x,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,[contenteditable="true"],.image-name-badge,.image-delete,.smart-group-member-grab';
 function beginSmartCanvasPan(e, options={}){
     if(!shell || !e || (e.button !== 0 && e.button !== 1)) return false;
     e.preventDefault();
     e.stopPropagation();
     closeCreateMenu();
+    closeSmartToolbarPopovers();
     if(document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
     didPan = false;
     panState = {
@@ -21585,6 +22560,7 @@ engineSelect.onchange = () => {
     settings.engine = engineSelect.value;
     applyRecentSmartSettingsForCurrentMode();
     syncApiKindToggleVisibility();
+    syncComposerContextUi(selectedNode());
     renderDynamicParams();
     persistActiveSmartSettings();
     scheduleSave();
@@ -21604,6 +22580,7 @@ if(apiKindToggle){
             settings.apiKind = kind;
             applyRecentSmartSettingsForCurrentMode();
             syncApiKindToggleVisibility();
+            syncComposerContextUi(selectedNode());
             renderDynamicParams();
             persistActiveSmartSettings();
             scheduleSave();
@@ -22184,6 +23161,7 @@ promptInput.addEventListener('mouseout', event => {
 mentionPicker.addEventListener('mousedown', event => event.stopPropagation());
 document.addEventListener('click', event => {
     if(!event.target.closest('.smart-control')) closeAllSmartPopovers();
+    if(!event.target.closest('.smart-toolbar-dropdown')) closeSmartToolbarPopovers();
     if(!event.target.closest('.mention-picker') && !event.target.closest('#promptInput') && !event.target.closest('[data-input-add-reference]')) closeMentionPicker();
     if(!event.target.closest('.prompt-preset-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('.prompt-preset-save')) closePromptPresetPanel();
     if(!event.target.closest('.prompt-template-panel') && !event.target.closest('.prompt-preset-edit') && !event.target.closest('#composerTemplateBtn')) closePromptTemplatePanel();

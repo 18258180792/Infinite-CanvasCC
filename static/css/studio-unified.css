@@ -328,55 +328,105 @@ html.studio-theme-dark .asset-toggle:hover {
     border-radius: 16px !important;
 }
 
-/* Selected Node Top Floating Action Menu & Bottom Composer Card (Atelier Style) */
+/* Selected Node Top Floating Action Menu & Bottom Composer Card (LibTV & Atelier Style) */
 .smart-node-floating-menu {
-    top: -46px !important;
+    top: -70px !important;
     height: 36px !important;
-    padding: 0 7px !important;
-    border-radius: 999px !important;
+    padding: 0 5px !important;
+    border-radius: 11px !important;
     gap: 2px !important;
+    overflow: visible !important;
 }
 
-.smart-node-floating-menu button {
+.smart-node-floating-menu button.smart-tb-btn {
     height: 26px !important;
-    padding: 0 9px !important;
-    border-radius: 999px !important;
+    padding: 0 8px !important;
+    border-radius: 8px !important;
     font-size: 11.5px !important;
     font-weight: 500 !important;
     letter-spacing: 0.01em !important;
 }
 
+.smart-node-floating-menu button.smart-tb-btn.is-icon-only {
+    width: 28px !important;
+    min-width: 28px !important;
+    padding: 0 !important;
+}
+
 html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu {
-    background: rgba(255, 255, 255, 0.96) !important;
+    background: rgba(255, 255, 255, 0.97) !important;
     border: 1px solid rgba(15, 23, 42, 0.09) !important;
     box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12) !important;
 }
 
-html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button {
+html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button.smart-tb-btn:not(.is-primary):not(.is-active):not(.sa-node-star-btn.active) {
     color: #3f3f46 !important;
 }
 
-html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button:hover {
-    background: rgba(15, 23, 42, 0.06) !important;
+html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button.smart-tb-btn:not(.is-primary):not(.is-danger):hover:not(:disabled) {
+    background: rgba(15, 23, 42, 0.065) !important;
     color: #09090b !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button.smart-tb-btn.is-primary {
+    background: #141519 !important;
+    color: #ffffff !important;
+    padding: 0 10px !important;
+}
+
+html:not(.theme-dark):not(.studio-theme-dark) .smart-node-floating-menu button.smart-tb-btn.is-primary:hover:not(:disabled) {
+    background: #09090b !important;
+    color: #ffffff !important;
 }
 
 html.theme-dark .smart-node-floating-menu,
 html.studio-theme-dark .smart-node-floating-menu {
-    background: rgba(26, 26, 29, 0.96) !important;
-    border: 1px solid rgba(255, 255, 255, 0.09) !important;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48) !important;
+    background: rgba(26, 27, 31, 0.97) !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52) !important;
 }
 
-html.theme-dark .smart-node-floating-menu button,
-html.studio-theme-dark .smart-node-floating-menu button {
+html.theme-dark .smart-node-floating-menu button.smart-tb-btn:not(.is-primary):not(.is-active):not(.sa-node-star-btn.active),
+html.studio-theme-dark .smart-node-floating-menu button.smart-tb-btn:not(.is-primary):not(.is-active):not(.sa-node-star-btn.active) {
     color: #c8c8cf !important;
 }
 
-html.theme-dark .smart-node-floating-menu button:hover,
-html.studio-theme-dark .smart-node-floating-menu button:hover {
+html.theme-dark .smart-node-floating-menu button.smart-tb-btn:not(.is-primary):not(.is-danger):hover:not(:disabled),
+html.studio-theme-dark .smart-node-floating-menu button.smart-tb-btn:not(.is-primary):not(.is-danger):hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.09) !important;
     color: #ffffff !important;
+}
+
+html.theme-dark .smart-node-floating-menu button.smart-tb-btn.is-primary,
+html.studio-theme-dark .smart-node-floating-menu button.smart-tb-btn.is-primary {
+    background: #f4f4f5 !important;
+    color: #111113 !important;
+    font-weight: 600 !important;
+    padding: 0 10px !important;
+}
+
+html.theme-dark .smart-node-floating-menu button.smart-tb-btn.is-primary:hover:not(:disabled),
+html.studio-theme-dark .smart-node-floating-menu button.smart-tb-btn.is-primary:hover:not(:disabled) {
+    background: #ffffff !important;
+    color: #09090b !important;
+}
+
+html.theme-dark .smart-node-floating-menu button.smart-tb-btn.sa-node-star-btn.active,
+html.studio-theme-dark .smart-node-floating-menu button.smart-tb-btn.sa-node-star-btn.active {
+    color: #fbbf24 !important;
+    background: rgba(251, 191, 36, 0.14) !important;
+}
+
+html.theme-dark .smart-node-floating-menu button.smart-tb-btn.is-active:not(.sa-node-star-btn),
+html.studio-theme-dark .smart-node-floating-menu button.smart-tb-btn.is-active:not(.sa-node-star-btn) {
+    background: rgba(255, 255, 255, 0.15) !important;
+    color: #ffffff !important;
+}
+
+html.theme-dark .smart-node-floating-menu button.smart-tb-btn.is-danger:hover:not(:disabled),
+html.studio-theme-dark .smart-node-floating-menu button.smart-tb-btn.is-danger:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.16) !important;
+    color: #fca5a5 !important;
 }
 
 /* Selected Node Frame, Ports & Hover-Only Resize Grip (Eliminate Permanent Corner Box Over Artwork) */
@@ -387,13 +437,21 @@ html.studio-theme-dark .smart-node-floating-menu button:hover {
 }
 
 html.theme-dark .image-node.empty-node,
-html.studio-theme-dark .image-node.empty-node {
-    background: #191a1d !important;
+html.studio-theme-dark .image-node.empty-node,
+html.theme-dark .image-node.prompt-smart-node,
+html.studio-theme-dark .image-node.prompt-smart-node,
+html.theme-dark .image-node.loop-smart-node,
+html.studio-theme-dark .image-node.loop-smart-node {
+    background: #18191e !important;
     border-radius: 14px !important;
 }
 
 html.theme-dark .image-node.empty-node.selected,
-html.studio-theme-dark .image-node.empty-node.selected {
+html.studio-theme-dark .image-node.empty-node.selected,
+html.theme-dark .image-node.prompt-smart-node.selected,
+html.studio-theme-dark .image-node.prompt-smart-node.selected,
+html.theme-dark .image-node.loop-smart-node.selected,
+html.studio-theme-dark .image-node.loop-smart-node.selected {
     border-color: rgba(255, 255, 255, 0.78) !important;
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44) !important;
 }

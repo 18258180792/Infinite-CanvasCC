@@ -16,14 +16,14 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.09.1.1794902612"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.12.09.1.1794902611"></script>
-    <script src="/static/js/theme.js?v=2026.12.09.1.1795234217"></script>
-    <script src="/static/js/i18n.js?v=2026.12.09.1.1794902556"></script>
-    <script src="/static/js/image-preview.js?v=2026.12.09.1.1794902564"></script>
-    <script src="/static/js/history-bulk-manager.js?v=2026.12.09.1.1794902553"></script>
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.15.1.1794902612"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.12.15.1.1794902611"></script>
+    <script src="/static/js/theme.js?v=2026.12.15.1.1795234217"></script>
+    <script src="/static/js/i18n.js?v=2026.12.15.1.1797317079"></script>
+    <script src="/static/js/image-preview.js?v=2026.12.15.1.1794902564"></script>
+    <script src="/static/js/history-bulk-manager.js?v=2026.12.15.1.1794902553"></script>
     <style>
-        @import url('/static/vendor/css/fonts.css?v=2026.12.09.1.1794902588');
+        @import url('/static/vendor/css/fonts.css?v=2026.12.15.1.1794902588');
         :root { --accent:#111827; --bg:#f9fafb; --card:#fff; --easing:cubic-bezier(0.4,0,0.2,1); }
         body { background:var(--bg); font-family:'Inter',-apple-system,sans-serif; color:var(--accent); -webkit-font-smoothing:antialiased; }
         .container-box { max-width:1280px; margin:0 auto; padding:0 40px; margin-top:50px; }
@@ -81,7 +81,7 @@
         .gallery-lightbox { background:rgba(255,255,255,.99); backdrop-filter:blur(22px) saturate(1.05); }
         @keyframes fadeIn { from{opacity:0} to{opacity:1} }
     </style>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.09.1.1795232862">
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.15.1.1795232862">
     <style>
         html:not(.studio-theme-dark) body:not(.studio-theme-dark) #lightbox.gallery-lightbox {
             background: rgba(255,255,255,.99) !important;
@@ -89,7 +89,7 @@
             -webkit-backdrop-filter: blur(22px) saturate(1.05) !important;
         }
     </style>
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.09.1.1796820386">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.15.1.1797314478">
 </head>
 <body>
     <div class="container-box min-h-screen flex flex-col">
@@ -159,6 +159,17 @@
                                 <button type="button" class="model-option count-option" data-count="2" aria-pressed="false" onclick="setCount(2)">×2</button>
                                 <button type="button" class="model-option count-option" data-count="3" aria-pressed="false" onclick="setCount(3)">×3</button>
                                 <button type="button" class="model-option count-option" data-count="4" aria-pressed="false" onclick="setCount(4)">×4</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div id="formatExtras" class="size-row" style="margin-top:2px;display:none;">
+                        <label id="outputFormatField" class="size-field">
+                            <select id="outputFormatSelect" class="size-select" onchange="setOutputFormat(this.value)" title="Output Format"></select>
+                        </label>
+                        <div id="gifTimingField" class="size-field" style="display:none;">
+                            <div class="size-pair" style="display:grid;">
+                                <input id="gifFrameCountInput" class="size-custom" style="display:block;background:#f8fafc;" type="number" min="2" max="16" step="1" value="9" title="GIF 帧数" placeholder="帧数(9)" oninput="setGifTiming()">
+                                <input id="gifFrameDurationInput" class="size-custom" style="display:block;background:#f8fafc;" type="number" min="20" max="2000" step="10" value="200" title="GIF 每帧毫秒" placeholder="每帧ms(200)" oninput="setGifTiming()">
                             </div>
                         </div>
                     </div>
@@ -283,6 +294,9 @@
         let customWidth = '';
         let customHeight = '';
         let quality = 'auto';
+        let outputFormat = 'png';
+        let gifFrameCount = 9;
+        let gifFrameDurationMs = 200;
         let outputCount = 1;
         let models = {gpt:'gpt-image-2', nano:'nano-banana-pro'};
         let allHistory = [], currentIndex = 0, currentResult = null, currentResultIdx = 0, currentLightboxData = null, currentLightboxIdx = 0, isLoading = false;
@@ -305,67 +319,76 @@
                 ['1536x1536', '1.5k'],
                 ['2048x2048', '2k'],
                 ['2496x2496', '3k'],
-                ['2880x2880', '4k']
+                ['2880x2880', '4k'],
+                ['8192x8192', '8k']
             ],
             portrait: [
                 ['1024x1536', '1k'],
                 ['1152x1728', '1.5k'],
                 ['1360x2048', '2k'],
                 ['2032x3040', '3k'],
-                ['2352x3520', '4k']
+                ['2352x3520', '4k'],
+                ['4704x7040', '8k']
             ],
             portrait43: [
                 ['1008x1344', '1k'],
                 ['1296x1728', '1.5k'],
                 ['1536x2048', '2k'],
                 ['2160x2880', '3k'],
-                ['2448x3264', '4k']
+                ['2448x3264', '4k'],
+                ['4896x6528', '8k']
             ],
             landscape43: [
                 ['1344x1008', '1k'],
                 ['1728x1296', '1.5k'],
                 ['2048x1536', '2k'],
                 ['2880x2160', '3k'],
-                ['3264x2448', '4k']
+                ['3264x2448', '4k'],
+                ['6528x4896', '8k']
             ],
             landscape: [
                 ['1536x1024', '1k'],
                 ['1728x1152', '1.5k'],
                 ['2048x1360', '2k'],
                 ['3040x2032', '3k'],
-                ['3520x2352', '4k']
+                ['3520x2352', '4k'],
+                ['7040x4704', '8k']
             ],
             story: [
                 ['720x1280', '1k'],
                 ['960x1712', '1.5k'],
                 ['1152x2048', '2k'],
                 ['1616x2880', '3k'],
-                ['2160x3840', '4k']
+                ['2160x3840', '4k'],
+                ['4320x7680', '8k']
             ],
             wide: [
                 ['1280x720', '1k'],
                 ['1712x960', '1.5k'],
                 ['2048x1152', '2k'],
                 ['2880x1616', '3k'],
-                ['3840x2160', '4k']
+                ['3840x2160', '4k'],
+                ['7680x4320', '8k']
             ],
             cinema: [
                 ['1344x576', '1k'],
                 ['1792x768', '1.5k'],
                 ['2240x960', '2k'],
                 ['2880x1232', '3k'],
-                ['3840x1648', '4k']
+                ['3840x1648', '4k'],
+                ['7680x3296', '8k']
             ],
             tall: [
                 ['576x1344', '1k'],
                 ['768x1792', '1.5k'],
                 ['960x2240', '2k'],
                 ['1232x2880', '3k'],
-                ['1648x3840', '4k']
+                ['1648x3840', '4k'],
+                ['3296x7680', '8k']
             ]
         };
-        const RES_LONG_SIDE = { '1k': 1536, '1.5k': 1792, '2k': 2048, '3k': 2880, '4k': 3840 };
-        const RES_PIXEL_LIMIT = { '1k': 1572864, '1.5k': 2621440, '2k': 4194304, '3k': 6220800, '4k': 8294400 };
+        const RES_LONG_SIDE = { '1k': 1536, '1.5k': 1792, '2k': 2048, '3k': 2880, '4k': 3840, '8k': 8192 };
+        const RES_PIXEL_LIMIT = { '1k': 1572864, '1.5k': 2621440, '2k': 4194304, '3k': 6220800, '4k': 8294400, '8k': 67108864 };
 
         function uniqueModels(list){
             const seen = new Set();
@@ -455,11 +478,13 @@
 
             const isExtendedGptQuality = isGpt2 && /(sunburst|flare|vip)/i.test(ml);
             const isSoonStudioGpt26Ratio = isSoonStudio && ml === 'gpt-image-2.6';
-            const maxRefs = isPureT2I ? 0 : (isSingleRef ? 1 : (reqMode === 'openai-video-proxy' ? 6 : MAX_REFERENCE_SLOTS));
+            const isSoonStudioNb3 = isSoonStudio && ml.includes('nano-banana-3');
+            if(isSoonStudioNb3) endpointTag = '文生图 /generations · 改图 /edits';
+            const maxRefs = isPureT2I ? 0 : (isSingleRef ? 1 : (reqMode === 'openai-video-proxy' ? 6 : (isSoonStudioNb3 ? 14 : MAX_REFERENCE_SLOTS)));
             let qualityMode = 'none';
             if(isDalle3) qualityMode = 'dalle3';
             else if(isExtendedGptQuality) qualityMode = 'gpt-extended';
-            else if(isSoonStudioGpt26Ratio) qualityMode = 'none';
+            else if(isSoonStudioGpt26Ratio || isSoonStudioNb3) qualityMode = 'none';
             else if((proto === 'api' || proto === 'apimart') && !isDalle2 && !isChatImage && !(isSoonStudio && isSeedream) && reqMode !== 'grsai' && reqMode !== 'openai-json' && reqMode !== 'openai-video-proxy') {
                 qualityMode = 'gpt';
             }
@@ -476,6 +501,9 @@
                 defaultRes = '2k';
             } else if(isSoonStudioGpt26Ratio){
                 resolutions = ['auto', '1k'];
+                defaultRes = '1k';
+            } else if(isSoonStudioNb3){
+                resolutions = ['1k', '2k', '4k', '8k'];
                 defaultRes = '1k';
             } else if(proto === 'volcengine' && isSeedream){
                 resolutions = ['2k', '4k', 'custom'];
@@ -509,9 +537,33 @@
                     ? uiText('支持 1 张参考图 · 自动转换为 OpenAI 要求的方形 RGBA PNG', '1 reference image · auto-converted to square RGBA PNG')
                     : uiText(`支持最多 ${maxRefs} 张参考图 · PNG/JPG/WEBP 直传，GIF/BMP/AVIF 自动无损转码`, `Up to ${maxRefs} refs · PNG/JPG/WEBP + auto GIF/BMP/AVIF transcoding`));
 
+            const isGrsai = reqMode === 'grsai' || String(p.id || '').toLowerCase() === 'grsai' || base.includes('grsaiapi.com') || base.includes('grsai.dakka.com.cn');
+            let outputFormats = [];
+            let supportsGifTiming = false;
+            let gifMaxFrames = 0;
+            let svgSingleOnly = false;
+            if(isGrsai){
+                if(ml === 'gpt-image-2.6') outputFormats = ['png', 'gif', 'svg'];
+                else if(ml === 'gpt-image-2.6-flare' || ml === 'gpt-image-2.6-sunburst') outputFormats = ['png', 'gif'];
+            } else if(isSoonStudio){
+                if(ml === 'gpt-image-2.6-sunburst' || ml === 'gpt-image-2.6-flare'){
+                    outputFormats = ['png', 'jpeg', 'webp', 'gif', 'svg'];
+                    supportsGifTiming = true;
+                    gifMaxFrames = 16;
+                    svgSingleOnly = true;
+                } else if(ml === 'gpt-image-2.6'){
+                    outputFormats = ['png', 'jpeg', 'webp', 'gif'];
+                    supportsGifTiming = true;
+                    gifMaxFrames = 64;
+                } else if(ml.includes('nano-banana-3')){
+                    outputFormats = ['png', 'jpeg', 'webp', 'svg'];
+                }
+            }
+
             return {
                 proto, reqMode, endpointTag, maxRefs, qualityMode,
                 resolutions, defaultRes, allowedRatios, formatNote,
+                outputFormats, supportsGifTiming, gifMaxFrames, svgSingleOnly,
                 isGpt2, isGpt1, isDalle3, isDalle2, isNanoOrGemini, isSeedream, isSoonStudio, isChatImage
             };
         }
@@ -561,6 +613,9 @@
                 const tags = [profile.endpointTag];
                 if(profile.maxRefs === 0) tags.push(uiText('纯文生图', 'T2I Only'));
                 else tags.push(uiText(`参考图 ≤${profile.maxRefs}`, `Refs ≤${profile.maxRefs}`));
+                if(profile.outputFormats?.length){
+                    tags.push(uiText(`格式: ${profile.outputFormats.map(f => f.toUpperCase()).join('/')}`, `Format: ${profile.outputFormats.map(f => f.toUpperCase()).join('/')}`));
+                }
                 if(profile.maxRefs > 0) tags.push(uiText('GIF/BMP自动转码', 'GIF Auto-Convert'));
                 capTags.innerHTML = tags.map(t => `<span class="model-cap-tag">${escapeHtml(t)}</span>`).join('');
             }
@@ -614,6 +669,36 @@
             }
             syncCountButtons();
 
+            const fmtExtras = document.getElementById('formatExtras');
+            const fmtSelect = document.getElementById('outputFormatSelect');
+            const gifField = document.getElementById('gifTimingField');
+            const fcInput = document.getElementById('gifFrameCountInput');
+            const fdInput = document.getElementById('gifFrameDurationInput');
+            const supportedFormats = Array.isArray(profile.outputFormats) ? profile.outputFormats : [];
+            if(fmtExtras && fmtSelect){
+                if(!supportedFormats.length){
+                    outputFormat = 'png';
+                    fmtExtras.style.display = 'none';
+                    if(gifField) gifField.style.display = 'none';
+                } else {
+                    if(!supportedFormats.includes(outputFormat)) outputFormat = supportedFormats[0] || 'png';
+                    const fmtPrefix = tr('online.outputFormat');
+                    fmtSelect.innerHTML = supportedFormats.map(fmt => `<option value="${escapeHtml(fmt)}">${escapeHtml(`${fmtPrefix}: ${fmt.toUpperCase()}`)}</option>`).join('');
+                    fmtSelect.value = outputFormat;
+                    const showGifTiming = Boolean(profile.supportsGifTiming && outputFormat === 'gif');
+                    if(gifField) gifField.style.display = showGifTiming ? '' : 'none';
+                    if(showGifTiming){
+                        const maxF = profile.gifMaxFrames || 16;
+                        gifFrameCount = Math.max(2, Math.min(maxF, Math.round(Number(gifFrameCount) || 9)));
+                        gifFrameDurationMs = Math.max(20, Math.min(2000, Math.round((Number(gifFrameDurationMs) || 200) / 10) * 10));
+                        if(fcInput){ fcInput.max = String(maxF); fcInput.value = String(gifFrameCount); }
+                        if(fdInput){ fdInput.value = String(gifFrameDurationMs); }
+                    }
+                    fmtExtras.style.display = '';
+                    fmtExtras.classList.toggle('single-col', !showGifTiming);
+                }
+            }
+
             const resSelect = document.getElementById('resolutionSelect');
             if(resSelect){
                 if(!profile.resolutions.includes(resolution)){
@@ -628,6 +713,7 @@
                     '2k': '2K',
                     '3k': '3K',
                     '4k': '4K',
+                    '8k': '8K',
                     custom: tr('online.customSize'),
                 };
                 resSelect.innerHTML = profile.resolutions.map(v => `<option value="${v}">${escapeHtml(resLabels[v] || v.toUpperCase())}</option>`).join('');
@@ -660,6 +746,24 @@
             updateSizeUI();
         }
         function setQuality(next){ quality = next || 'auto'; }
+        function setOutputFormat(next){
+            outputFormat = String(next || 'png').trim().toLowerCase() || 'png';
+            updateAdaptivePanel();
+        }
+        function setGifTiming(){
+            const profile = currentModelProfile();
+            const maxF = profile.gifMaxFrames || 16;
+            const fcEl = document.getElementById('gifFrameCountInput');
+            const fdEl = document.getElementById('gifFrameDurationInput');
+            const fc = Number(fcEl?.value);
+            if(Number.isFinite(fc) && fc > 0){
+                gifFrameCount = Math.max(2, Math.min(maxF, Math.round(fc)));
+            }
+            const fd = Number(fdEl?.value);
+            if(Number.isFinite(fd) && fd > 0){
+                gifFrameDurationMs = Math.max(20, Math.min(2000, Math.round(fd / 10) * 10));
+            }
+        }
         function syncCountButtons(){
             const wrap = document.getElementById('countSelect');
             if(!wrap) return;
@@ -1133,6 +1237,13 @@
                     reference_images: activeRefs,
                 };
                 if(profile.qualityMode !== 'none') reqBody.quality = quality;
+                if(profile.outputFormats?.length){
+                    reqBody.output_format = outputFormat || 'png';
+                    if(profile.supportsGifTiming && reqBody.output_format === 'gif'){
+                        reqBody.frame_count = Math.max(2, Math.min(profile.gifMaxFrames || 16, Math.round(Number(gifFrameCount) || 9)));
+                        reqBody.frame_duration_ms = Math.max(20, Math.min(2000, Math.round((Number(gifFrameDurationMs) || 200) / 10) * 10));
+                    }
+                }
 
                 let result = null;
                 const taskResp = await fetch('/api/canvas-image-tasks', {
