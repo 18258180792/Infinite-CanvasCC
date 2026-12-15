@@ -22,7 +22,10 @@ const runBtn = document.getElementById('runBtn');
 const cascadeRunBtn = document.getElementById('cascadeRunBtn');
 const fileInput = document.getElementById('fileInput');
 const apiKindToggle = document.getElementById('apiKindToggle');
-const composerContextBadge = document.getElementById('composerContextBadge');
+const engineDropdown = document.getElementById('engineDropdown');
+const engineSelectBtn = document.getElementById('engineSelectBtn');
+const engineSelectLabel = document.getElementById('engineSelectLabel');
+const engineSelectMenu = document.getElementById('engineSelectMenu');
 const inputThumbsRow = document.getElementById('inputThumbsRow');
 const SMART_UPLOAD_MAX = 20;
 const SMART_REFERENCE_IMAGE_MAX = 20;
@@ -105,6 +108,7 @@ let promptSplitResizeState = null;
 let thumbDragState = null;
 let uploadTargetId = '';
 let pendingGroupUploadPoint = null;
+let pendingUploadGroupId = '';
 let mentionRange = null;
 let mentionAnchorEl = null;
 let mentionInsertMode = 'token';
@@ -1544,6 +1548,11 @@ function nodeScale(node){
     return Number.isFinite(v) && v > 0 ? v : 1;
 }
 const MEDIA_NODE_DEFAULT_SCALE = 2;
+const SINGLE_MEDIA_MIN_WIDTH = 300;
+const SINGLE_MEDIA_MAX_WIDTH = 520;
+const SINGLE_MEDIA_BASE_MAX_HEIGHT = 440;
+const SINGLE_MEDIA_TALL_MAX_HEIGHT = 960;
+const SINGLE_MEDIA_MIN_HEIGHT = 96;
 const MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE = 1.6;
 const MEDIA_GROUP_DEFAULT_SCALE = 0.8;
 const ZOOM_PREVIEW_NODE_DEFAULT_SCALE = 1;
@@ -1885,32 +1894,35 @@ function copyMediaSizeFields(source, target={}){
     return target;
 }
 function singleImageLayout(image, node, scale){
-    const explicitW = Number(node?.w);
-    const explicitH = Number(node?.h);
-    if(Number.isFinite(explicitW) && explicitW > 24 && Number.isFinite(explicitH) && explicitH > 24){
-        return {cols:1, rows:1, width:Math.round(explicitW), height:Math.round(explicitH), thumb:Math.round(96 * scale), single:true};
+    const thumbSize = Math.round(96 * MEDIA_NODE_DEFAULT_SCALE);
+    if(typeof isAudioMediaItem === 'function' && isAudioMediaItem(image)){
+        return {cols:1, rows:1, width:340, height:156, thumb:thumbSize, single:true};
     }
-    // 音频没有自然宽高，否则会套用图片的 260x180 默认框，导致卡片四周大片空白。给一个贴合内容的紧凑尺寸。
-    if(isAudioMediaItem(image)){
-        return {cols:1, rows:1, width:Math.round(288 * scale), height:Math.round(150 * scale), thumb:Math.round(96 * scale), single:true};
+    if(typeof isFileMediaItem === 'function' && typeof isTextMediaItem === 'function' && (isFileMediaItem(image) || isTextMediaItem(image))){
+        return {cols:1, rows:1, width:320, height:200, thumb:thumbSize, single:true};
     }
     const layoutSize = mediaLayoutSize(image);
     const naturalW = layoutSize.width;
     const naturalH = layoutSize.height;
     if(naturalW > 0 && naturalH > 0){
-        const maxW = 260 * scale;
-        const maxH = 220 * scale;
-        const fit = Math.min(maxW / naturalW, maxH / naturalH);
+        const fit = Math.min(SINGLE_MEDIA_MAX_WIDTH / naturalW, SINGLE_MEDIA_BASE_MAX_HEIGHT / naturalH);
+        let width = Math.round(naturalW * fit);
+        let height = Math.round(naturalH * fit);
+        if(width < SINGLE_MEDIA_MIN_WIDTH){
+            width = SINGLE_MEDIA_MIN_WIDTH;
+            height = Math.min(SINGLE_MEDIA_TALL_MAX_HEIGHT, Math.round(width * (naturalH / naturalW)));
+        }
+        height = Math.max(SINGLE_MEDIA_MIN_HEIGHT, height);
         return {
             cols:1,
             rows:1,
-            width:Math.max(72, Math.round(naturalW * fit)),
-            height:Math.max(72, Math.round(naturalH * fit)),
-            thumb:Math.round(96 * scale),
+            width,
+            height,
+            thumb:thumbSize,
             single:true
         };
     }
-    return {cols:1, rows:1, width:Math.round(260*scale), height:Math.round(180*scale), thumb:Math.round(96*scale), single:true};
+    return {cols:1, rows:1, width:380, height:280, thumb:thumbSize, single:true};
 }
 function groupImageGridLayout(count, explicitW, explicitH, maxThumb, pad=32, gap=8, maxVisibleRows=MEDIA_GROUP_MAX_VISIBLE_ROWS){
     let best = null;
@@ -2069,7 +2081,8 @@ function promptNodeLayoutSize(node){
     if(isSmartGroupCompactMember(node) && Number.isFinite(explicitW) && explicitW > 24 && Number.isFinite(explicitH) && explicitH > 24){
         return {width:Math.round(explicitW), height:Math.round(explicitH)};
     }
-    const width = !Number.isFinite(explicitW) || explicitW === 360 ? 316 : explicitW;
+    const rawWidth = !Number.isFinite(explicitW) || explicitW === 360 ? 316 : explicitW;
+    const width = Math.max(316, rawWidth);
     const fallbackH = promptNodeMinHeight(node);
     const legacyExpandedH = node?.llmSystemEnabled ? 344 : 292;
     const height = !Number.isFinite(explicitH) || explicitH === 194 || explicitH === oldCollapsedH || explicitH === oldExpandedH || explicitH === legacyExpandedH
@@ -2126,15 +2139,25 @@ function imageLayout(images, scale=1, node=null){
     const count = (images || []).length;
     const s = node?.type === 'smart-image' || !node?.type ? mediaNodeDefaultScale(node) : (Number.isFinite(scale) && scale > 0 ? scale : 1);
     if(count === 0){
+        const pending = Number(node?.pending) > 0 || Boolean(node?.queued);
+        if(!pending){
+            return {
+                cols:1,
+                rows:1,
+                width:EMPTY_UPLOAD_NODE_WIDTH,
+                height:EMPTY_UPLOAD_NODE_HEIGHT,
+                thumb:Math.round(96*s),
+                single:true
+            };
+        }
         const explicitW = Number(node?.w);
         const explicitH = Number(node?.h);
-        const pending = Number(node?.pending) > 0 || Boolean(node?.queued);
-        const fallbackW = pending ? 260 * s : EMPTY_UPLOAD_NODE_WIDTH;
-        const fallbackH = pending ? 180 * s : EMPTY_UPLOAD_NODE_HEIGHT;
+        const fallbackW = Math.max(SINGLE_MEDIA_MIN_WIDTH, Math.round(260 * s));
+        const fallbackH = Math.round(180 * s);
         return {
             cols:1,
             rows:1,
-            width:Math.round(Number.isFinite(explicitW) && explicitW > 24 ? explicitW : fallbackW),
+            width:Math.round(Number.isFinite(explicitW) && explicitW > 24 ? Math.max(SINGLE_MEDIA_MIN_WIDTH, explicitW) : fallbackW),
             height:Math.round(Number.isFinite(explicitH) && explicitH > 24 ? explicitH : fallbackH),
             thumb:Math.round(96*s),
             single:true
@@ -2145,26 +2168,16 @@ function imageLayout(images, scale=1, node=null){
     const cell = thumb + 8;
     const PAD = 32; // group-node has 16px padding on each side
     const grid = images.find(img => img?.grid?.type === 'grid-split')?.grid;
-    const explicitW = Number(node?.w);
-    const explicitH = Number(node?.h);
     if(grid){
         const cols = Math.max(1, Number(grid.cols || 1));
         const rows = Math.max(1, Number(grid.rows || 1));
         const visibleRows = Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, rows);
-        if(Number.isFinite(explicitW) && explicitW > 40 && Number.isFinite(explicitH) && explicitH > 40){
-            const fittedThumb = Math.max(28, Math.floor(Math.min((explicitW - PAD - (cols - 1) * 8) / cols, (explicitH - PAD - (visibleRows - 1) * 8) / visibleRows)));
-            return {cols, rows, visibleRows, width:Math.round(explicitW), height:visibleRows * (fittedThumb + 8) - 8 + PAD, thumb:fittedThumb};
-        }
-        return {cols, rows, visibleRows, width:Math.max(Math.round(226*s), cols * cell + PAD), height:visibleRows * cell - 8 + PAD, thumb};
+        return {cols, rows, visibleRows, width:Math.max(320, Math.round(226*s), cols * cell + PAD), height:visibleRows * cell - 8 + PAD, thumb};
     }
     const cols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(count))));
     const rows = Math.ceil(count / cols);
     const visibleRows = Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, rows);
-    if(Number.isFinite(explicitW) && explicitW > 40 && Number.isFinite(explicitH) && explicitH > 40){
-        const fitted = groupImageGridLayout(count, explicitW, explicitH, thumb, PAD, 8);
-        return {cols:fitted.cols, rows:fitted.rows, visibleRows:fitted.visibleRows, width:Math.round(explicitW), height:fitted.visibleRows * (fitted.thumb + 8) - 8 + PAD, thumb:fitted.thumb};
-    }
-    const width = Math.max(Math.round(226*s), cols * cell + PAD);
+    const width = Math.max(320, Math.round(226*s), cols * cell + PAD);
     const height = visibleRows * cell - 8 + PAD;
     return {cols, rows, visibleRows, width, height, thumb};
 }
@@ -3684,6 +3697,28 @@ function restoreDynamicParamsScroll(snapshot){
     apply();
     requestAnimationFrame(apply);
 }
+function syncEngineSelectUi(){
+    if(!engineSelect) return;
+    const options = [...(engineSelect.options || [])];
+    const currentVal = engineSelect.value || settings.engine || 'api';
+    const activeOpt = options.find(opt => opt.value === currentVal) || options[0];
+    if(engineSelectLabel && activeOpt){
+        const i18nKey = activeOpt.getAttribute('data-i18n');
+        const text = (i18nKey && window.StudioI18n?.t) ? tr(i18nKey) : (activeOpt.textContent || currentVal);
+        engineSelectLabel.textContent = text;
+    }
+    if(engineSelectMenu){
+        engineSelectMenu.innerHTML = `<div class="model-list">${options.map(opt => {
+            const i18nKey = opt.getAttribute('data-i18n');
+            const text = (i18nKey && window.StudioI18n?.t) ? tr(i18nKey) : (opt.textContent || opt.value);
+            const active = opt.value === currentVal;
+            return `<button type="button" class="direct-option engine-select-option ${active ? 'active' : ''}" role="option" aria-selected="${active ? 'true' : 'false'}" data-engine-value="${escapeAttr(opt.value)}"><span>${escapeHtml(text)}</span></button>`;
+        }).join('')}</div>`;
+    }
+    if(engineSelectBtn){
+        engineSelectBtn.setAttribute('aria-expanded', engineDropdown?.classList?.contains('pinned') ? 'true' : 'false');
+    }
+}
 function renderDynamicParams(){
     if(!dynamicParams) return;
     const keepOpen = openControlState();
@@ -3692,6 +3727,7 @@ function renderDynamicParams(){
     settings.apiKind = settings.apiKind === 'video' ? 'video' : 'image';
     clearVolcengineSelectionOutsideVolcengine(settings);
     engineSelect.value = settings.engine;
+    syncEngineSelectUi();
     syncApiKindToggleVisibility();
     if(settings.engine === 'api'){
         if(settings.apiKind === 'video') renderApiVideoParams();
@@ -4027,8 +4063,10 @@ function ratioIconClass(value){
     if(value === 'portrait43') return 'r-portrait43';
     if(value === 'landscape') return 'r-landscape';
     if(value === 'landscape43') return 'r-landscape43';
-    if(value === 'wide' || value === 'ultrawide') return 'r-wide';
-    if(value === 'story' || value === 'ultratall') return 'r-story';
+    if(value === 'wide') return 'r-wide';
+    if(value === 'story') return 'r-story';
+    if(value === 'ultrawide') return 'r-ultrawide';
+    if(value === 'ultratall') return 'r-ultratall';
     if(value === 'source') return 'r-source';
     if(value === 'custom') return 'r-custom';
     return '';
@@ -4159,39 +4197,62 @@ function renderSizePickerControl(prefix='', includeSource=false){
     const resKey = prefix ? `${prefix}Resolution` : 'resolution';
     const customRatioKey = prefix ? `${prefix}CustomRatio` : 'customRatio';
     if(settings[ratioKey] === 'source') applySourceRatioToSettings(prefix);
-    const scope = sizePickerScope(prefix);
+    const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
+    let scope = sizePickerScope(prefix);
+    if(!allowAuto && scope === 'auto') scope = 'preset';
     const options = (!prefix && settings.engine === 'api')
         ? ['auto', ...smartApiResolutionOptions(settings.provider_id, settings.model)]
         : ['1k','2k','4k'];
-    const currentRes = settings[resKey] || ((!prefix && settings.engine === 'api') ? defaultSmartApiResolution(settings.model) : '1k');
+    const presetResOptions = options.filter(v => v !== 'auto');
+    const currentRes = presetResOptions.includes(settings[resKey])
+        ? settings[resKey]
+        : (presetResOptions.includes(sizePickerDefaultResolution(prefix)) ? sizePickerDefaultResolution(prefix) : (presetResOptions[0] || '1k'));
     const currentRatio = settings[ratioKey] || 'square';
-    const currentCustomRatio = settings[customRatioKey] || (currentRatio === 'source' ? sourceImageRatioLabel(prefix) : '');
-    const allowAuto = !prefix && settings.engine === 'api' && settings.apiKind !== 'video' && isGptImageAutoSizeModel(settings.model);
+    const sourceRatioText = sourceImageRatioLabel(prefix);
+    const currentCustomRatio = settings[customRatioKey] || (currentRatio === 'source' ? sourceRatioText : '');
+    const currentPixelRaw = scope === 'preset' ? (apiImageSize(currentRatio, currentRes, currentCustomRatio, '') || '') : '';
+    const currentPixelLabel = currentPixelRaw ? currentPixelRaw.replace(/x/i, ' × ') : '';
     const ratios = [
-        ['square','1:1','正方形'], ['portrait','2:3','竖图'], ['landscape','3:2','横图'], ['portrait43','3:4','竖图'], ['landscape43','4:3','横图'],
-        ['story','9:16','竖屏'], ['wide','16:9','宽屏'], ['ultrawide','21:9','超宽'], ['ultratall','9:21','超竖'],
-        ...(includeSource ? [['source', sourceImageRatioLabel(prefix) || '原图', '适配输入']] : [])
+        ['square','1:1','正方形'], ['story','9:16','竖屏'], ['wide','16:9','宽屏'], ['portrait43','3:4','竖图'], ['landscape43','4:3','横图'],
+        ['landscape','3:2','横图'], ['portrait','2:3','竖图'], ['ultrawide','21:9','超宽'], ['ultratall','9:21','超竖'],
+        ...(includeSource ? [['source', '原图', sourceRatioText ? `适配输入 · ${sourceRatioText}` : '适配输入图片比例']] : [])
     ];
     const wKey = prefix ? `${prefix}CustomWidth` : 'customWidth';
     const hKey = prefix ? `${prefix}CustomHeight` : 'customHeight';
+    const scopeButtons = [
+        ...(allowAuto ? [`<button type="button" class="${scope === 'auto' ? 'active' : ''}" data-size-scope="auto" data-size-prefix="${escapeHtml(prefix)}">自动</button>`] : []),
+        `<button type="button" class="${scope === 'preset' ? 'active' : ''}" data-size-scope="preset" data-size-prefix="${escapeHtml(prefix)}">预设</button>`,
+        `<button type="button" class="${scope === 'custom' ? 'active' : ''}" data-size-scope="custom" data-size-prefix="${escapeHtml(prefix)}">自定义</button>`
+    ].join('');
     return `<div class="smart-control size-picker-control ${scope === 'auto' ? 'auto-mode' : ''} ${scope === 'custom' ? 'custom-mode' : ''}">
         <button class="smart-pill size-picker-pill" type="button"><i data-lucide="scan-line"></i><span class="size-picker-label"><span class="size-picker-type">尺寸</span><span class="size-picker-dot"></span><span class="size-picker-value">${escapeHtml(sizePickerLabel(prefix))}</span></span></button>
         <div class="smart-popover size-picker-popover">
             <div class="size-picker-head">
                 <div class="smart-popover-title">尺寸选择</div>
-                <div class="size-picker-scope">
-                    <button type="button" class="${scope === 'auto' ? 'active' : ''}" data-size-scope="auto" data-size-prefix="${escapeHtml(prefix)}" ${allowAuto ? '' : 'disabled'}>自动</button>
-                    <button type="button" class="${scope === 'preset' ? 'active' : ''}" data-size-scope="preset" data-size-prefix="${escapeHtml(prefix)}">系统参数</button>
-                    <button type="button" class="${scope === 'custom' ? 'active' : ''}" data-size-scope="custom" data-size-prefix="${escapeHtml(prefix)}">自定义</button>
-                </div>
+                <div class="size-picker-scope">${scopeButtons}</div>
             </div>
             ${scope === 'auto' ? `<div class="size-picker-pane size-picker-auto"><div class="size-picker-note"><strong>自动尺寸</strong><span>使用模型默认尺寸，或由支持自动尺寸的模型自行决定。</span></div></div>` : ''}
             ${scope === 'preset' ? `<div class="size-picker-pane size-picker-preset">
-                <div class="size-picker-list">
-                    ${ratios.map(([value, label, sub]) => `<button type="button" class="size-picker-option ${value === currentRatio ? 'active' : ''}" data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><small>${escapeHtml(sub)}</small></button>`).join('')}
+                <div class="size-picker-section">
+                    <div class="size-section-head">
+                        <span class="size-section-title">分辨率</span>
+                        ${currentPixelLabel ? `<span class="size-pixel-badge">${escapeHtml(currentPixelLabel)}</span>` : ''}
+                    </div>
+                    <div class="size-res-grid" style="grid-template-columns:repeat(${Math.max(1, presetResOptions.length)}, minmax(0, 1fr));">
+                        ${presetResOptions.map(value => {
+                            const resPixel = apiImageSize(currentRatio, value, currentCustomRatio, '') || '';
+                            return `<button type="button" class="size-res-btn ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${escapeHtml(value)}" title="${escapeAttr(resPixel ? resPixel.replace(/x/i, ' × ') : value.toUpperCase())}"><span>${escapeHtml(value.toUpperCase())}</span></button>`;
+                        }).join('')}
+                    </div>
                 </div>
-                <div class="size-picker-list">
-                    ${options.filter(v => v !== 'auto').map(value => `<button type="button" class="size-picker-option ${value === currentRes ? 'active' : ''}" data-smart-param="${resKey}" data-smart-value="${value}"><span>${value.toUpperCase()}</span><small>${escapeHtml(apiImageSize(currentRatio, value, currentCustomRatio, '') || '')}</small></button>`).join('')}
+                <div class="size-picker-section">
+                    <div class="size-section-head">
+                        <span class="size-section-title">比例</span>
+                        ${currentRatio === 'source' && sourceRatioText ? `<span class="size-pixel-badge">${escapeHtml(sourceRatioText)}</span>` : ''}
+                    </div>
+                    <div class="size-ratio-grid">
+                        ${ratios.map(([value, label, sub]) => `<button type="button" class="size-ratio-card ${value === currentRatio ? 'active' : ''}" data-smart-param="${ratioKey}" data-smart-value="${escapeHtml(value)}" title="${escapeAttr(sub)}"><span class="size-ratio-icon-box"><span class="size-ratio-icon ratio-icon ${ratioIconClass(value)}"></span></span><span class="size-ratio-text">${escapeHtml(label)}</span></button>`).join('')}
+                    </div>
                 </div>
             </div>` : ''}
             ${scope === 'custom' ? `<div class="size-picker-pane size-picker-custom">
@@ -4986,6 +5047,9 @@ function setDynamicSetting(key, value){
 }
 function closeAllSmartPopovers(){
     document.querySelectorAll('.smart-control.pinned, .smart-control.interacting').forEach(c => c.classList.remove('pinned', 'interacting'));
+    if(engineSelectBtn) engineSelectBtn.setAttribute('aria-expanded', 'false');
+    document.querySelectorAll('.image-history-popover.open').forEach(el => el.classList.remove('open'));
+    document.querySelectorAll('.image-corner-actions.has-open-popover').forEach(el => el.classList.remove('has-open-popover'));
     if(typeof closeSmartToolbarPopovers === 'function') closeSmartToolbarPopovers();
 }
 // 悬浮打开弹层后点了里面的参数：标记 interacting，让它熬过重渲染不收起；鼠标真正离开该控件时才关闭。
@@ -5034,7 +5098,8 @@ function bindDynamicParams(){
             } else if(scope === 'custom'){
                 settings[resKey] = 'custom';
             } else {
-                settings[resKey] = ['1k','2k','4k'].includes(settings[resKey]) ? settings[resKey] : sizePickerDefaultResolution(prefix);
+                const allowedRes = (!prefix && settings.engine === 'api') ? smartApiResolutionOptions(settings.provider_id, settings.model) : ['1k','2k','4k'];
+                settings[resKey] = allowedRes.includes(settings[resKey]) ? settings[resKey] : sizePickerDefaultResolution(prefix);
                 if(!settings[ratioKey] || settings[ratioKey] === 'custom') settings[ratioKey] = 'square';
             }
             persistActiveSmartSettings();
@@ -10300,6 +10365,111 @@ function smartPendingStatusStripHtml(node){
     });
     return `<div class="smart-pending-strip">${parts.join('')}</div>`;
 }
+function smartNodeHistoryVersions(node, imageIndex=0){
+    if(!node) return [];
+    const curUrl = String(node.images?.[imageIndex]?.url || '');
+    const list = [];
+    const seen = new Set(curUrl ? [curUrl] : []);
+    const pushItem = item => {
+        if(!item?.url || seen.has(item.url)) return;
+        seen.add(item.url);
+        list.push(item);
+    };
+    (Array.isArray(node.replaceHistory) ? node.replaceHistory : []).forEach(pushItem);
+    if((node.images || []).length <= 1 && typeof historyGroupForNode === 'function'){
+        const histGroup = historyGroupForNode(node);
+        (histGroup?.images || []).forEach(pushItem);
+    }
+    return list.slice(0, 12);
+}
+function replaceSmartNodeImageAt(nodeId, imageIndex, nextItem, options={}){
+    const node = nodes.find(n => n.id === nodeId);
+    const idx = Number(imageIndex) || 0;
+    if(!node || !nextItem?.url || !Array.isArray(node.images) || idx < 0 || idx >= node.images.length) return false;
+    const prevItem = node.images[idx];
+    if(!options.skipUndo && typeof pushUndo === 'function') pushUndo();
+    const prevHistory = Array.isArray(node.replaceHistory) ? node.replaceHistory.filter(it => it?.url && it.url !== nextItem.url) : [];
+    if(prevItem?.url && prevItem.url !== nextItem.url){
+        prevHistory.unshift({...prevItem});
+    }
+    node.replaceHistory = prevHistory.slice(0, 12);
+    const detectedKind = nextItem.kind || (typeof mediaKindForItem === 'function' ? mediaKindForItem(nextItem) : 'image');
+    node.images[idx] = {...nextItem, kind:detectedKind};
+    if(node.images.length === 1){
+        delete node.w;
+        delete node.h;
+        if(!node.customTitle && typeof uploadTitleForItems === 'function'){
+            node.title = uploadTitleForItems(node.images, node.title || 'Image');
+        }
+    }
+    selectedId = node.id;
+    selectedIds = [];
+    selectedImage = {nodeId:node.id, index:idx};
+    if(typeof render === 'function') render();
+    if(typeof updateComposer === 'function') updateComposer();
+    if(typeof scheduleSave === 'function') scheduleSave();
+    if(typeof toast === 'function') toast(options.toastText || '已替换图片');
+    return true;
+}
+function pickMediaReplaceForSmartNode(nodeId, imageIndex=0){
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*,video/*,audio/*';
+    input.multiple = false;
+    input.onchange = async () => {
+        const picked = [...(input.files || [])].filter(f => typeof isSupportedUploadFile !== 'function' || isSupportedUploadFile(f)).slice(0, 1);
+        input.remove();
+        if(!picked.length) return;
+        try {
+            const uploaded = await uploadFiles(picked);
+            if(uploaded?.[0]) replaceSmartNodeImageAt(nodeId, imageIndex, uploaded[0]);
+        } catch(e) {
+            if(typeof toast === 'function') toast(e?.message || tr('smart.toastUploadFail'));
+        }
+    };
+    input.style.position = 'fixed';
+    input.style.left = '-9999px';
+    input.style.top = '-9999px';
+    input.style.opacity = '0';
+    document.body.appendChild(input);
+    input.click();
+}
+function smartMediaCornerActionsHtml(node, imageIndex=0, compact=false){
+    const item = node?.images?.[imageIndex];
+    if(!node || !item?.url) return '';
+    if(compact){
+        return `<div class="image-corner-actions is-compact" data-node-id="${escapeAttr(node.id)}" data-image-index="${imageIndex}">
+            <button type="button" class="image-corner-btn image-replace-btn" data-image-replace="${imageIndex}" data-node-id="${escapeAttr(node.id)}" title="替换当前图片" aria-label="替换当前图片"><i data-lucide="replace"></i></button>
+        </div>`;
+    }
+    const historyList = smartNodeHistoryVersions(node, imageIndex);
+    const hasHistory = historyList.length > 0;
+    const historyRows = hasHistory
+        ? historyList.map((hist, histIdx) => {
+            const name = escapeHtml(hist.name || `历史版本 ${histIdx + 1}`);
+            const resText = smartCardResolutionText(hist);
+            const isVideo = typeof isVideoMediaItem === 'function' && isVideoMediaItem(hist);
+            const isAudio = typeof isAudioMediaItem === 'function' && isAudioMediaItem(hist);
+            const thumbInner = isAudio
+                ? `<span class="image-history-fallback"><i data-lucide="volume-2"></i></span>`
+                : isVideo
+                    ? `<span class="image-history-fallback"><i data-lucide="film"></i></span>`
+                    : (typeof smartPreviewImgHtml === 'function' ? smartPreviewImgHtml(hist, 256, 'alt=""') : `<img src="${escapeAttr(hist.url)}" alt="">`);
+            return `<button type="button" class="image-history-item" data-history-restore-idx="${histIdx}" data-node-id="${escapeAttr(node.id)}" data-image-index="${imageIndex}">
+                <span class="image-history-thumb">${thumbInner}</span>
+                <span class="image-history-meta"><strong>${name}</strong>${resText ? `<small>${escapeHtml(resText)}</small>` : ''}</span>
+            </button>`;
+        }).join('')
+        : `<div class="image-history-empty">暂无历史版本 · 替换或重新生成后可在此切换</div>`;
+    return `<div class="image-corner-actions" data-node-id="${escapeAttr(node.id)}" data-image-index="${imageIndex}">
+        <button type="button" class="image-corner-btn image-replace-btn" data-image-replace="${imageIndex}" data-node-id="${escapeAttr(node.id)}" title="替换图片" aria-label="替换图片"><i data-lucide="replace"></i></button>
+        <button type="button" class="image-corner-btn image-history-btn ${hasHistory ? 'has-history' : 'is-empty'}" data-image-history="${imageIndex}" data-node-id="${escapeAttr(node.id)}" title="${escapeAttr(hasHistory ? `历史版本 (${historyList.length})` : '暂无历史版本')}" aria-label="历史版本"><i data-lucide="history"></i>${hasHistory ? '<span class="image-history-dot"></span>' : ''}</button>
+        <div class="image-history-popover" role="menu">
+            <div class="image-history-head"><span>历史版本</span>${hasHistory ? `<small>${historyList.length} 条</small>` : ''}</div>
+            <div class="image-history-list">${historyRows}</div>
+        </div>
+    </div>`;
+}
 function nodeBodyHtml(node, layout){
     if(node.type === 'smart-minimax') return smartMinimaxBodyHtml(node);
     if(node.type === 'smart-group') return smartGroupBodyHtml(node);
@@ -10327,13 +10497,11 @@ function nodeBodyHtml(node, layout){
     if(imgs.length > 1){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
         const maxHeight = visibleRows * Number(layout.thumb || 96) + Math.max(0, visibleRows - 1) * 8;
-        return `<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${selectedImage.nodeId === node.id && selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`).join('')}</div>${smartPendingStatusStripHtml(node)}`;
+        return `<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${selectedImage.nodeId === node.id && selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${smartMediaCornerActionsHtml(node, i, true)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`).join('')}</div>${smartPendingStatusStripHtml(node)}`;
     }
-    if(imgs[0]) return `<div class="image-wrap ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}</div>${smartPendingStatusStripHtml(node)}`;
-    return `<div class="node-drop" data-upload-action="files">
-        <span class="upload-node-main"><i data-lucide="image-plus"></i></span>
-        <span class="upload-node-title">${escapeHtml(tr('smart.createImportNode'))}</span>
-        <span class="upload-node-sub">拖拽 / 粘贴 / 点击上传</span>
+    if(imgs[0]) return `<div class="image-wrap ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${smartMediaCornerActionsHtml(node, 0, false)}</div>${smartPendingStatusStripHtml(node)}`;
+    return `<div class="node-drop is-generate-placeholder">
+        <span class="upload-node-main"><i data-lucide="image"></i></span>
     </div>`;
 }
 function jimengPendingBodyHtml(node, layout){
@@ -10476,10 +10644,10 @@ function smartCardVisualMeta(node){
     if(cardKind === 'empty'){
         return {
             cardKind,
-            icon:'image-plus',
-            typeLabel:'新建媒体',
-            metaText:'上传或生成',
-            toneClass:'tone-empty'
+            icon:'image',
+            typeLabel:'图片节点',
+            metaText:'待生成',
+            toneClass:'tone-image'
         };
     }
     if(cardKind === 'image-group'){
@@ -10614,11 +10782,11 @@ function smartCardFloatingToolbarHtml(node){
     if(cardKind === 'pending') return '';
     if(cardKind === 'empty'){
         const items = [
+            {key:'mode-image', icon:'image', label:'生成图片', primary:true},
+            {key:'mode-video', icon:'film', label:'生成视频'},
+            {type:'sep'},
             {key:'upload', icon:'upload-cloud', label:'上传媒体'},
             {key:'open-assets', icon:'library', label:'资产库'},
-            {type:'sep'},
-            {key:'mode-image', icon:'image', label:'文生图'},
-            {key:'mode-video', icon:'film', label:'文生视频'},
             {type:'sep'},
             {key:'delete', icon:'trash-2', iconOnly:true, danger:true, title:'删除节点'}
         ];
@@ -10626,6 +10794,7 @@ function smartCardFloatingToolbarHtml(node){
     }
     if(cardKind === 'image'){
         const morePopover = smartPopoverMenuHtml(node.id, [
+            {key:'replace-media', icon:'replace', label:'替换图片', toneClass:'tone-image'},
             {key:'save-asset', icon:'bookmark-plus', label:'存入资产库', toneClass:'tone-prompt'},
             {key:'canvas', icon:'copy-plus', label:'复制为新节点', toneClass:'tone-image'},
             {type:'sep'},
@@ -10855,7 +11024,12 @@ function runSmartCardToolbarAction(nodeId, action){
         selectedImage = {nodeId:'', index:-1};
         uploadTargetId = nodeId;
         pendingGroupUploadPoint = null;
+        pendingUploadGroupId = '';
         pickMediaForSmartNode(nodeId);
+        return;
+    }
+    if(action === 'replace-media'){
+        pickMediaReplaceForSmartNode(nodeId, smartNodeToolbarImageIndex(node));
         return;
     }
     if(action === 'open-assets'){
@@ -11188,7 +11362,7 @@ function rememberInlineVideoActivations(){
 }
 const GENERIC_SMART_NODE_TITLES = new Set([
     '', 'Image', 'Group', 'Videos', 'Video', 'Audios', 'Audio', 'Texts', 'Text', 'File',
-    '上传', '上传节点', '导入', 'Prompt', 'Loop', '万能分组', '智能分组'
+    '上传', '上传节点', '图片节点', '导入', 'Prompt', 'Loop', '万能分组', '智能分组'
 ]);
 function smartSemanticNodeTitle(node){
     if(!node) return '节点';
@@ -11347,13 +11521,12 @@ function render(){
         const groupColorAttr = isSmartGroup ? ` data-group-color="${escapeAttr(smartGroupColorPreset(node.groupColor).id)}"` : '';
         const html = `<div class="${clsName}" data-id="${escapeHtml(node.id)}" data-card-kind="${escapeAttr(cardMeta.cardKind)}"${groupColorAttr} style="left:${node.x || 0}px;top:${node.y || 0}px;width:${layout.width}px;height:${layout.height}px">
             ${!isCompactMember ? smartNodeOuterBarHtml(node, title) : ''}
-            ${!isEmpty && !isGroup && !isMinimax && !isSmartGroup && !isCompactMember ? `<div class="floating-node-actions">${starBtn}<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
+            ${!isEmpty && !isGroup && !isMinimax && !isSmartGroup && !isCompactMember && !(isImageNode && imgs.length === 1) ? `<div class="floating-node-actions">${starBtn}<button class="mini-x node-delete" type="button" title="${escapeHtml(tr('smart.deleteNode'))}"><i data-lucide="trash-2"></i></button></div>` : ''}
             ${!isCompactMember ? smartCardFloatingToolbarHtml(node) : ''}
             ${runTimePillHtml(node)}
             <div class="node-body">${body}</div>
             ${isCompactMember && (isPrompt || isLoop) ? '<div class="smart-group-member-grab" title="拖动移出分组"></div>' : ''}
             <div class="node-hint">${hint}</div>
-            ${imgs.length || node.pending || hasPendingTasks || isQueued || isJimengPending || isPrompt || isLoop || isMinimax || isSmartGroup ? '<div class="node-resize-handle" data-resize="1"></div>' : ''}
             <div class="node-port port-in" data-port="in" title="input"></div>
             <div class="node-port port-out" data-port="out" title="output"></div>
         </div>`;
@@ -11482,7 +11655,7 @@ function smartNodeRenderSignature(node, layout, isCompactMember, isEmpty, isGrou
                 ? `${node.minimaxDuration || ''}|${Boolean(node.timelinePlaying)}|${JSON.stringify(node.minimaxTimeline || null)}`
                 : node.type === 'smart-group'
                     ? `${JSON.stringify(node.items || [])}|${node.groupMode || ''}|${node.groupColor || 'default'}|${node._memberZoom || 1}`
-                    : '';
+                    : `${(node.replaceHistory || []).length}:${(typeof historyGroupForNode === 'function' ? historyGroupForNode(node)?.images?.length || 0 : 0)}`;
     return [
         node.type || 'smart-image',
         smartSemanticNodeTitle(node),
@@ -12653,6 +12826,7 @@ function bindSingleNodeEvents(el){
         el.onclick = e => {
             e.stopPropagation();
             if(!e.target.closest('.smart-toolbar-dropdown')) closeSmartToolbarPopovers();
+            if(!e.target.closest('.smart-toolbar-dropdown, .image-corner-actions, .image-history-popover')) closeAllSmartPopovers();
             if(Date.now() < suppressNodeClickUntil) return;
             const node = nodes.find(n => n.id === id);
             hideRunTimerForNode(node);
@@ -12673,24 +12847,6 @@ function bindSingleNodeEvents(el){
             render();
         };
         if(nodeForControls?.type !== 'smart-group') el.ondblclick = e => e.stopPropagation();
-        const nodeDrop = el.querySelector('.node-drop');
-        nodeDrop?.addEventListener('mousedown', e => {
-            if(e.button !== 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-        }, true);
-        nodeDrop?.addEventListener('click', e => {
-            e.preventDefault(); e.stopPropagation();
-            hideRunTimerForNode(nodes.find(n => n.id === id));
-            selectedId = id;
-            selectedIds = [];
-            selectedImage = {nodeId:'', index:-1};
-            pendingGroupUploadPoint = null;
-            uploadTargetId = id;
-            syncSelectionUi();
-            updateComposer();
-            pickMediaForSmartNode(id);
-        });
         el.querySelectorAll('.node-delete').forEach(btn => {
             btn.addEventListener('click', e => {
                 e.preventDefault(); e.stopPropagation();
@@ -12776,6 +12932,60 @@ function bindSingleNodeEvents(el){
                 deleteImage(id, Number(btn.dataset.imageIndex));
             });
         });
+        el.querySelectorAll('.image-replace-btn').forEach(btn => {
+            btn.addEventListener('mousedown', e => {
+                e.preventDefault();
+                e.stopPropagation();
+            }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                closeAllSmartPopovers();
+                const targetNodeId = btn.dataset.nodeId || id;
+                const imageIndex = Number(btn.dataset.imageReplace || 0);
+                pickMediaReplaceForSmartNode(targetNodeId, imageIndex);
+            });
+        });
+        el.querySelectorAll('.image-history-btn').forEach(btn => {
+            btn.addEventListener('mousedown', e => {
+                e.preventDefault();
+                e.stopPropagation();
+            }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                const actionsBox = btn.closest('.image-corner-actions');
+                const popover = actionsBox?.querySelector('.image-history-popover');
+                if(!actionsBox || !popover) return;
+                const willOpen = !popover.classList.contains('open');
+                closeAllSmartPopovers();
+                if(willOpen){
+                    popover.classList.add('open');
+                    actionsBox.classList.add('has-open-popover');
+                }
+            });
+        });
+        el.querySelectorAll('[data-history-restore-idx]').forEach(btn => {
+            btn.addEventListener('mousedown', e => {
+                e.preventDefault();
+                e.stopPropagation();
+            }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                const targetNodeId = btn.dataset.nodeId || id;
+                const imageIndex = Number(btn.dataset.imageIndex || 0);
+                const restoreIdx = Number(btn.dataset.historyRestoreIdx || 0);
+                const owner = nodes.find(n => n.id === targetNodeId);
+                const versions = smartNodeHistoryVersions(owner, imageIndex);
+                const picked = versions[restoreIdx];
+                closeAllSmartPopovers();
+                if(picked) replaceSmartNodeImageAt(targetNodeId, imageIndex, picked, {toastText:'已切换到历史版本'});
+            });
+        });
         el.querySelectorAll('.image-name-badge').forEach(badge => {
             const item = badge.closest('[data-image-index]');
             const targetNodeId = item?.dataset.refNodeId || id;
@@ -12833,7 +13043,7 @@ function bindSingleNodeEvents(el){
             });
             item.addEventListener('mousedown', e => {
                 if(e.target.closest('video,audio')) return;
-                if(e.button !== 0 || e.target.closest('.image-delete,.image-name-badge')) return;
+                if(e.button !== 0 || e.target.closest('.image-delete,.image-name-badge,.image-corner-actions,.image-history-popover')) return;
                 if(e.detail < 2) return;
                 e.preventDefault();
                 e.stopPropagation();
@@ -12852,7 +13062,7 @@ function bindSingleNodeEvents(el){
             }, true);
             item.addEventListener('click', e => {
                 if(e.target.closest('video,audio')) return;
-                if(e.target.closest('.image-delete,.image-name-badge')) return;
+                if(e.target.closest('.image-delete,.image-name-badge,.image-corner-actions,.image-history-popover')) return;
                 e.preventDefault();
                 e.stopPropagation();
                 e.stopImmediatePropagation();
@@ -12895,7 +13105,7 @@ function bindSingleNodeEvents(el){
             });
         item.addEventListener('dblclick', e => {
             if(e.target.closest('video,audio')) return;
-            if(e.target.closest('.image-delete,.image-name-badge')) return;
+            if(e.target.closest('.image-delete,.image-name-badge,.image-corner-actions,.image-history-popover')) return;
             e.preventDefault();
             e.stopPropagation();
             e.stopImmediatePropagation();
@@ -12930,35 +13140,8 @@ function bindSingleNodeEvents(el){
                 capturePendingUndo();
             });
         });
-        el.querySelector('.node-resize-handle')?.addEventListener('mousedown', e => {
-            if(e.button !== 0) return;
-            e.preventDefault(); e.stopPropagation();
-            const node = nodes.find(n => n.id === id);
-            if(!node) return;
-            const rect = nodeRect(node);
-            resizeState = {id, startX:e.clientX, startY:e.clientY, startW:rect.width, startH:rect.height};
-            // 分组缩放：记录本次手势开始时所有成员的位置/尺寸快照与起始缩放，缩放过程按相对快照的比例实时计算，
-            // 整体等比缩放+重排。用快照而非持久基准，移动成员后再缩放也不会回退到旧位置。
-            if(isSmartGroupNode(node)){
-                resizeState.startZoom = smartGroupZoom(node);
-                const gx0 = Number(node.x) || 0, gy0 = Number(node.y) || 0;
-                let maxR = gx0, maxB = gy0, hasM = false;
-                resizeState.members = smartGroupMembers(node).map(m => {
-                    const r = nodeRect(m);
-                    const sx = Number(m.x) || 0, sy = Number(m.y) || 0, sw = Number(r.width) || 0, sh = Number(r.height) || 0;
-                    hasM = true; maxR = Math.max(maxR, sx + sw); maxB = Math.max(maxB, sy + sh);
-                    return {id:m.id, sx, sy, sw, sh, isImage:isSmartImageNode(m)};
-                });
-                // 记录“贴合内容时的框尺寸”作为缩放映射基准（而不是当前可能含留白的框宽），
-                // 这样从放大很多的框往回缩时，框是线性跟随手柄缩小、而不是一下子跳到内容边缘。
-                resizeState.contentFitW = hasM ? Math.max(1, maxR - gx0 + 16) : (rect.width || 1);
-                resizeState.contentFitH = hasM ? Math.max(1, maxB - gy0 + 16) : (rect.height || 1);
-            }
-            document.body.classList.add('smart-node-resize');
-            capturePendingUndo();
-        });
         const beginNodeDrag = e => {
-            if(e.button !== 0 || e.target.closest('.mini-x, .smart-node-floating-menu, .node-resize-handle, .thumb-item, .node-port, .prompt-node-control, select, input, textarea, button')) return;
+            if(e.button !== 0 || e.target.closest('.mini-x, .image-corner-actions, .image-history-popover, .smart-node-floating-menu, .node-resize-handle, .thumb-item, .node-port, .prompt-node-control, select, input, textarea, button')) return;
             if(e.target.closest('.prompt-node-pill, textarea:not(.prompt-node-text)')) return;
             e.preventDefault(); e.stopPropagation();
             window.getSelection?.()?.removeAllRanges?.();
@@ -16199,17 +16382,6 @@ function syncComposerContextUi(node){
     const meta = composerContextMeta(node, settings);
     composer.dataset.composerContext = meta.context;
     composer.dataset.composerKind = meta.kind;
-    if(composerContextBadge){
-        composerContextBadge.hidden = !node;
-        const nextIcon = meta.icon || 'sparkles';
-        const iconChanged = composerContextBadge.dataset.badgeIcon !== nextIcon || !composerContextBadge.querySelector('svg,i');
-        if(iconChanged || composerContextBadge.dataset.badgeLabel !== meta.label){
-            composerContextBadge.dataset.badgeIcon = nextIcon;
-            composerContextBadge.dataset.badgeLabel = meta.label;
-            composerContextBadge.innerHTML = `<i data-lucide="${escapeAttr(nextIcon)}"></i><span>${escapeHtml(meta.label)}</span>`;
-            if(iconChanged) refreshIcons();
-        }
-    }
     if(promptInput && meta.placeholder && promptInput.getAttribute('data-placeholder') !== meta.placeholder){
         promptInput.setAttribute('data-placeholder', meta.placeholder);
     }
@@ -16262,6 +16434,7 @@ function updateComposer(){
         loadPromptDraft(subject);
     }
     setPromptInputLocked(false);
+    syncEngineSelectUi();
     syncComposerContextUi(node);
     syncCascadeRunButton(node);
     positionComposerForNode(node);
@@ -16826,10 +16999,10 @@ function appendImagesToSmartNode(uploaded, targetId='', opts={}){
         scheduleSave();
         return minimaxTarget;
     }
-    const targetGroup = nodes.find(n => n.id === targetId && isSmartGroupNode(n));
-    let node = targetGroup ? null : (nodes.find(n => n.id === targetId) || selectedNode());
+    const explicitGroupId = opts.groupId || (nodes.some(n => n.id === targetId && isSmartGroupNode(n)) ? targetId : '');
+    const targetGroup = explicitGroupId ? nodes.find(n => n.id === explicitGroupId && isSmartGroupNode(n)) : null;
+    let node = (targetGroup || opts.forceNew) ? null : (nodes.find(n => n.id === targetId) || selectedNode());
     if(node && !isSmartImageNode(node)) node = null;
-    if(opts.forceNew) node = null;
     if(!node){
         const groupRect = targetGroup ? nodeRect(targetGroup) : null;
         const center = opts.point || (groupRect ? {x:groupRect.x + groupRect.width / 2, y:groupRect.y + groupRect.height / 2} : viewportCenter());
@@ -16848,7 +17021,10 @@ function appendImagesToSmartNode(uploaded, targetId='', opts={}){
         delete node.h;
     }
     if(node.images.length === 1){ node.title = uploadTitleForItems(node.images, node.title || 'Image'); delete node.w; delete node.h; }
-    if(targetGroup) addNodeToSmartGroup(targetGroup, node);
+    if(targetGroup){
+        addNodeToSmartGroup(targetGroup, node);
+        arrangeSmartGroupMembers(targetGroup, {skipUndo:true});
+    }
     selectedId = node.id;
     render();
     scheduleSave();
@@ -21409,10 +21585,11 @@ function toggleLeftDockMenu(){
     if(smartLeftDockMenu?.classList?.contains('open')) closeLeftDockMenu();
     else openLeftDockMenu();
 }
-function triggerSmartQuickUploadAt(point=null){
+function triggerSmartQuickUploadAt(point=null, options={}){
     if(!canvas) return false;
     closeCreateMenu();
     pendingGroupUploadPoint = point || lastMouseWorld || viewportCenter();
+    pendingUploadGroupId = options.groupId || '';
     uploadTargetId = '';
     fileInput?.click();
     return true;
@@ -21440,6 +21617,10 @@ function createNodeFromMenu(type){
     const p = createMenuPoint || viewportCenter();
     const groupId = createMenuGroupId;
     closeCreateMenu();
+    if(type === 'upload'){
+        triggerSmartQuickUploadAt(p, {groupId});
+        return null;
+    }
     if(type === 'group') return createSmartGroupNode(p.x - 170, p.y - 110);
     let created = null;
     if(type === 'prompt') created = createPromptNode(p.x - 158, p.y - 97);
@@ -21469,7 +21650,7 @@ function triggerSmartQuickUpload(){
     return true;
 }
 const SMART_CANVAS_PAN_OVERLAY_SELECTOR = '.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop';
-const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.node-drop,.mini-x,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.thumb-item,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,.image-name-badge,.image-delete,.smart-group-member-grab';
+const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.mini-x,.image-corner-actions,.image-history-popover,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.thumb-item,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,.image-name-badge,.image-delete,.smart-group-member-grab';
 const SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR = '.mini-x,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,[contenteditable="true"],.image-name-badge,.image-delete,.smart-group-member-grab';
 function beginSmartCanvasPan(e, options={}){
     if(!shell || !e || (e.button !== 0 && e.button !== 1)) return false;
@@ -21598,6 +21779,7 @@ shell.onclick = e => {
     if(didPan || e.target.closest('.image-node,.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu')) return;
     if(document.getElementById('imageEditModal')?.classList.contains('open')) return;
     closeCreateMenu();
+    closeAllSmartPopovers();
     clearSelection();
     render();
 };
@@ -22148,7 +22330,7 @@ window.onmouseup = e => {
     }
 };
 shell.addEventListener('wheel', e => {
-    if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.prompt-node-segments,.prompt-node-text,.prompt-node-llm,.smart-group-list,.minimax-library-list,.minimax-ref-track,.smart-left-dock-menu,.port-drop-menu,[data-thumb-scroll]')) return;
+    if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.prompt-node-segments,.prompt-node-text,.prompt-node-llm,.smart-group-list,.minimax-library-list,.minimax-ref-track,.smart-left-dock-menu,.port-drop-menu,.image-history-popover,[data-thumb-scroll]')) return;
     closePortDropMenu();
     e.preventDefault();
     const rect = shell.getBoundingClientRect();
@@ -22558,6 +22740,7 @@ window.addEventListener('blur', () => {
 });
 engineSelect.onchange = () => {
     settings.engine = engineSelect.value;
+    syncEngineSelectUi();
     applyRecentSmartSettingsForCurrentMode();
     syncApiKindToggleVisibility();
     syncComposerContextUi(selectedNode());
@@ -22565,6 +22748,34 @@ engineSelect.onchange = () => {
     persistActiveSmartSettings();
     scheduleSave();
 };
+if(engineSelectBtn){
+    engineSelectBtn.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const willOpen = !engineDropdown?.classList?.contains('pinned');
+        closeAllSmartPopovers();
+        if(willOpen && engineDropdown){
+            engineDropdown.classList.add('pinned');
+            syncEngineSelectUi();
+        }
+    };
+}
+if(engineSelectMenu){
+    engineSelectMenu.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const optBtn = e.target.closest('[data-engine-value]');
+        if(!optBtn) return;
+        const nextEngine = optBtn.dataset.engineValue || 'api';
+        closeAllSmartPopovers();
+        if(engineSelect && nextEngine !== engineSelect.value){
+            engineSelect.value = nextEngine;
+            engineSelect.onchange?.();
+        } else {
+            syncEngineSelectUi();
+        }
+    };
+}
 function syncApiKindToggleVisibility(){
     if(!apiKindToggle) return;
     apiKindToggle.style.display = isApiLikeEngine(settings.engine) ? 'inline-flex' : 'none';
@@ -22645,14 +22856,17 @@ cascadeRunBtn.onclick = () => {
 };
 fileInput.onchange = () => {
     const groupPoint = pendingGroupUploadPoint;
+    const uploadGroupId = pendingUploadGroupId;
     if(!fileInput.files?.length){
         pendingGroupUploadPoint = null;
+        pendingUploadGroupId = '';
         uploadTargetId = '';
         return;
     }
     const targetId = groupPoint ? '' : (uploadTargetId || selectedId);
-    handleFiles(fileInput.files, targetId, groupPoint ? {point:groupPoint} : {});
+    handleFiles(fileInput.files, targetId, groupPoint ? {point:groupPoint, forceNew:true, groupId:uploadGroupId} : {});
     pendingGroupUploadPoint = null;
+    pendingUploadGroupId = '';
     uploadTargetId = '';
     fileInput.value = '';
 };
@@ -23481,6 +23695,7 @@ window.addEventListener('message', event => {
     }
 });
 window.addEventListener('studio-lang-change', () => {
+    syncEngineSelectUi();
     renderDynamicParams();
     renderInputThumbsRow(selectedNode());
     renderAssetLibrary();
@@ -23497,6 +23712,7 @@ window.onload = async () => {
     loadPromptTemplateOverrides();
     await loadPromptTemplates();
     if(window.StudioI18n) window.StudioI18n.apply();
+    syncEngineSelectUi();
     if(window.lucide) lucide.createIcons();
     connectAssetLibrarySyncSocket();
     hydrateNodeClipboardFromLocal();

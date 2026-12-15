@@ -1,5 +1,5 @@
 (function(){
-    const VERSION = '2026.12.15.1';
+    const VERSION = '2026.12.15.2';
     const scripts = [
         '/static/js/i18n-core.js',
         '/static/js/i18n/common.js',

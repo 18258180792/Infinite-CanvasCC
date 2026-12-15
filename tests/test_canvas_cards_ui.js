@@ -152,9 +152,14 @@ test('empty, prompt, smart-group, and loop cards render distinct headers, popove
     const ctx = createHarness();
 
     const emptyNode = { id: 'n-empty', type: 'smart-image', images: [] };
+    const eMeta = ctx.smartCardVisualMeta(emptyNode);
+    assert.equal(eMeta.cardKind, 'empty');
+    assert.equal(eMeta.icon, 'image');
+    assert.equal(eMeta.typeLabel, '图片节点');
+    assert.equal(eMeta.metaText, '待生成');
     const eTb = ctx.smartCardFloatingToolbarHtml(emptyNode);
     assert.match(eTb, /data-toolbar-kind="empty"/);
-    ['上传媒体', '资产库', '文生图', '文生视频'].forEach(label => {
+    ['生成图片', '生成视频', '上传媒体', '资产库'].forEach(label => {
         assert.ok(eTb.includes(label), `Empty toolbar missing ${label}`);
     });
 
@@ -239,8 +244,14 @@ test('composerContextMeta adapts label and placeholder by selected card type and
     assert.equal(grp.label, '分组协同生图');
 });
 
-test('HTML and CSS coordinate LibTV card headers, toolbar CTAs, and cache versions cleanly', () => {
-    assert.ok(smartCanvasHtml.includes('id="composerContextBadge"'), 'smart-canvas.html must include composerContextBadge');
+test('HTML and CSS coordinate LibTV card headers, toolbar CTAs, engine dropdown, and cache versions cleanly', () => {
+    assert.ok(!smartCanvasHtml.includes('id="composerContextBadge"'), 'smart-canvas.html must remove composerContextBadge');
+    assert.ok(smartCanvasHtml.includes('id="engineDropdown"'), 'smart-canvas.html must include engineDropdown');
+    assert.ok(smartCanvasHtml.includes('id="engineSelectBtn"'), 'smart-canvas.html must include engineSelectBtn');
+    assert.ok(smartCanvasHtml.includes('id="engineSelectMenu"'), 'smart-canvas.html must include engineSelectMenu');
+    assert.ok(smartCanvasHtml.includes('id="engineSelect"'), 'smart-canvas.html must keep engineSelect for state compatibility');
+    assert.ok(smartCanvasHtml.includes('data-create-type="upload"'), 'createMenu must include direct upload option');
+    assert.ok(smartCanvasHtml.includes('data-create-type="image"'), 'createMenu must include empty image generation option');
     assert.match(smartCanvasHtml, /smart-canvas\.css\?v=[0-9.]+/);
     assert.match(smartCanvasHtml, /studio-unified\.css\?v=[0-9.]+/);
     assert.match(smartCanvasHtml, /smart-canvas\.js\?v=[0-9.]+/);
@@ -248,7 +259,168 @@ test('HTML and CSS coordinate LibTV card headers, toolbar CTAs, and cache versio
     assert.ok(smartCanvasCss.includes('.node-outer-bar'), 'smart-canvas.css must style .node-outer-bar');
     assert.ok(smartCanvasCss.includes('.smart-toolbar-popover'), 'smart-canvas.css must style .smart-toolbar-popover');
     assert.ok(smartCanvasCss.includes('.smart-group-node[data-group-color="blue"]'), 'smart-canvas.css must style group color accents');
+    assert.ok(smartCanvasCss.includes('.size-ratio-grid'), 'smart-canvas.css must style .size-ratio-grid');
+    assert.ok(smartCanvasCss.includes('.image-corner-actions'), 'smart-canvas.css must style .image-corner-actions');
+    assert.ok(smartCanvasCss.includes('.engine-select-popover'), 'smart-canvas.css must style .engine-select-popover');
 
     assert.ok(unifiedCss.includes('button.smart-tb-btn.is-primary'), 'studio-unified.css must preserve primary CTA toolbar button');
+    assert.ok(unifiedCss.includes('.engine-select-btn'), 'studio-unified.css must style .engine-select-btn');
+    assert.ok(unifiedCss.includes('.size-ratio-card.active'), 'studio-unified.css must style active .size-ratio-card');
     assert.ok(!/\.smart-node-floating-menu button\s*\{/.test(unifiedCss), 'studio-unified.css must not unconditionally override popover/color buttons inside floating menu');
+});
+
+test('renderSizePickerControl renders LibTV resolution grid, pixel badge, and 5-col ratio icons per model', () => {
+    const ctx = vm.createContext({
+        tr: k => k,
+        escapeHtml: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])),
+        escapeAttr: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])),
+        isSoonStudioProviderId: pid => String(pid || '').toLowerCase() === 'soonstudio',
+        isGptImageAutoSizeModel: m => /gpt-?image-?2/i.test(String(m || '')),
+        defaultSmartApiResolution: m => /gpt-?image-?2/i.test(String(m || '')) ? '4k' : '1k',
+        activeComposerNode: () => null,
+        selectedNode: () => null,
+        selectedImage: { nodeId: '', index: -1 },
+        imagesForNode: () => [],
+        isAudioMediaItem: () => false,
+        apiImageSize: (ratio, res) => {
+            const table = { 'square:1k': '1024x1024', 'square:1.5k': '1536x1536', 'square:2k': '2048x2048', 'square:8k': '8192x8192', 'wide:2k': '2560x1440' };
+            return table[`${ratio}:${res}`] || '2048x2048';
+        },
+        settings: { engine: 'api', apiKind: 'image', provider_id: 'soonstudio', model: 'Dola-Seedream-5.0-Flash', ratio: 'square', resolution: '2k' },
+    });
+    const resOptsChunk = extractBlock('function smartApiResolutionOptions(', 'function supportsExtendedQuality(');
+    const sizeChunk = extractBlock('function ratioLabel(', 'function renderInlineCustomRatioFields(');
+    vm.runInContext(resOptsChunk + '\n' + sizeChunk, ctx);
+
+    const dolaHtml = ctx.renderSizePickerControl('', true);
+    assert.match(dolaHtml, /class="size-res-grid"[^>]*repeat\(3,/);
+    ['1K', '1.5K', '2K'].forEach(r => assert.ok(dolaHtml.includes(`>${r}<`), `Missing ${r}`));
+    assert.ok(!dolaHtml.includes('data-size-scope="auto"'), 'Non-auto model should hide Auto scope button');
+    assert.ok(dolaHtml.includes('size-pixel-badge') && dolaHtml.includes('2048 × 2048'), 'Missing pixel badge');
+    assert.match(dolaHtml, /class="size-ratio-grid"/);
+    assert.match(dolaHtml, /class="size-ratio-icon ratio-icon r-wide"/);
+    assert.match(dolaHtml, /class="size-ratio-icon ratio-icon r-ultrawide"/);
+
+    ctx.settings.model = 'gemini-nano-banana-3';
+    ctx.settings.resolution = '8k';
+    const nb3Html = ctx.renderSizePickerControl('', true);
+    assert.match(nb3Html, /class="size-res-grid"[^>]*repeat\(4,/);
+    ['1K', '2K', '4K', '8K'].forEach(r => assert.ok(nb3Html.includes(`>${r}<`), `Missing NB3 ${r}`));
+
+    ctx.settings.model = 'gpt-image-2.6';
+    const gptHtml = ctx.renderSizePickerControl('', true);
+    assert.ok(gptHtml.includes('data-size-scope="auto"'), 'GPT Image model should include Auto scope button');
+});
+
+test('empty generate placeholder removes click-upload text and corner replace tracks history versions', () => {
+    const emptyNode = { id: 'n-gen-1', type: 'smart-image', title: '图片节点', images: [] };
+    const imgNode = {
+        id: 'n-rep-1',
+        type: 'smart-image',
+        title: 'old.png',
+        w: 240,
+        h: 240,
+        images: [{ url: '/output/old.png', name: 'old.png', kind: 'image', natural_w: 800, natural_h: 800 }],
+    };
+    const nodes = [emptyNode, imgNode];
+    const connections = [{ from: 'p-1', to: 'n-rep-1' }];
+    let rendered = 0;
+    let saved = 0;
+    const ctx = vm.createContext({
+        nodes,
+        connections,
+        selectedId: '',
+        selectedIds: [],
+        selectedImage: { nodeId: '', index: -1 },
+        tr: k => k,
+        escapeHtml: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])),
+        escapeAttr: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])),
+        smartCardResolutionText: img => (img?.natural_w && img?.natural_h ? `${img.natural_w} × ${img.natural_h}` : ''),
+        mediaKindForItem: item => item?.kind || 'image',
+        isVideoMediaItem: item => item?.kind === 'video',
+        isAudioMediaItem: item => item?.kind === 'audio',
+        smartPreviewImgHtml: (img, _, attrs) => `<img src="${img.url}" ${attrs}>`,
+        imageForDisplay: img => img,
+        smartPendingTasks: () => [],
+        smartRecoverableImageTask: () => null,
+        smartMinimaxBodyHtml: () => '',
+        smartGroupBodyHtml: () => '',
+        promptNodeBodyHtml: () => '',
+        smartLoopBodyHtml: () => '',
+        smartPendingStatusStripHtml: () => '',
+        singleMediaHtml: img => `<img src="${img.url}">`,
+        historyGroupForNode: () => null,
+        uploadTitleForItems: imgs => imgs[0]?.name || 'Image',
+        pushUndo: () => {},
+        render: () => { rendered++; },
+        updateComposer: () => {},
+        scheduleSave: () => { saved++; },
+        toast: () => {},
+    });
+    const chunk = extractBlock('function smartNodeHistoryVersions(', 'function jimengPendingBodyHtml(');
+    vm.runInContext(chunk, ctx);
+
+    const emptyBody = ctx.nodeBodyHtml(emptyNode, { width: 280, height: 180 });
+    assert.ok(emptyBody.includes('is-generate-placeholder'), 'Empty node should render generate placeholder');
+    assert.ok(!emptyBody.includes('data-upload-action="files"'), 'Empty node must not bind direct click upload attribute');
+    assert.ok(!emptyBody.includes('点击上传'), 'Empty node must not prompt click upload');
+
+    const imgBodyBefore = ctx.nodeBodyHtml(imgNode, { width: 240, height: 240 });
+    assert.match(imgBodyBefore, /image-replace-btn/);
+    assert.match(imgBodyBefore, /image-history-btn is-empty/);
+
+    const ok = ctx.replaceSmartNodeImageAt('n-rep-1', 0, {
+        url: '/output/new.png',
+        name: 'new.png',
+        kind: 'image',
+        natural_w: 1600,
+        natural_h: 900,
+    });
+    assert.equal(ok, true);
+    assert.equal(imgNode.id, 'n-rep-1');
+    assert.deepEqual(connections, [{ from: 'p-1', to: 'n-rep-1' }]);
+    assert.equal(imgNode.images[0].url, '/output/new.png');
+    assert.equal(imgNode.replaceHistory.length, 1);
+    assert.equal(imgNode.replaceHistory[0].url, '/output/old.png');
+    assert.equal(rendered, 1);
+    assert.equal(saved, 1);
+
+    const actionsAfter = ctx.smartMediaCornerActionsHtml(imgNode, 0, false);
+    assert.match(actionsAfter, /image-history-btn has-history/);
+    assert.match(actionsAfter, /data-history-restore-idx="0"/);
+    assert.ok(actionsAfter.includes('old.png'));
+});
+
+test('cards disable resize handle, respect natural aspect ratio, and maintain readable min width', () => {
+    assert.ok(!smartCanvasSrc.includes('data-resize="1"'), 'smart-canvas.js must not render resize handle elements');
+    assert.match(smartCanvasCss, /\.node-resize-handle\s*\{\s*display:none !important/);
+    assert.match(unifiedCss, /\.node-resize-handle[\s\S]*display:\s*none !important/);
+
+    const ctx = vm.createContext({
+        isAudioMediaItem: img => img?.kind === 'audio',
+        isFileMediaItem: img => img?.kind === 'file',
+        isTextMediaItem: img => img?.kind === 'text',
+    });
+    const constsChunk = extractBlock('const MEDIA_NODE_DEFAULT_SCALE =', 'function createImageNodeAt(');
+    const layoutChunk = extractBlock('function mediaLayoutSize(', 'function groupImageGridLayout(');
+    vm.runInContext(constsChunk + '\n' + layoutChunk, ctx);
+
+    const cases = [
+        { name: '1:1', natural_w: 2048, natural_h: 2048, w: 120, h: 480 },
+        { name: '3:4', natural_w: 1840, natural_h: 2464, w: 140, h: 140 },
+        { name: '9:16', natural_w: 1080, natural_h: 1920, w: 90, h: 600 },
+        { name: '9:21', natural_w: 900, natural_h: 2100 },
+        { name: '16:9', natural_w: 1920, natural_h: 1080, w: 800, h: 120 },
+        { name: '21:9', natural_w: 2520, natural_h: 1080 },
+    ];
+    cases.forEach(c => {
+        const res = ctx.singleImageLayout({ natural_w: c.natural_w, natural_h: c.natural_h }, { type: 'smart-image', w: c.w, h: c.h }, 2);
+        assert.ok(res.width >= 300 && res.width <= 520, `${c.name} width out of bounds: ${res.width}`);
+        const expectedRatio = c.natural_w / c.natural_h;
+        const actualRatio = res.width / res.height;
+        assert.ok(Math.abs(actualRatio - expectedRatio) < 0.02, `${c.name} ratio mismatch: got ${actualRatio} vs ${expectedRatio}`);
+    });
+
+    const audioRes = ctx.singleImageLayout({ kind: 'audio' }, { type: 'smart-image', w: 120, h: 90 }, 2);
+    assert.ok(audioRes.width >= 300, `Audio width too narrow: ${audioRes.width}`);
 });

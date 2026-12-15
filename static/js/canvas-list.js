@@ -816,7 +816,7 @@ const SMART_CANVAS_ENTRY_VERSION = (() => {
             if (v) return v;
         }
     } catch (_) {}
-    return '2026.12.15.1';
+    return '2026.12.15.2';
 })();
 
 function openCanvas(c){
