@@ -42,6 +42,7 @@ function smartHarness(extra={}){
         singleMediaHtml: img => `<img src="${img.url}">`,
         imageNameBadgeHtml: () => '',
         imageResolutionBadgeHtml: () => '',
+        smartMediaCornerActionsHtml: () => '',
         escapeHtml: s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
         escapeAttr: s => String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;'),
         tr: k => k,
@@ -55,6 +56,7 @@ function smartHarness(extra={}){
         'function smartPendingTasks(',
         'class JimengPendingSignal',
         'class ImageTaskRecoverSignal',
+        'class CanvasTaskCancelledSignal',
         'function extractUpstreamTaskId(',
         'function smartNodeInFlight(',
         'function smartNodeHasDisplayResult(',
@@ -62,6 +64,7 @@ function smartHarness(extra={}){
         'function mergeSmartImageLists(',
         'function mergeSmartNode(',
         'function shortUpstreamTaskId(',
+        'function smartPendingStageLabel(',
         'function smartPendingCellInnerHtml(',
         'function smartPendingStatusStripHtml(',
         'function nodeBodyHtml(',
@@ -178,4 +181,77 @@ test('nodeBodyHtml renders accepted task id pill while running and recovery stri
     assert.ok(partialHtml.includes('data-image-task-query="n-partial"'));
     assert.ok(partialHtml.includes('data-task-id="local-fail"'));
     assert.ok(partialHtml.includes('data-copy-task-id="upstream-recover-99"'));
+});
+
+test('pollSmartCanvasTask handles video recovery, non-recoverable business failures, cancellation, and stage pills', async () => {
+    const recNode = {
+        id: 'n-vid-rec',
+        type: 'smart-image',
+        pending: 1,
+        images: [],
+        pendingTasks: [{taskId: 'canvas_vid_rec1', kind: 'video', providerId: 'soonstudio'}],
+    };
+    const {context} = smartHarness({
+        nodes: [recNode],
+        fetch: async url => {
+            if(String(url).includes('canvas_vid_rec1')){
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        id: 'canvas_vid_rec1',
+                        status: 'failed',
+                        type: 'canvas-video',
+                        provider_id: 'soonstudio',
+                        upstream_task_id: 'rw-up-1',
+                        recoverable: true,
+                        error: 'timeout',
+                    }),
+                };
+            }
+            if(String(url).includes('canvas_vid_biz1')){
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        id: 'canvas_vid_biz1',
+                        status: 'failed',
+                        type: 'canvas-video',
+                        provider_id: 'soonstudio',
+                        upstream_task_id: 'rw-up-2',
+                        recoverable: false,
+                        error: 'invalid param',
+                    }),
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    id: 'canvas_vid_cancel1',
+                    status: 'cancelled',
+                    error: '任务已取消',
+                }),
+            };
+        },
+    });
+
+    await assert.rejects(
+        () => context.pollSmartCanvasTask('canvas_vid_rec1'),
+        err => Boolean(err && err.imageTaskRecover && err.kind === 'video' && err.recoverTaskId === 'rw-up-1')
+    );
+
+    await assert.rejects(
+        () => context.pollSmartCanvasTask('canvas_vid_biz1'),
+        err => Boolean(err && !err.imageTaskRecover && String(err.message || '').includes('invalid param'))
+    );
+
+    await assert.rejects(
+        () => context.pollSmartCanvasTask('canvas_vid_cancel1'),
+        err => Boolean(err && err.canvasTaskCancelled === true)
+    );
+
+    const cellHtml = context.smartPendingCellInnerHtml({taskId: 'canvas_vid_up1', stage: 'uploading'}, 'n-1');
+    assert.ok(cellHtml.includes('上传素材中…'));
+    assert.ok(cellHtml.includes('data-cancel-canvas-task="n-1"'));
 });

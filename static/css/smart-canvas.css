@@ -972,8 +972,16 @@ html.studio-theme-dark .node-port.is-active { background:rgba(34,34,38,.98); bor
 .loading-skeleton .loading-cell .task-id-pill { bottom:6px; padding:2px 7px; font-size:10px; }
 .task-id-pill.accepted { color:#047857; border-color:rgba(16,185,129,.35); background:rgba(236,253,245,.94); cursor:pointer; }
 .task-id-pill.accepted:hover { background:#d1fae5; }
+.smart-pending-cell-bar { position:absolute; left:8px; right:8px; bottom:8px; display:flex; align-items:center; justify-content:center; gap:6px; flex-wrap:wrap; }
+.smart-pending-cell-bar .task-id-pill { position:static; transform:none; max-width:calc(100% - 54px); }
+.task-cancel-pill { padding:3px 8px; border-radius:999px; border:1px solid var(--line); background:rgba(255,255,255,.92); color:var(--muted, #64748b); font-size:10.5px; font-weight:700; line-height:1.35; cursor:pointer; }
+.task-cancel-pill:hover { color:#dc2626; border-color:rgba(220,38,38,.35); background:#fef2f2; }
 .theme-dark .task-id-pill { background:rgba(24,24,27,.86); color:#cbd5e1; border-color:rgba(161,161,170,.28); }
 .theme-dark .task-id-pill.accepted { color:#6ee7b7; border-color:rgba(16,185,129,.42); background:rgba(6,78,59,.72); }
+.theme-dark .task-cancel-pill { background:rgba(24,24,27,.86); color:#cbd5e1; border-color:rgba(161,161,170,.28); }
+.theme-dark .task-cancel-pill:hover { color:#fca5a5; border-color:rgba(248,113,113,.45); background:rgba(127,29,29,.45); }
+.jimeng-pending-actions { display:flex; align-items:center; justify-content:center; gap:8px; flex-wrap:wrap; margin-top:4px; }
+.jimeng-pending-actions .jimeng-pending-query { margin-top:0; }
 .smart-pending-strip { display:flex; flex-direction:column; gap:6px; margin-top:8px; padding:7px 9px; border-radius:10px; border:1px solid var(--line); background:var(--card); }
 .smart-pending-strip-row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
 .smart-pending-strip-label { font-size:11px; font-weight:700; color:var(--muted, #64748b); }

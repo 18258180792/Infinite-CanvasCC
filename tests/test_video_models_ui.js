@@ -208,11 +208,34 @@ test('videoModelCapabilities and renderVideoCapabilityToggles adapt switches per
     assert.match(klingToggles, /videoUseFrameRoles/);
     assert.doesNotMatch(klingToggles, /videoGenerateAudio|videoEnhancePrompt|videoEnableUpsample|videoCameraFixed|videoWatermark|videoMultimodal|videoTrustedAsset/);
 
-    // SoonStudio HappyWan -> 生成音频 + 首尾帧
+    // SoonStudio HappyWan -> 生成音频 + 全能参考 + 首尾帧
     const soonHwToggles = ctx.renderVideoCapabilityToggles('soonstudio', 'alibaba:happywan@0');
     assert.match(soonHwToggles, /videoGenerateAudio/);
+    assert.match(soonHwToggles, /videoMultimodal/);
     assert.match(soonHwToggles, /videoUseFrameRoles/);
-    assert.doesNotMatch(soonHwToggles, /videoMultimodal|videoEnhancePrompt|videoEnableUpsample|videoCameraFixed|videoWatermark|videoTrustedAsset/);
+    assert.doesNotMatch(soonHwToggles, /videoEnhancePrompt|videoEnableUpsample|videoCameraFixed|videoWatermark|videoTrustedAsset/);
+
+    // SoonStudio Kling 4.0 & 4.0 Flash -> 生成音频 + 全能参考 + 首尾帧
+    const k4Caps = ctx.videoModelCapabilities('soonstudio-runware', 'klingai:kling-video@4.0');
+    assert.equal(k4Caps.generateAudio, true);
+    assert.equal(k4Caps.multimodal, true);
+    assert.equal(k4Caps.frameRoles, true);
+    assert.equal(ctx.videoModelDisplayLabel('soonstudio-runware', 'klingai:kling-video@4.0'), 'Kling 4.0');
+    assert.equal(ctx.videoModelDisplayLabel('soonstudio-runware', 'klingai:kling-video@4.0-flash'), 'Kling 4.0 Flash');
+
+    const k4Dur = ctx.videoModelDurationSpec('klingai:kling-video@4.0');
+    assert.deepEqual([k4Dur.min, k4Dur.max], [3, 30]);
+    const k4FlashDur = ctx.videoModelDurationSpec('klingai:kling-video@4.0-flash');
+    assert.deepEqual([k4FlashDur.min, k4FlashDur.max], [3, 20]);
+    const k4ResOpts = Array.from(ctx.videoModelResolutionOptions('klingai:kling-video@4.0'));
+    assert.deepEqual(k4ResOpts.map(x => x[0]), ['', '720p', '1080p', '4k']);
+    assert.equal(k4ResOpts[3][1], '4K');
+    const k4FlashRes = Array.from(ctx.videoModelResolutionOptions('klingai:kling-video@4.0-flash')).map(x => x[0]);
+    assert.deepEqual(k4FlashRes, ['', '720p']);
+    const k3Dur = ctx.videoModelDurationSpec('klingai:kling-video@3-pro');
+    assert.deepEqual([k3Dur.min, k3Dur.max], [3, 15]);
+    const genericAirDur = ctx.videoModelDurationSpec('vidu:2@1');
+    assert.deepEqual([genericAirDur.min, genericAirDur.max], [2, 30]);
 
     // SoonStudio Seedance 2.5 Flash -> 生成音频 + 全能参考 + 首尾帧
     const sdToggles = ctx.renderVideoCapabilityToggles('soonstudio', 'bytedance/seedance-2.5-flash');
@@ -253,4 +276,161 @@ test('videoModelCapabilities and renderVideoCapabilityToggles adapt switches per
     assert.match(comflyToggles, /videoMultimodal/);
     assert.match(comflyToggles, /videoUseFrameRoles/);
     assert.match(comflyToggles, /videoTrustedAsset/);
+});
+
+test('api-settings.js defines soonstudio-runware preset and keeps soonstudio / runware providers separate', () => {
+    const apiSettingsSrc = fs.readFileSync(path.join(__dirname, '../static/js/api-settings.js'), 'utf8');
+    const apiSettingsHtml = fs.readFileSync(path.join(__dirname, '../static/api-settings.html'), 'utf8');
+    assert.match(apiSettingsHtml, /value="https:\/\/api\.soonstudio\.ai\/runware"/);
+
+    const presetStart = apiSettingsSrc.indexOf('const RECOMMENDED_APIS = [');
+    const presetEnd = apiSettingsSrc.indexOf('function isFixedProvider(');
+    assert.notEqual(presetStart, -1);
+    assert.notEqual(presetEnd, -1);
+    const recStart = apiSettingsSrc.indexOf('function recommendedProviderForApi(');
+    const recEnd = apiSettingsSrc.indexOf('async function saveRecommendedApi(');
+    const helperStart = apiSettingsSrc.indexOf('function isSoonStudioProvider(');
+    const helperEnd = apiSettingsSrc.indexOf('function syncSoonStudioEndpointRow(');
+
+    const ctx = vm.createContext({
+        URL,
+        RH_DEFAULT_BASE_URL: 'https://www.runninghub.ai',
+        LINGJING_DEFAULT_BASE_URL: 'https://lingjing.example/v1',
+        LINGJING_REGISTER_URL: 'https://lingjing.example',
+        MS_DEFAULT_BASE_URL: 'https://api-inference.modelscope.cn/v1',
+        ONBOARDING_GUIDES: {
+            runninghub: { primaryUrl: 'https://www.runninghub.ai', secondaryUrl: 'https://www.runninghub.ai' },
+            modelscope: { primaryUrl: 'https://ms.cn', secondaryUrl: 'https://ms.ai' },
+        },
+        normalizeImageRequestMode: m => m || 'openai',
+        normalizeImageEditRoute: r => r || 'auto',
+        normalizeId: s => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-'),
+        providers: [
+            { id: 'soonstudio', name: 'SoonStudio', base_url: 'https://api.soonstudio.ai/v1', has_key: true, model_groups: {} },
+        ],
+    });
+    vm.runInContext(
+        apiSettingsSrc.slice(presetStart, presetEnd) + '\n' +
+        'this.RECOMMENDED_APIS = RECOMMENDED_APIS;\n' +
+        apiSettingsSrc.slice(helperStart, helperEnd) + '\n' +
+        apiSettingsSrc.slice(recStart, recEnd),
+        ctx
+    );
+
+    const rwPreset = ctx.RECOMMENDED_APIS.find(a => a.id === 'soonstudio-runware');
+    assert.ok(rwPreset);
+    assert.equal(rwPreset.base_url, 'https://api.soonstudio.ai/runware');
+    assert.deepEqual([...rwPreset.image_models], ['runware:400@1']);
+    assert.ok(rwPreset.video_models.includes('klingai:kling-video@4.0'));
+    assert.ok(rwPreset.video_models.includes('alibaba:happywan@0'));
+
+    const created = ctx.recommendedProviderForApi(rwPreset);
+    assert.equal(created.id, 'soonstudio-runware');
+    assert.equal(created.base_url, 'https://api.soonstudio.ai/runware');
+    assert.equal(ctx.isSoonStudioRunwareProvider(created), true);
+    assert.equal(ctx.providers.length, 2);
+
+    const soonPreset = ctx.RECOMMENDED_APIS.find(a => a.id === 'soonstudio');
+    const existingSoon = ctx.recommendedProviderForApi(soonPreset);
+    assert.equal(existingSoon.id, 'soonstudio');
+    assert.equal(existingSoon.base_url, 'https://api.soonstudio.ai/v1');
+    assert.equal(ctx.isSoonStudioRunwareProvider(existingSoon), false);
+});
+
+test('HappyWan supports auto duration, Kling 4.0 preserves 4k selection, and videoInputMode control tracks connected videos', () => {
+    // 1) alibaba:happywan@0 allows duration='auto' alongside quick seconds, and resets to 5 on non-auto models
+    const hwAutoCtx = createHarness({
+        videoProvider: 'soonstudio',
+        videoModel: 'alibaba:happywan@0',
+        videoDuration: 'auto',
+    });
+    assert.equal(hwAutoCtx.videoModelDurationSpec('alibaba:happywan@0').allowAuto, true);
+    assert.equal(Boolean(hwAutoCtx.videoModelDurationSpec('happywan').allowAuto), false);
+    const autoDurHtml = hwAutoCtx.renderVideoDurationControl();
+    assert.equal(hwAutoCtx.settings.videoDuration, 'auto');
+    assert.match(autoDurHtml, /<span>自动<\/span>/);
+    assert.match(autoDurHtml, /duration-option-auto active[^>]*data-smart-param="videoDuration" data-smart-value="auto">自动 \(同原视频\)/);
+    assert.match(autoDurHtml, /data-smart-param="videoDuration" data-smart-value="5">5s/);
+
+    hwAutoCtx.settings.videoModel = 'klingai:kling-video@4.0';
+    const k4DurHtml = hwAutoCtx.renderVideoDurationControl();
+    assert.equal(hwAutoCtx.settings.videoDuration, 5);
+    assert.match(k4DurHtml, /<span>5s<\/span>/);
+
+    // 2) Kling 4.0 accepts and preserves 4k resolution in renderVideoResolutionControl
+    const k4ResCtx = createHarness({
+        videoProvider: 'soonstudio',
+        videoModel: 'klingai:kling-video@4.0',
+        videoResolution: '4k',
+    });
+    const k4ResHtml = k4ResCtx.renderVideoResolutionControl();
+    assert.equal(k4ResCtx.settings.videoResolution, '4k');
+    assert.match(k4ResHtml, /<span>4K<\/span>/);
+    assert.match(k4ResHtml, /direct-option active" data-smart-param="videoResolution" data-smart-value="4k"/);
+
+    // 3) renderVideoInputModeControl only renders for SoonStudio HappyWan / Kling 4.0 / Kling 4.0 Flash when video inputs exist
+    const modeCtx = createHarness({
+        videoProvider: 'soonstudio',
+        videoModel: 'klingai:kling-video@4.0',
+        videoInputMode: 'auto',
+    });
+    assert.equal(modeCtx.renderVideoInputModeControl('soonstudio', 'klingai:kling-video@4.0', 0), '');
+    assert.equal(modeCtx.renderVideoInputModeControl('soonstudio', 'klingai:kling-video@4.5-preview', 1), '');
+    assert.equal(modeCtx.renderVideoInputModeControl('grsai', 'happywan', 1), '');
+
+    for (const modelId of ['klingai:kling-video@4.0', 'klingai:kling-video@4.0-flash', 'alibaba:happywan@0', 'bytedance/seedance-2.5-flash']) {
+        modeCtx.settings.videoInputMode = 'auto';
+        const singleAutoHtml = modeCtx.renderVideoInputModeControl('soonstudio-runware', modelId, 1);
+        assert.match(singleAutoHtml, /<span>视频编辑<\/span>/);
+        assert.match(singleAutoHtml, /direct-option active" data-smart-param="videoInputMode" data-smart-value="auto"><span>自动 \(默认: 视频编辑\)/);
+
+        const multiAutoHtml = modeCtx.renderVideoInputModeControl('soonstudio', modelId, 2);
+        assert.match(multiAutoHtml, /<span>参考生视频<\/span>/);
+        assert.match(multiAutoHtml, /direct-option active" data-smart-param="videoInputMode" data-smart-value="auto"><span>自动 \(默认: 参考生视频\)/);
+
+        modeCtx.settings.videoInputMode = 'edit';
+        const forceEditHtml = modeCtx.renderVideoInputModeControl('soonstudio', modelId, 2);
+        assert.match(forceEditHtml, /<span>视频编辑<\/span>/);
+        assert.match(forceEditHtml, /direct-option active" data-smart-param="videoInputMode" data-smart-value="edit"/);
+
+        modeCtx.settings.videoInputMode = 'reference';
+        const forceRefHtml = modeCtx.renderVideoInputModeControl('soonstudio', modelId, 1);
+        assert.match(forceRefHtml, /<span>参考生视频<\/span>/);
+        assert.match(forceRefHtml, /direct-option active" data-smart-param="videoInputMode" data-smart-value="reference"/);
+    }
+
+    // Seedance 2.5 Flash also allows auto duration
+    const sdAutoCtx = createHarness({
+        videoProvider: 'soonstudio',
+        videoModel: 'bytedance/seedance-2.5-flash',
+        videoDuration: 'auto',
+    });
+    assert.equal(sdAutoCtx.videoModelDurationSpec('bytedance/seedance-2.5-flash').allowAuto, true);
+    const sdAutoHtml = sdAutoCtx.renderVideoDurationControl();
+    assert.equal(sdAutoCtx.settings.videoDuration, 'auto');
+    assert.match(sdAutoHtml, /<span>自动<\/span>/);
+    assert.match(sdAutoHtml, /duration-option-auto active[^>]*data-smart-param="videoDuration" data-smart-value="auto">自动 \(同原视频\)/);
+
+    // 4) Wiring assertions in smart-canvas.js
+    assert.match(smartCanvasSrc, /videoInputMode:'auto'/);
+    assert.match(smartCanvasSrc, /function renderApiVideoParams\(\)[\s\S]*?renderVideoInputModeControl\(settings\.videoProvider,\s*settings\.videoModel\)/);
+    assert.match(smartCanvasSrc, /key === 'videoDuration' && String\(value \?\? ''\)\.trim\(\)\.toLowerCase\(\) === 'auto'\)\s*\?\s*'auto'/);
+    assert.match(smartCanvasSrc, /video_input_mode:\s*videoInputMode/);
+    assert.match(smartCanvasSrc, /durSpec\.allowAuto && rawDurStr === 'auto'\)\s*\?\s*'auto'/);
+
+    // 5) Async video task submission, recovery, cancellation, stages, & cascade assertions
+    assert.match(smartCanvasSrc, /async function submitApiVideoTask\(/);
+    assert.match(smartCanvasSrc, /fetch\('\/api\/canvas-video-tasks'/);
+    assert.match(smartCanvasSrc, /const videoTask = await submitApiVideoTask\(prompt,\s*refs\)/);
+    assert.match(smartCanvasSrc, /String\(taskId \|\| ''\)\.startsWith\('canvas_vid_'\) \? '\/api\/canvas-video-tasks\/' : '\/api\/canvas-image-tasks\/'/);
+    assert.match(smartCanvasSrc, /async function fetchVideoTaskQuery\(/);
+    assert.match(smartCanvasSrc, /fetch\('\/api\/video-task-query'/);
+    assert.match(smartCanvasSrc, /function providerIdForSmartTask\(node,\s*task\)[\s\S]*?node\?\.runSettings\?\.videoProvider \|\| settings\.videoProvider/);
+    assert.match(smartCanvasSrc, /const canRecover = Boolean\(recoverTaskId\) && \(taskKind !== 'video' \|\| task\.recoverable !== false\);/);
+    assert.match(smartCanvasSrc, /async function cancelSmartCanvasTask\(nodeId,\s*localTaskId\)/);
+    assert.match(smartCanvasSrc, /fetch\(`\/api\/canvas-tasks\/\$\{encodeURIComponent\(tid\)\}\/cancel`/);
+    assert.match(smartCanvasSrc, /data-cancel-canvas-task/);
+    assert.match(smartCanvasSrc, /if\(stage === 'uploading'\) return '上传素材中…';/);
+    assert.match(smartCanvasSrc, /else if\(isApiLikeEngine\(runSettings\.engine\) && runSettings\.apiKind === 'video'\)\{[\s\S]*?submitApiVideoTask\(prompt,\s*request\.refs \|\| \[\],\s*runSettings\)/);
+    assert.match(smartCanvasSrc, /expectedCount[\s\S]*?isApiLikeEngine\(settings\.engine\) && settings\.apiKind === 'video'[\s\S]*?\?\s*1/);
 });

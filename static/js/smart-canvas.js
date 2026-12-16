@@ -434,6 +434,7 @@ let settings = {
     videoMultimodal:true,
     _videoMultimodalUserSet:false,
     videoUseFrameRoles:false,
+    videoInputMode:'auto',
     videoTrustedAsset:false,
     videoTrustedSource:'library',
     videoTempShLinks:[],
@@ -811,6 +812,8 @@ function normalizeSmartVideoModeSettings(target, preferMultimodal=false){
     if(preferMultimodal && !target.videoUseFrameRoles && target._videoMultimodalUserSet !== true) target.videoMultimodal = true;
     else target.videoMultimodal = Boolean(target.videoMultimodal);
     if(target.videoUseFrameRoles) target.videoMultimodal = false;
+    const inputMode = String(target.videoInputMode || 'auto').trim().toLowerCase();
+    target.videoInputMode = ['auto', 'edit', 'reference'].includes(inputMode) ? inputMode : 'auto';
     return target;
 }
 function isApiLikeEngine(engine){
@@ -862,7 +865,7 @@ function isGrsaiProviderId(providerId){
 }
 function isSoonStudioProviderId(providerId){
     const pid = String(providerId || '').trim().toLowerCase();
-    if(pid === 'soonstudio') return true;
+    if(pid === 'soonstudio' || pid.startsWith('soonstudio-')) return true;
     const p = typeof apiProviderById === 'function' ? apiProviderById(providerId) : null;
     if(!p) return false;
     const base = String(p.base_url || '').trim().toLowerCase();
@@ -881,6 +884,9 @@ function smartApiOutputFormatProfile(providerId, model){
         return null;
     }
     if(isSoonStudioProviderId(providerId)){
+        if(ml.includes(':') && ml.includes('@')){
+            return {formats:['png','jpeg','webp'], defaultFormat:'png', supportsGifTiming:false, gifMaxFrames:0, svgSingleOnly:false};
+        }
         if(ml === 'gpt-image-2.6-sunburst' || ml === 'gpt-image-2.6-flare'){
             return {formats:['png','jpeg','webp','gif','svg'], defaultFormat:'png', supportsGifTiming:true, gifMaxFrames:16, svgSingleOnly:true};
         }
@@ -3286,6 +3292,18 @@ function syncJimengVideoModelPillForRefs(){
     _jimengModelRefreshing = true;
     try { scheduleDynamicParamsRefresh(80); } finally { _jimengModelRefreshing = false; }
 }
+let _lastVideoInputModeRefSig = null;
+function syncVideoInputModePillForRefs(){
+    if(settings.engine !== 'api' || settings.apiKind !== 'video' || !supportsSoonStudioVideoInputMode(settings.videoProvider, settings.videoModel)){
+        _lastVideoInputModeRefSig = null;
+        return;
+    }
+    const count = connectedVideoInputCount();
+    const sig = `${settings.videoProvider || ''}|${settings.videoModel || ''}|${count}`;
+    if(sig === _lastVideoInputModeRefSig) return;
+    _lastVideoInputModeRefSig = sig;
+    scheduleDynamicParamsRefresh(80);
+}
 function sanitizeSmartApiSelection(target=settings){
     if(!target || typeof target !== 'object') return target;
     if(target.engine === 'volcengine'){
@@ -3343,12 +3361,27 @@ function volcengineVideoModels(){
     const provider = (apiProviders || []).find(p => p.id === 'volcengine');
     return [...new Set(provider?.video_models || DEFAULT_VIDEO_MODELS)];
 }
+const SOONSTUDIO_RUNWARE_FRIENDLY_NAMES = {
+    'klingai:kling-video@4.0': 'Kling 4.0',
+    'klingai:kling-video@4.0-flash': 'Kling 4.0 Flash',
+    'klingai:kling-video@3-pro': 'Kling 3.0 Pro',
+    'klingai:kling-video@3-omni': 'Kling 3.0 Omni',
+    'klingai:kling-video@4.5-preview': 'Kling 4.5 Preview',
+    'alibaba:happywan@0': 'HappyWan',
+    'bytedance/seedance-2.5-flash': 'Seedance 2.5 Flash',
+};
 function videoModelDisplayLabel(providerId, model){
     const key = String(model || '').trim();
     if(!key) return '';
     const provider = videoProviderById(providerId);
     const mapped = provider?.model_names?.[key];
-    return String(mapped || '').trim() || key;
+    if(String(mapped || '').trim()) return String(mapped).trim();
+    const pid = String(providerId || '').trim().toLowerCase();
+    const baseUrl = String(provider?.base_url || '').trim().toLowerCase();
+    if(pid === 'soonstudio' || pid.startsWith('soonstudio-') || baseUrl.includes('soonstudio.ai')){
+        return SOONSTUDIO_RUNWARE_FRIENDLY_NAMES[key] || SOONSTUDIO_RUNWARE_FRIENDLY_NAMES[key.toLowerCase()] || key;
+    }
+    return key;
 }
 function videoModelDurationSpec(model, resolution=''){
     const lower = String(model || '').trim().toLowerCase();
@@ -3357,12 +3390,27 @@ function videoModelDurationSpec(model, resolution=''){
         const maxSec = resLower === '1080p' ? 10 : 15;
         return { min:1, max:maxSec, quick: resLower === '1080p' ? [3, 5, 8, 10] : [3, 5, 8, 10, 12, 15] };
     }
-    if(lower === 'happywan' || lower === 'alibaba:happywan@0' || lower.startsWith('klingai:kling-video@4.5')){
+    if(lower === 'alibaba:happywan@0'){
+        return { min:2, max:45, quick:[5, 8, 10, 15, 20, 30, 45], allowAuto:true };
+    }
+    if(lower === 'happywan' || lower.startsWith('klingai:kling-video@4.5')){
         const minSec = lower.startsWith('klingai:kling-video@4.5') ? 3 : 2;
         return { min:minSec, max:45, quick:[5, 8, 10, 15, 20, 30, 45] };
     }
+    if(lower.startsWith('klingai:kling-video@4.0-flash')){
+        return { min:3, max:20, quick:[3, 5, 8, 10, 15, 20] };
+    }
+    if(lower.startsWith('klingai:kling-video@4.0')){
+        return { min:3, max:30, quick:[3, 5, 8, 10, 15, 20, 30] };
+    }
+    if(lower.startsWith('klingai:kling-video@3')){
+        return { min:3, max:15, quick:[3, 5, 8, 10, 15] };
+    }
     if(lower === 'bytedance/seedance-2.5-flash'){
-        return { min:4, max:30, quick:[4, 5, 8, 10, 15, 20, 30] };
+        return { min:4, max:30, quick:[4, 5, 8, 10, 15, 20, 30], allowAuto:true };
+    }
+    if(lower.includes(':') && lower.includes('@')){
+        return { min:2, max:30, quick:[3, 5, 8, 10, 15, 20] };
     }
     return { min:1, max:60, quick:[3, 4, 5, 6, 8, 10, 12, 15] };
 }
@@ -3377,8 +3425,20 @@ function videoModelResolutionOptions(model){
     if(lower.startsWith('klingai:kling-video@4.5')){
         return [['', '自动 (1080P)'], ['480p', '480P (草稿)'], ['1080p', '1080P']];
     }
+    if(lower.startsWith('klingai:kling-video@4.0-flash')){
+        return [['', '自动 (720P)'], ['720p', '720P']];
+    }
+    if(lower.startsWith('klingai:kling-video@4.0')){
+        return [['', '自动 (1080P)'], ['720p', '720P'], ['1080p', '1080P'], ['4k', '4K']];
+    }
+    if(lower.startsWith('klingai:kling-video@3')){
+        return [['', '自动 (720P)'], ['720p', '720P'], ['1080p', '1080P']];
+    }
     if(lower === 'bytedance/seedance-2.5-flash'){
         return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P']];
+    }
+    if(lower.includes(':') && lower.includes('@')){
+        return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
     }
     return [['', tr('smart.videoResAuto')], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
 }
@@ -3408,18 +3468,25 @@ function renderVideoModelControl(models){
 }
 function renderVideoDurationControl(){
     const spec = videoModelDurationSpec(settings.videoModel, settings.videoResolution);
-    const v = Math.max(spec.min, Math.min(spec.max, Number(settings.videoDuration) || 5));
+    const rawStr = String(settings.videoDuration ?? '').trim().toLowerCase();
+    const isAuto = Boolean(spec.allowAuto && rawStr === 'auto');
+    const v = isAuto ? 'auto' : Math.max(spec.min, Math.min(spec.max, Number(settings.videoDuration) || 5));
     settings.videoDuration = v;
+    const pillLabel = isAuto ? '自动' : `${v}s`;
+    const autoButtonHtml = spec.allowAuto
+        ? `<button type="button" class="duration-option duration-option-auto ${isAuto ? 'active' : ''}" style="grid-column:1 / -1;" data-smart-param="videoDuration" data-smart-value="auto">自动 (同原视频)</button>`
+        : '';
     return `<div class="smart-control duration-control" title="${escapeHtml(tr('smart.videoDurationTip'))}">
-        <button class="smart-pill" type="button"><i data-lucide="timer"></i><span>${v}s</span></button>
+        <button class="smart-pill" type="button"><i data-lucide="timer"></i><span>${escapeHtml(pillLabel)}</span></button>
         <div class="smart-popover compact-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.videoDuration'))}</div>
             <div class="duration-grid">
-                ${spec.quick.map(n => `<button type="button" class="duration-option ${n === v ? 'active' : ''}" data-smart-param="videoDuration" data-smart-value="${n}">${n}s</button>`).join('')}
+                ${autoButtonHtml}
+                ${spec.quick.map(n => `<button type="button" class="duration-option ${!isAuto && n === v ? 'active' : ''}" data-smart-param="videoDuration" data-smart-value="${n}">${n}s</button>`).join('')}
             </div>
             <label class="duration-custom">
                 <span>${escapeHtml(tr('smart.custom'))}</span>
-                <input type="number" min="${spec.min}" max="${spec.max}" step="1" data-param="videoDuration" value="${v}">
+                <input type="number" min="${spec.min}" max="${spec.max}" step="1" data-param="videoDuration" value="${isAuto ? '' : v}" placeholder="${spec.allowAuto ? '自动' : ''}">
             </label>
         </div>
     </div>`;
@@ -3492,9 +3559,9 @@ function videoModelCapabilities(providerId, model){
     if(pid === 'volcengine' || baseUrl.includes('volces.com')){
         return {...none, generateAudio:true, cameraFixed:true, watermark:true, multimodal:true, frameRoles:true, trustedAsset:true};
     }
-    if(pid === 'soonstudio' || baseUrl.includes('soonstudio.ai')){
+    if(pid === 'soonstudio' || pid.startsWith('soonstudio-') || baseUrl.includes('soonstudio.ai')){
         if(m.startsWith('klingai:kling-video@4.5')) return {...none, frameRoles:true};
-        if(m.includes('happywan')) return {...none, generateAudio:true, frameRoles:true};
+        if(m.includes('happywan')) return {...none, generateAudio:true, multimodal:true, frameRoles:true};
         if(m.includes('seedance')) return {...none, generateAudio:true, multimodal:true, frameRoles:true};
         return {...none, generateAudio:true, multimodal:true, frameRoles:true};
     }
@@ -3548,6 +3615,53 @@ function renderVideoTrustedAssetControl(){
         <button type="button" class="smart-pill trusted-src-pill ${src === 'manual' ? 'active' : ''}" data-trusted-source="manual" title="手动输入媒体 URL 或 asset:// 地址"><i data-lucide="link"></i><span>输入网址</span></button>
     </div>`;
     return html;
+}
+function supportsSoonStudioVideoInputMode(providerId, model){
+    const pid = String(providerId || '').trim().toLowerCase();
+    const m = String(model || '').trim().toLowerCase();
+    const provider = (pid && pid !== 'volcengine' && typeof videoProviderById === 'function')
+        ? videoProviderById(providerId)
+        : null;
+    const baseUrl = String(provider?.base_url || '').trim().toLowerCase();
+    const isSoonStudio = pid === 'soonstudio' || pid.startsWith('soonstudio-') || baseUrl.includes('soonstudio.ai');
+    if(!isSoonStudio) return false;
+    return m === 'alibaba:happywan@0' || m === 'klingai:kling-video@4.0' || m === 'klingai:kling-video@4.0-flash' || m === 'bytedance/seedance-2.5-flash';
+}
+function connectedVideoInputCount(){
+    try {
+        const node = (typeof activeComposerNode === 'function' ? activeComposerNode() : null)
+            || (typeof selectedNode === 'function' ? selectedNode() : null);
+        if(!node || typeof visibleReferenceImagesFor !== 'function' || typeof videoRefsOnly !== 'function') return 0;
+        const refs = visibleReferenceImagesFor(node);
+        const effective = typeof applyUploadedUrlsToSmartRefs === 'function' ? applyUploadedUrlsToSmartRefs(refs, settings) : refs;
+        return videoRefsOnly(effective).length;
+    } catch(e) {
+        return 0;
+    }
+}
+function renderVideoInputModeControl(providerId=settings.videoProvider, model=settings.videoModel, videoCount=null){
+    if(!supportsSoonStudioVideoInputMode(providerId, model)) return '';
+    const count = videoCount === null || videoCount === undefined ? connectedVideoInputCount() : Number(videoCount) || 0;
+    if(count <= 0) return '';
+    const rawMode = String(settings.videoInputMode || 'auto').trim().toLowerCase();
+    const mode = ['auto', 'edit', 'reference'].includes(rawMode) ? rawMode : 'auto';
+    settings.videoInputMode = mode;
+    const effectiveEdit = mode === 'edit' || (mode === 'auto' && count === 1);
+    const pillLabel = effectiveEdit ? '视频编辑' : '参考生视频';
+    const options = [
+        ['auto', count === 1 ? '自动 (默认: 视频编辑)' : '自动 (默认: 参考生视频)'],
+        ['edit', '视频编辑 (原片修改)'],
+        ['reference', '参考生视频'],
+    ];
+    return `<div class="smart-control video-input-mode-control" title="SoonStudio 视频输入模式：单视频默认视频编辑 (inputs.video)，多视频或参考生成可选参考生视频 (inputs.referenceVideos)">
+        <button class="smart-pill" type="button"><i data-lucide="clapperboard"></i><span>${escapeHtml(pillLabel)}</span></button>
+        <div class="smart-popover compact-popover">
+            <div class="smart-popover-title">视频输入模式</div>
+            <div class="model-list">
+                ${options.map(([v, l]) => `<button type="button" class="direct-option ${v === mode ? 'active' : ''}" data-smart-param="videoInputMode" data-smart-value="${escapeHtml(v)}"><span>${escapeHtml(l)}</span></button>`).join('')}
+            </div>
+        </div>
+    </div>`;
 }
 function renderVideoCapabilityToggles(providerId, model){
     const caps = videoModelCapabilities(providerId, model);
@@ -3786,6 +3900,7 @@ function renderApiVideoParams(){
         ${renderVideoResolutionControl()}
         ${renderVideoAspectControl()}
         ${renderVideoDurationControl()}
+        ${renderVideoInputModeControl(settings.videoProvider, settings.videoModel)}
         ${renderVideoCapabilityToggles(settings.videoProvider, settings.videoModel)}
     `;
 }
@@ -4988,8 +5103,10 @@ function smartComfyRandomValue(field){
 }
 function setDynamicSetting(key, value){
     const numericKeys = new Set(['count','width','height','videoDuration','enhanceStrength','enhanceUpscaleRes','editUpscaleRes','customRatioWidth','customRatioHeight','customWidth','customHeight','msCustomRatioWidth','msCustomRatioHeight','msCustomWidth','msCustomHeight','gifFrameCount','gifFrameDurationMs']);
-    const layoutKeys = new Set(['provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoProvider','videoModel','videoAspect','videoResolution','comfyMode','comfyWorkflow','quality','outputFormat','count','enhanceUpscaleRes','editUpscaleRes','jimengUpscaleRes','rhConfigKey','rhPayment','rhInstanceType']);
-    settings[key] = numericKeys.has(key) && value !== '' ? Number(value) : value;
+    const layoutKeys = new Set(['provider_id','model','resolution','ratio','msgenModel','msCustomModel','msResolution','msRatio','videoProvider','videoModel','videoAspect','videoResolution','videoInputMode','comfyMode','comfyWorkflow','quality','outputFormat','count','enhanceUpscaleRes','editUpscaleRes','jimengUpscaleRes','rhConfigKey','rhPayment','rhInstanceType']);
+    settings[key] = (key === 'videoDuration' && String(value ?? '').trim().toLowerCase() === 'auto')
+        ? 'auto'
+        : (numericKeys.has(key) && value !== '' ? Number(value) : value);
     if(key === 'provider_id') settings.model = '';
     if(key === 'provider_id' || key === 'model' || key === 'outputFormat' || key === 'gifFrameCount' || key === 'gifFrameDurationMs'){
         normalizeSmartOutputFormatSettings(settings);
@@ -10321,20 +10438,27 @@ function shortUpstreamTaskId(id){
     if(value.length <= 14) return value;
     return `${value.slice(0, 8)}…${value.slice(-4)}`;
 }
-function smartPendingCellInnerHtml(task){
+function smartPendingStageLabel(stage){
+    if(stage === 'uploading') return '上传素材中…';
+    if(stage === 'downloading') return '下载保存中…';
+    if(stage === 'polling') return '生成中…';
+    return '提交中…';
+}
+function smartPendingCellInnerHtml(task, nodeId=''){
     if(!task) return '';
+    let pillHtml = '';
     if(task.recoverTaskId){
         const fullId = escapeAttr(task.recoverTaskId);
         const shortId = escapeHtml(shortUpstreamTaskId(task.recoverTaskId));
-        return `<button type="button" class="task-id-pill accepted" data-copy-task-id="${fullId}" title="点击复制完整任务 ID：${fullId}">已受理 · ${shortId}</button>`;
+        const prefix = task.stage === 'downloading' ? '下载保存中' : '已受理';
+        pillHtml = `<button type="button" class="task-id-pill accepted" data-copy-task-id="${fullId}" title="点击复制完整任务 ID：${fullId}">${prefix} · ${shortId}</button>`;
+    } else {
+        pillHtml = `<span class="task-id-pill">${smartPendingStageLabel(task.stage)}</span>`;
     }
-    if(task.stage === 'downloading'){
-        return '<span class="task-id-pill">下载保存中…</span>';
+    if(nodeId && task.taskId){
+        return `<div class="smart-pending-cell-bar">${pillHtml}<button type="button" class="task-cancel-pill" data-cancel-canvas-task="${escapeAttr(nodeId)}" data-task-id="${escapeAttr(task.taskId)}" title="取消任务">取消</button></div>`;
     }
-    if(task.stage === 'polling'){
-        return '<span class="task-id-pill">生成中…</span>';
-    }
-    return '<span class="task-id-pill">提交中…</span>';
+    return pillHtml;
 }
 function smartPendingStatusStripHtml(node){
     const tasks = smartPendingTasks(node);
@@ -10344,15 +10468,20 @@ function smartPendingStatusStripHtml(node){
     const parts = [];
     if(active.length){
         const chips = active.map(task => {
+            const cancelBtn = task.taskId
+                ? `<button type="button" class="task-cancel-pill" data-cancel-canvas-task="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" title="取消任务">取消</button>`
+                : '';
             if(task.recoverTaskId){
                 const fullId = escapeAttr(task.recoverTaskId);
                 const shortId = escapeHtml(shortUpstreamTaskId(task.recoverTaskId));
-                return `<button type="button" class="task-id-pill accepted" data-copy-task-id="${fullId}" title="点击复制完整任务 ID：${fullId}">已受理 · ${shortId}</button>`;
+                const prefix = task.stage === 'downloading' ? '下载保存中' : '已受理';
+                return `<button type="button" class="task-id-pill accepted" data-copy-task-id="${fullId}" title="点击复制完整任务 ID：${fullId}">${prefix} · ${shortId}</button>${cancelBtn}`;
             }
-            const label = task.stage === 'downloading' ? '下载保存中…' : (task.stage === 'polling' ? '生成中…' : '提交中…');
-            return `<span class="task-id-pill">${label}</span>`;
+            const label = smartPendingStageLabel(task.stage);
+            return `<span class="task-id-pill">${label}</span>${cancelBtn}`;
         }).join('');
-        parts.push(`<div class="smart-pending-strip-row"><span class="smart-pending-strip-label">其余 ${active.length} 张生成中</span><div class="smart-pending-strip-actions">${chips}</div></div>`);
+        const activeLabel = active.some(t => t.kind === 'video') ? `其余 ${active.length} 个生成中` : `其余 ${active.length} 张生成中`;
+        parts.push(`<div class="smart-pending-strip-row"><span class="smart-pending-strip-label">${activeLabel}</span><div class="smart-pending-strip-actions">${chips}</div></div>`);
     }
     recoverable.forEach(task => {
         const querying = Boolean(task.querying);
@@ -10360,7 +10489,10 @@ function smartPendingStatusStripHtml(node){
         const shortId = escapeHtml(shortUpstreamTaskId(task.recoverTaskId || ''));
         parts.push(`<div class="smart-pending-strip-row recoverable">
             <button type="button" class="task-id-pill accepted" data-copy-task-id="${fullId}" title="点击复制完整任务 ID：${fullId}">任务未丢失 · ${shortId}</button>
-            <button type="button" class="jimeng-pending-query smart-pending-strip-btn" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${querying ? 'disabled' : ''}><i data-lucide="${querying ? 'loader-2' : 'refresh-cw'}"></i><span>${querying ? '查询中…' : '查询结果'}</span></button>
+            <div class="smart-pending-strip-actions">
+                <button type="button" class="jimeng-pending-query smart-pending-strip-btn" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${querying ? 'disabled' : ''}><i data-lucide="${querying ? 'loader-2' : 'refresh-cw'}"></i><span>${querying ? '查询中…' : '查询结果'}</span></button>
+                <button type="button" class="task-cancel-pill" data-cancel-canvas-task="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" title="移除待恢复提示">取消</button>
+            </div>
         </div>`);
     });
     return `<div class="smart-pending-strip">${parts.join('')}</div>`;
@@ -10489,10 +10621,10 @@ function nodeBodyHtml(node, layout){
     }
     if((node.pending || pendingList.length) && imgs.length === 0){
         const count = Math.max(1, Number(node.pending) || pendingList.length || 1);
-        if(count <= 1) return `<div class="loading-cell single" style="width:${layout.width}px;height:${layout.height}px">${smartPendingCellInnerHtml(pendingList[0])}</div>`;
+        if(count <= 1) return `<div class="loading-cell single" style="width:${layout.width}px;height:${layout.height}px">${smartPendingCellInnerHtml(pendingList[0], node.id)}</div>`;
         const cols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(count))));
         const rows = Math.ceil(count / cols);
-        return `<div class="loading-skeleton" style="grid-template-columns:repeat(${cols}, 1fr);grid-template-rows:repeat(${rows}, 1fr);width:${layout.width}px;height:${layout.height}px;padding:8px;box-sizing:border-box">${Array.from({length:count}).map((_, idx) => `<div class="loading-cell">${smartPendingCellInnerHtml(pendingList[idx])}</div>`).join('')}</div>`;
+        return `<div class="loading-skeleton" style="grid-template-columns:repeat(${cols}, 1fr);grid-template-rows:repeat(${rows}, 1fr);width:${layout.width}px;height:${layout.height}px;padding:8px;box-sizing:border-box">${Array.from({length:count}).map((_, idx) => `<div class="loading-cell">${smartPendingCellInnerHtml(pendingList[idx], node.id)}</div>`).join('')}</div>`;
     }
     if(imgs.length > 1){
         const visibleRows = Math.max(1, Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, Number(layout.visibleRows || layout.rows || 1)));
@@ -10532,7 +10664,10 @@ function imageTaskRecoverBodyHtml(node, task, layout){
             <div class="jimeng-pending-spinner"><i data-lucide="${querying ? 'loader-2' : 'refresh-cw'}"></i></div>
             <div class="jimeng-pending-text">${escapeHtml(title)}</div>
             ${subHtml}
-            <button class="jimeng-pending-query" type="button" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${querying ? 'disabled' : ''}><i data-lucide="${querying ? 'loader-2' : 'refresh-cw'}"></i><span>${querying ? '查询中…' : '查询结果'}</span></button>
+            <div class="jimeng-pending-actions">
+                <button class="jimeng-pending-query" type="button" data-image-task-query="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" ${querying ? 'disabled' : ''}><i data-lucide="${querying ? 'loader-2' : 'refresh-cw'}"></i><span>${querying ? '查询中…' : '查询结果'}</span></button>
+                <button class="jimeng-pending-query" type="button" data-cancel-canvas-task="${escapeAttr(node.id)}" data-task-id="${escapeAttr(task.taskId)}" title="取消并关闭此待恢复提示"><span>取消</span></button>
+            </div>
         </div>
     </div>`;
 }
@@ -12908,6 +13043,13 @@ function bindSingleNodeEvents(el){
             btn.addEventListener('click', e => {
                 e.preventDefault(); e.stopPropagation();
                 querySmartImageTaskNow(btn.dataset.imageTaskQuery, btn.dataset.taskId);
+            });
+        });
+        el.querySelectorAll('[data-cancel-canvas-task]').forEach(btn => {
+            btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault(); e.stopPropagation();
+                cancelSmartCanvasTask(btn.dataset.cancelCanvasTask, btn.dataset.taskId);
             });
         });
         el.querySelectorAll('[data-copy-task-id]').forEach(btn => {
@@ -16467,6 +16609,7 @@ function renderInputThumbsRow(node){
     if(!inputThumbsRow) return;
     syncJimengModelPillForRefs();
     syncJimengVideoModelPillForRefs();
+    syncVideoInputModePillForRefs();
     const dedup = node ? visibleReferenceImagesFor(node) : [];
     const manualRefKeys = new Set(manualReferenceImagesFor(node).map(img => inputRefKey(img)));
     const addActive = mentionInsertMode === 'manual-ref';
@@ -19277,21 +19420,48 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
             outputSlot.pendingTasks = taskIds.map(taskId => ({taskId, kind:'image', providerId:taskResult.providerId, model:taskResult.model, prompt:taskResult.prompt || prompt || ''}));
             outputSlot.pending = Math.max(taskIds.length, Number(outputSlot.pending || 0) || taskIds.length);
             outputSlot.running = false;
+            delete outputSlot._lastTaskCancelled;
             render();
             scheduleSave();
             await saveCanvas();
             await resumeSmartPendingNode(outputSlot, {run:runLog, runLogStart});
-            if(outputSlot.jimengPending || smartRecoverableImageTask(outputSlot)){
+            if(outputSlot.jimengPending || smartRecoverableImageTask(outputSlot) || (outputSlot._lastTaskCancelled && !(outputSlot.images || []).length)){
                 outputSlot.queued = false;
                 return [];
             }
             result = {urls:(outputSlot.images || []).map(img => img?.url ? img : null).filter(Boolean), kind:'image'};
+        } else if(isApiLikeEngine(runSettings.engine) && runSettings.apiKind === 'video'){
+            const videoTask = await submitApiVideoTask(prompt, request.refs || [], runSettings);
+            const existing = cleanHistoryImages(outputSlot.images || []);
+            if(existing.length){
+                const history = ensureHistoryGroupForNode(outputSlot);
+                history.images = cleanHistoryImages([...existing, ...(history.images || [])]);
+                history.title = '历史分组';
+                history.outputKind = existing[0]?.kind || 'video';
+                history.scale = MEDIA_GROUP_DEFAULT_SCALE;
+                delete history.w;
+                delete history.h;
+                outputSlot.images = [];
+            }
+            outputSlot.pendingTasks = [{taskId:videoTask.taskId, kind:'video', providerId:videoTask.providerId, model:videoTask.model, prompt:videoTask.prompt || prompt || ''}];
+            outputSlot.pending = 1;
+            outputSlot.running = false;
+            delete outputSlot._lastTaskCancelled;
+            render();
+            scheduleSave();
+            await saveCanvas();
+            await resumeSmartPendingNode(outputSlot, {run:runLog, runLogStart});
+            if(outputSlot.jimengPending || smartRecoverableImageTask(outputSlot) || (outputSlot._lastTaskCancelled && !(outputSlot.images || []).length)){
+                outputSlot.queued = false;
+                return [];
+            }
+            result = {urls:(outputSlot.images || []).map(img => img?.url ? img : null).filter(Boolean), kind:'video'};
         } else {
             result = await generateUrlsForCurrentSettings(outputSlot, prompt, request.refs || [], runSettings);
         }
         if(!result.urls?.length) throw new Error(result.kind === 'video' ? tr('smart.errNoOutVideos') : tr('smart.errNoOutImages'));
         let additions;
-        if(isApiLikeEngine(runSettings.engine) && runSettings.apiKind !== 'video'){
+        if(isApiLikeEngine(runSettings.engine)){
             additions = (outputSlot.images || []).map(img => stripImageGenerationMeta({...img})).filter(img => img?.url);
             if(meta) attachRunMeta(outputSlot, meta);
         } else {
@@ -19653,6 +19823,8 @@ async function runGeneration(){
     const runLogStart = nowMs();
     const expectedCount = settings.engine === 'runninghub'
         ? 1
+        : (isApiLikeEngine(settings.engine) && settings.apiKind === 'video')
+        ? 1
         : settings.engine === 'comfy'
         ? (settings.comfyMode === 'text' || settings.comfyMode === 'enhance' || settings.comfyMode === 'edit' || settings.comfyMode === 'custom' ? 1 : 1)
         : Math.max(1, Math.min(8, Number(settings.count || 1)));
@@ -19706,11 +19878,27 @@ async function runGeneration(){
             return;
         }
         if(isApiLikeEngine(settings.engine) && settings.apiKind === 'video'){
-            const outVideos = await runApiVideoGeneration(prompt, refs);
-            if(!outVideos.length) throw new Error(tr('smart.errNoOutVideos'));
-            finalizePendingNode(pendingNode, outVideos, pendingMeta, 'video');
+            const videoTask = await submitApiVideoTask(prompt, refs);
+            pendingNode.pendingTasks = [{taskId:videoTask.taskId, kind:'video', providerId:videoTask.providerId, model:videoTask.model, prompt:videoTask.prompt || prompt || ''}];
+            pendingNode.pending = 1;
+            pendingNode.runStartedAt = nowMs();
+            pendingNode.runTimerHidden = false;
+            pendingNode.running = false;
+            delete pendingNode._lastTaskCancelled;
+            render();
+            scheduleSave();
+            await saveCanvas();
+            await resumeSmartPendingNode(pendingNode, {run:runLog, runLogStart});
+            if(pendingNode.jimengPending || smartRecoverableImageTask(pendingNode) || (pendingNode._lastTaskCancelled && !(pendingNode.images || []).length)){
+                if(sourceVisualState) restoreSourceVisualState(node, sourceVisualState);
+                clearPromptInput({preserveDraft:true});
+                settings = previousSettings;
+                scheduleSave();
+                return;
+            }
+            if(!(pendingNode.images || []).length) throw new Error(tr('smart.errNoOutVideos'));
             if(sourceVisualState) restoreSourceVisualState(node, sourceVisualState);
-            addSmartGenerationLog({run:runLog, outputs:outVideos, runMs:nowMs() - runLogStart});
+            addSmartGenerationLog({run:runLog, outputs:pendingNode.images || [], runMs:nowMs() - runLogStart});
             clearPromptInput({preserveDraft:true});
             settings = previousSettings;
             scheduleSave();
@@ -19732,11 +19920,12 @@ async function runGeneration(){
             pendingNode.runStartedAt = nowMs();
             pendingNode.runTimerHidden = false;
             pendingNode.running = false;
+            delete pendingNode._lastTaskCancelled;
             render();
             scheduleSave();
             await saveCanvas();
             await resumeSmartPendingNode(pendingNode, {run:runLog, runLogStart});
-            if(pendingNode.jimengPending || smartRecoverableImageTask(pendingNode)){
+            if(pendingNode.jimengPending || smartRecoverableImageTask(pendingNode) || (pendingNode._lastTaskCancelled && !(pendingNode.images || []).length)){
                 if(sourceVisualState) restoreSourceVisualState(node, sourceVisualState);
                 clearPromptInput({preserveDraft:true});
                 settings = previousSettings;
@@ -20023,7 +20212,7 @@ async function runRunningHubGeneration(prompt, refs, runSettings=settings){
     }
     throw new Error(tr('smart.rhTimeout'));
 }
-async function runApiVideoGeneration(prompt, refs, runSettings=settings){
+async function submitApiVideoTask(prompt, refs, runSettings=settings){
     if(!runSettings.videoModel) throw new Error(tr('smart.errNoVideoModel'));
     try {
         const uploadedRefs = applyUploadedUrlsToSmartRefs(refs, runSettings);
@@ -20058,11 +20247,18 @@ async function runApiVideoGeneration(prompt, refs, runSettings=settings){
         const refAudios = audioRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean).slice(0, maxAudios);
         if(mismatchedAsset) toast('部分认证素材属于其它平台，已回退为普通素材。切换到对应平台的视频接口才能用 asset:// 认证地址。');
         const durSpec = typeof videoModelDurationSpec === 'function' ? videoModelDurationSpec(runSettings.videoModel, runSettings.videoResolution) : { min:1, max:60 };
+        const rawDurStr = String(runSettings.videoDuration ?? '').trim().toLowerCase();
+        const resolvedDuration = (durSpec.allowAuto && rawDurStr === 'auto')
+            ? 'auto'
+            : Math.max(durSpec.min, Math.min(durSpec.max, Number(runSettings.videoDuration) || 5));
+        const rawInputMode = String(runSettings.videoInputMode || 'auto').trim().toLowerCase();
+        const videoInputMode = ['auto', 'edit', 'reference'].includes(rawInputMode) ? rawInputMode : 'auto';
         const payload = {
             prompt,
+            canvas_id: canvas?.id || canvasId || '',
             provider_id: runSettings.videoProvider || 'comfly',
             model: runSettings.videoModel || 'veo3-fast',
-            duration: Math.max(durSpec.min, Math.min(durSpec.max, Number(runSettings.videoDuration) || 5)),
+            duration: resolvedDuration,
             aspect_ratio: runSettings.videoAspect || '16:9',
             resolution: runSettings.videoResolution || '',
             images: refImages,
@@ -20074,18 +20270,25 @@ async function runApiVideoGeneration(prompt, refs, runSettings=settings){
             camerafixed: Boolean(caps.cameraFixed && runSettings.videoCameraFixed),
             generate_audio: Boolean(caps.generateAudio && runSettings.videoGenerateAudio),
             multimodal: Boolean(caps.multimodal && runSettings.videoMultimodal),
-            trusted_asset: Boolean(caps.trustedAsset && useAssetUris)
+            trusted_asset: Boolean(caps.trustedAsset && useAssetUris),
+            video_input_mode: videoInputMode
         };
-        const result = await fetch('/api/canvas-video', {
+        const task = await fetch('/api/canvas-video-tasks', {
             method:'POST',
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify(payload)
         }).then(async r => { if(!r.ok) throw new Error(await smartResponseErrorMessage(r, tr('smart.errRunFailed'))); return r.json(); });
-        if(result && result.jimeng_pending) throw new JimengPendingSignal({submitId:result.submit_id, kind:result.kind || 'video', queueInfo:result.queue_info, message:result.message});
-        return resultMediaUrls(result);
+        if(!task?.task_id) throw new Error(tr('smart.errRunFailed'));
+        return {taskId:task.task_id, providerId:payload.provider_id, model:payload.model, prompt:payload.prompt || ''};
     } finally {
         transientSmartCloudLinks = [];
     }
+}
+async function runApiVideoGeneration(prompt, refs, runSettings=settings){
+    const task = await submitApiVideoTask(prompt, refs, runSettings);
+    const result = await pollSmartCanvasTask(task.taskId);
+    if(result && result.jimeng_pending) throw new JimengPendingSignal({submitId:result.submit_id, kind:result.kind || 'video', queueInfo:result.queue_info, message:result.message});
+    return resultMediaUrls(result?.videos?.length ? result.videos : result);
 }
 async function runModelscopeGeneration(prompt, refs, runSettings=settings){
     refs = imageRefsOnly(refs);
@@ -20535,8 +20738,14 @@ class ImageTaskRecoverSignal extends Error {
         this.autoQuery = Boolean(data.autoQuery);
     }
 }
+class CanvasTaskCancelledSignal extends Error {
+    constructor(message){
+        super(message || '任务已取消');
+        this.canvasTaskCancelled = true;
+    }
+}
 function extractUpstreamTaskId(text){
-    const match = String(text || '').match(/(?:task_id|taskId|task id)\s*[=:：]\s*([A-Za-z0-9_.:-]+)/i);
+    const match = String(text || '').match(/(?:task_id|taskId|task id|taskUUID|task_uuid|job_id|jobId)\s*[=:：]\s*([A-Za-z0-9_.:-]+)/i);
     return match ? match[1] : '';
 }
 const activeJimengPolls = new Set();
@@ -20649,6 +20858,10 @@ async function queryJimengNow(nodeId){
     }
 }
 function providerIdForSmartTask(node, task){
+    const isVideo = task?.kind === 'video' || String(task?.taskId || '').startsWith('canvas_vid_');
+    if(isVideo){
+        return task?.providerId || node?.runSettings?.videoProvider || settings.videoProvider || 'soonstudio';
+    }
     return task?.providerId || node?.runSettings?.provider_id || settings.provider_id || 'comfly';
 }
 async function fetchImageTaskQuery(providerId, taskId, model='', prompt='', currentCanvasId=''){
@@ -20667,6 +20880,47 @@ async function fetchImageTaskQuery(providerId, taskId, model='', prompt='', curr
         return r.json();
     });
 }
+async function fetchVideoTaskQuery(providerId, taskId, model='', prompt='', currentCanvasId=''){
+    return fetch('/api/video-task-query', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+            provider_id:providerId || 'soonstudio',
+            task_id:taskId,
+            model:model || '',
+            prompt:prompt || '',
+            canvas_id:currentCanvasId || ''
+        })
+    }).then(async r => {
+        if(!r.ok) throw new Error(await r.text());
+        return r.json();
+    });
+}
+async function cancelSmartCanvasTask(nodeId, localTaskId){
+    const node = nodes.find(n => n.id === nodeId);
+    const tid = String(localTaskId || '').trim();
+    if(!node || !tid) return;
+    await fetch(`/api/canvas-tasks/${encodeURIComponent(tid)}/cancel`, {method:'POST'}).catch(() => null);
+    const wake = smartTaskWsWakeups.get(tid);
+    if(typeof wake === 'function'){
+        smartTaskWsWakeups.delete(tid);
+        wake({id:tid, status:'cancelled', stage:'cancelled', error:'任务已取消'});
+    }
+    node.pendingTasks = smartPendingTasks(node).filter(item => item.taskId !== tid);
+    node.pending = smartPendingTasks(node).length;
+    node._lastTaskCancelled = true;
+    if(!node.pending && smartPendingTasks(node).length === 0){
+        delete node.pendingTasks;
+        node.running = false;
+        if(!(node.images || []).length){
+            delete node.w;
+            delete node.h;
+        }
+    }
+    render();
+    scheduleSave();
+    toast('已取消任务');
+}
 async function querySmartImageTaskNow(nodeId, localTaskId){
     const node = nodes.find(n => n.id === nodeId);
     if(!node) return;
@@ -20677,22 +20931,28 @@ async function querySmartImageTaskNow(nodeId, localTaskId){
         toast('没有任务 ID，无法查询');
         return;
     }
+    const isVideo = task.kind === 'video' || String(task.taskId || '').startsWith('canvas_vid_');
     task.querying = true;
     task.recoverTaskId = recoverTaskId;
     render();
     try {
         const activeCanvasId = (typeof canvas !== 'undefined' && canvas?.id) ? canvas.id : (typeof canvasId !== 'undefined' ? canvasId : '');
-        const data = await fetchImageTaskQuery(
+        const queryFn = isVideo ? fetchVideoTaskQuery : fetchImageTaskQuery;
+        const modelName = task.model || (isVideo ? node?.runSettings?.videoModel : node?.runSettings?.model) || '';
+        const data = await queryFn(
             providerIdForSmartTask(node, task),
             recoverTaskId,
-            task.model || node?.runSettings?.model || '',
+            modelName,
             task.prompt || node?.runPrompt || '',
             activeCanvasId || ''
         );
         if(data.status === 'succeeded'){
             task.failed = false;
             task.querying = false;
-            finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(data.image_items?.length ? data.image_items : (data.images?.length ? data.images : data)), task.kind || 'image');
+            const mediaPayload = isVideo
+                ? (data.videos?.length ? data.videos : data)
+                : (data.image_items?.length ? data.image_items : (data.images?.length ? data.images : data));
+            finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(mediaPayload), isVideo ? 'video' : (task.kind || 'image'));
             render();
             scheduleSave();
             return;
@@ -20805,21 +21065,29 @@ function handleCanvasTaskUpdatedMessage(data={}){
 async function pollSmartCanvasTask(taskId){
     if(!taskId) throw new Error(tr('smart.errRunFailed'));
     if(activeSmartTaskPolls.has(taskId)) return activeSmartTaskPolls.get(taskId);
+    const isVideoTask = String(taskId || '').startsWith('canvas_vid_') || findSmartPendingTaskById(taskId)?.task?.kind === 'video';
+    const pollEndpoint = String(taskId || '').startsWith('canvas_vid_') ? '/api/canvas-video-tasks/' : '/api/canvas-image-tasks/';
+    const maxConsecutive = isVideoTask ? 20 : 5;
     const resolveTaskPayload = task => {
         if(!task) return undefined;
         if(task.status === 'succeeded') return task.result || {};
+        if(task.status === 'cancelled') throw new CanvasTaskCancelledSignal(task.error || '任务已取消');
         if(task.status === 'jimeng_pending') throw new JimengPendingSignal({submitId:task.submit_id, kind:task.kind, queueInfo:task.queue_info, message:task.message});
         if(task.status === 'failed'){
             const bound = findSmartPendingTaskById(taskId)?.task;
+            const taskKind = (isVideoTask || task?.type === 'canvas-video') ? 'video' : 'image';
             const recoverTaskId = task.upstream_task_id || bound?.recoverTaskId || extractUpstreamTaskId(task.error || '');
-            if(recoverTaskId) throw new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id || bound?.providerId || '', kind:'image', message:task.error || tr('smart.errRunFailed')});
+            const canRecover = Boolean(recoverTaskId) && (taskKind !== 'video' || task.recoverable !== false);
+            if(canRecover){
+                throw new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id || bound?.providerId || '', kind:taskKind, message:task.error || tr('smart.errRunFailed')});
+            }
             throw new Error(task.error || tr('smart.errRunFailed'));
         }
         return undefined;
     };
     const promise = (async () => {
         let consecutiveErrors = 0;
-        for(let i = 0; i < 1500; i++){
+        for(let i = 0; i < 2400; i++){
             const cachedWs = smartTaskWsSnapshots.get(taskId);
             if(cachedWs){
                 smartTaskWsSnapshots.delete(taskId);
@@ -20850,7 +21118,7 @@ async function pollSmartCanvasTask(taskId){
             let task = null;
             let fetchErr = null;
             try {
-                const r = await fetch(`/api/canvas-image-tasks/${encodeURIComponent(taskId)}`);
+                const r = await fetch(`${pollEndpoint}${encodeURIComponent(taskId)}`);
                 resStatus = r.status;
                 if(!r.ok){
                     const errText = await r.text().catch(() => '');
@@ -20863,13 +21131,14 @@ async function pollSmartCanvasTask(taskId){
             }
             if(fetchErr){
                 const bound = findSmartPendingTaskById(taskId)?.task;
+                const taskKind = isVideoTask ? 'video' : (bound?.kind || 'image');
                 if(resStatus === 404){
                     if(bound?.recoverTaskId){
                         throw new ImageTaskRecoverSignal({
                             taskId,
                             recoverTaskId: bound.recoverTaskId,
                             providerId: bound.providerId || '',
-                            kind: bound.kind || 'image',
+                            kind: taskKind,
                             autoQuery: true,
                             message: '服务已重启或任务快照过期，已保留上游任务 ID，可查询结果'
                         });
@@ -20877,7 +21146,7 @@ async function pollSmartCanvasTask(taskId){
                     throw fetchErr;
                 }
                 consecutiveErrors += 1;
-                if(consecutiveErrors <= 5){
+                if(consecutiveErrors <= maxConsecutive){
                     await new Promise(resolve => setTimeout(resolve, 1500));
                     continue;
                 }
@@ -20886,7 +21155,7 @@ async function pollSmartCanvasTask(taskId){
                         taskId,
                         recoverTaskId: bound.recoverTaskId,
                         providerId: bound.providerId || '',
-                        kind: bound.kind || 'image',
+                        kind: taskKind,
                         message: fetchErr.message || '连接中断，已保留上游任务 ID，可手动查询结果'
                     });
                 }
@@ -20963,10 +21232,29 @@ async function resumeSmartPendingNode(node, logContext={}){
         if(task.failed && task.recoverTaskId) return;
         try {
             const result = await pollSmartCanvasTask(task.taskId);
-            finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(result?.image_items?.length ? result.image_items : (result?.images?.length ? result.images : result)), task.kind || 'image');
+            const mediaItems = result?.videos?.length
+                ? result.videos
+                : (result?.image_items?.length ? result.image_items : (result?.images?.length ? result.images : result));
+            finalizeSmartPendingTask(node, task.taskId, resultMediaUrls(mediaItems), task.kind || 'image');
             render();
             scheduleSave();
         } catch(e) {
+            if(e && e.canvasTaskCancelled){
+                node.pendingTasks = smartPendingTasks(node).filter(item => item.taskId !== task.taskId);
+                node.pending = Math.max(0, Number(node.pending || 0) - 1);
+                node._lastTaskCancelled = true;
+                if(!node.pending && smartPendingTasks(node).length === 0){
+                    delete node.pendingTasks;
+                    node.running = false;
+                    if(!(node.images || []).length){
+                        delete node.w;
+                        delete node.h;
+                    }
+                }
+                render();
+                scheduleSave();
+                return;
+            }
             if(e && e.jimengPending && e.submitId){
                 node.pendingTasks = smartPendingTasks(node).filter(item => item.taskId !== task.taskId);
                 setNodeJimengPending(node, e);
@@ -20978,6 +21266,7 @@ async function resumeSmartPendingNode(node, logContext={}){
                 task.failed = true;
                 task.querying = false;
                 task.recoverTaskId = e.recoverTaskId;
+                if(e.kind) task.kind = e.kind;
                 task.providerId = e.providerId || task.providerId || providerIdForSmartTask(node, task);
                 task.error = e.message || tr('smart.errRunFailed');
                 node.running = false;

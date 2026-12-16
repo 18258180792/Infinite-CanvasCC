@@ -217,6 +217,27 @@ const RECOMMENDED_APIS = [
         model_groups:{'Dola-Seedream-5.0-Flash':'sd-global'}
     },
     {
+        id:'soonstudio-runware',
+        name:'SoonStudio Runware',
+        category:'allround',
+        base_url:'https://api.soonstudio.ai/runware',
+        protocol:'openai',
+        image_request_mode:'openai',
+        register_url:'https://soonstudio.ai/model/runware/runware',
+        tagKeys:['api.tagImageModels','api.tagVideoModels'],
+        icons:['IMG','VID'],
+        summaryKey:'api.recommendSoonstudioRunwareSummary',
+        advantages:['官方 Runware AIR 模型原生协议', '支持 runware:400@1 生图与 Kling 4.0 / HappyWan 视频', '可配置独立 Runware 专用 Key'],
+        image_models:['runware:400@1'],
+        chat_models:[],
+        video_models:['klingai:kling-video@4.0', 'klingai:kling-video@4.0-flash', 'alibaba:happywan@0'],
+        model_names:{
+            'klingai:kling-video@4.0':'Kling 4.0',
+            'klingai:kling-video@4.0-flash':'Kling 4.0 Flash',
+            'alibaba:happywan@0':'HappyWan'
+        }
+    },
+    {
         id:'lingjing',
         name:'灵境API',
         category:'value',
@@ -2277,16 +2298,24 @@ function renderRecommendApi(){
     refreshIcons();
 }
 function recommendedProviderForApi(api){
-    let item = api.id === 'soonstudio' ? providers.find(isSoonStudioProvider) : null;
+    let item = null;
+    if(api.id === 'soonstudio'){
+        item = providers.find(p => isSoonStudioProvider(p) && !isSoonStudioRunwareProvider(p));
+    } else if(api.id === 'soonstudio-runware'){
+        item = providers.find(p => String(p.id || '').toLowerCase() === 'soonstudio-runware' || isSoonStudioRunwareProvider(p));
+    }
     item = item || providers.find(provider =>
         (api.id && String(provider.id || '').toLowerCase() === String(api.id).toLowerCase())
         || String(provider.name || '').toLowerCase() === api.name.toLowerCase()
     );
     if(item){
-        item.base_url = api.id === 'soonstudio' && isSoonStudioProvider(item) ? item.base_url : (api.base_url || item.base_url || '');
+        item.base_url = api.id === 'soonstudio' && isSoonStudioProvider(item) && !isSoonStudioRunwareProvider(item)
+            ? item.base_url
+            : (api.base_url || item.base_url || '');
         item.protocol = api.protocol || item.protocol || 'openai';
         item.image_request_mode = normalizeImageRequestMode(api.image_request_mode || item.image_request_mode);
         item.model_groups = {...(api.model_groups || {}), ...(item.model_groups || {})};
+        item.model_names = {...(api.model_names || {}), ...(item.model_names || {})};
         item.image_edit_route = normalizeImageEditRoute(api.image_edit_route || item.image_edit_route);
         if(Array.isArray(api.video_models)) item.video_models = [...api.video_models];
         if(api.empty_models_on_save){
@@ -2316,6 +2345,7 @@ function recommendedProviderForApi(api){
         chat_models:api.empty_models_on_save ? [] : (Array.isArray(api.chat_models) ? [...api.chat_models] : []),
         video_models:api.empty_models_on_save ? [] : (Array.isArray(api.video_models) ? [...api.video_models] : []),
         model_protocols:api.empty_models_on_save ? {} : ((api.model_protocols && typeof api.model_protocols === 'object') ? {...api.model_protocols} : {}),
+        model_names:api.empty_models_on_save ? {} : ((api.model_names && typeof api.model_names === 'object') ? {...api.model_names} : {}),
         model_groups:{...(api.model_groups || {})},
         has_key:false,
         key_preview:''
@@ -2328,7 +2358,9 @@ async function saveRecommendedApi(index){
     if(!api) return;
     const input = recommendPanel?.querySelector(`[data-recommend-key="${index}"]`);
     const key = input?.value.trim() || '';
-    if(!key && !(api.id === 'soonstudio' && providers.some(item => isSoonStudioProvider(item) && item.has_key))){ alert(tr('api.enterApiKey')); return; }
+    const canReuseSoonStudioKey = api.id === 'soonstudio' && providers.some(item => isSoonStudioProvider(item) && !isSoonStudioRunwareProvider(item) && item.has_key);
+    const canReuseRunwareKey = api.id === 'soonstudio-runware' && providers.some(item => (String(item.id || '').toLowerCase() === 'soonstudio-runware' || isSoonStudioRunwareProvider(item)) && item.has_key);
+    if(!key && !canReuseSoonStudioKey && !canReuseRunwareKey){ alert(tr('api.enterApiKey')); return; }
     const item = recommendedProviderForApi(api);
     selectedId = item.id;
     recommendInlineOpen = false;
@@ -3118,11 +3150,16 @@ async function testConnection(){
             const runninghubNote = isRunningHubNow
                 ? ` · RunningHub OpenAPI${runninghubModelSourceNote(data)}`
                 : imageModeNote;
-            showVerifyResult(`<span style="color:#15803d;font-size:11px;font-weight:800">✓ 地址验证通过 · 找到 ${data.model_count} 个模型${runninghubNote}</span>${volcengineNote}${jimengNote}${codexNote}${geminiCliNote}`);
+            const runwareNote = typeof data.runware_ok === 'boolean'
+                ? (data.runware_ok
+                    ? `<div style="margin-top:6px;color:#15803d;font-size:11px;font-weight:700">✓ ${escapeHtml(data.runware_message || 'Runware 分组已开通，可使用 runware/* 模型')}</div>`
+                    : `<div style="margin-top:6px;color:#b45309;font-size:11px;font-weight:700">⚠ Runware 分组未开通：${escapeHtml(data.runware_message || '请前往 SoonStudio「管理 API Key」开启 runware 分组并授权 runware/*')}</div>`)
+                : '';
+            showVerifyResult(`<span style="color:#15803d;font-size:11px;font-weight:800">✓ 地址验证通过 · 找到 ${data.model_count} 个模型${runninghubNote}</span>${runwareNote}${volcengineNote}${jimengNote}${codexNote}${geminiCliNote}`);
         } else {
             showVerifyResult(`
                 <div style="font-size:11px;font-weight:800;color:#b45309">⚠ 地址验证未通过 (HTTP ${data.status})</div>
-                <div style="font-size:11px;color:var(--muted);font-weight:600;margin-top:3px">${escapeHtml((data.message || '').slice(0,200))}</div>`);
+                <div style="font-size:11px;color:var(--muted);font-weight:600;margin-top:3px">${escapeHtml((data.message || '').slice(0,300))}</div>`);
         }
     } catch(e){
         showVerifyResult(`<div style="font-size:11px;font-weight:800;color:#b45309">⚠ ${escapeHtml(e.message || String(e))}</div>`);
@@ -3494,6 +3531,13 @@ function modelProtocolSelectHtml(kind, index, model, item){
 function isSoonStudioProvider(item){
     try {
         return ['api.soonstudio.ai', 'api-cn.soonstudio.ai', 'api-hk.soonstudio.ai', 'api-us.soonstudio.ai'].includes(new URL(String(item?.base_url || '')).hostname.toLowerCase());
+    } catch(e) { return false; }
+}
+function isSoonStudioRunwareProvider(item){
+    if(!isSoonStudioProvider(item)) return false;
+    try {
+        const segs = new URL(String(item?.base_url || '')).pathname.toLowerCase().split('/').filter(Boolean);
+        return segs.includes('runware');
     } catch(e) { return false; }
 }
 function syncSoonStudioEndpointRow(){
