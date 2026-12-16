@@ -1,14 +1,14 @@
 {
-  "version": "2026.12.16.2",
-  "updated_at": "2026-12-16T16:10:00+08:00",
+  "version": "2026.12.16.3",
+  "updated_at": "2026-12-16T22:55:00+08:00",
   "items": [
     {
-      "type": "feat",
-      "text": "单图/单媒体卡片右上角新增「删除当前图片」悬浮图标按钮（位于替换与历史版本旁），一键清空当前图片并保留节点本身、上游连线、提示词与生成参数（同时记入历史版本并支持撤销），方便复制保留旧图后直接原地重新生成对比。"
+      "type": "fix",
+      "text": "对齐 SoonStudio Runware 视频模型（Kling 4.0 / Kling 4.0 Flash / Kling 3.x / HappyWan）参数与尺寸表：Kling 4.0 纯文生视频及显式比例参考不再错误发送 resolution，Kling 3.x 与其它不支持模型不再发送 resolution / settings.audio，并为未知 Runware 模型补充 unsupported resolution 自动去参一次重提机制。"
     },
     {
       "type": "fix",
-      "text": "新增画布节点删除墓碑（deleted_node_ids）同步与服务端持久化机制，彻底修复多标签页同时打开同一画布或保存触发 409 Conflict 合并时已删除卡片反复复活的问题（同时完整兼容撤销 Ctrl+Z 恢复）。"
+      "text": "修复无限画布失败分支生成卡清理后未写删除墓碑导致合并复活、继续空转计时的问题，以及多进程/跨重启查询画布任务时非终态 SQLite 记录被永久缓存在内存中不刷新的问题。"
     }
   ]
 }

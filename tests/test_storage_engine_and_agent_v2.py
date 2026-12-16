@@ -191,6 +191,18 @@ class StorageEngineAndAgentV2Tests(unittest.IsolatedAsyncioTestCase):
         fetched = await main.get_canvas_image_task(task_id)
         self.assertEqual(fetched["upstream_task_id"], "upstream-xyz-999")
         self.assertEqual(fetched["provider_id"], "soonstudio")
+        self.assertEqual(fetched["status"], "running")
+        # Non-terminal DB snapshot from another process must not be frozen in CANVAS_TASKS
+        self.assertNotIn(task_id, main.CANVAS_TASKS)
+
+        storage_db.upsert_task(
+            main._studio_db_path(),
+            {**entry, "status": "failed", "error": "generate failed", "updated_at": main.time.time() + 10},
+        )
+        refetched = await main.get_canvas_image_task(task_id)
+        self.assertEqual(refetched["status"], "failed")
+        self.assertEqual(refetched["error"], "generate failed")
+        self.assertEqual(main.CANVAS_TASKS[task_id]["status"], "failed")
 
         # Also verify restore_canvas_tasks_from_db transitions stale running task safely
         entry_recent = dict(entry, id="canvas_img_recent", updated_at=main.time.time())

@@ -283,3 +283,31 @@ test('mergeSmartNodeLists enforces deletion tombstones and prevents multi-tab or
     const ids = [...merged.map(n => n.id)];
     assert.deepEqual(ids, ['n-keep', 'n-busy', 'n-new']);
 });
+
+test('failed temporary branch node recorded with recordDeletedNodeIds is not resurrected with stale pendingTasks', () => {
+    const canvas = { id: 'c1', nodes: [], connections: [], deleted_node_ids: {} };
+    const {context} = smartHarness({
+        canvas,
+        cleanHistoryImages: imgs => imgs || [],
+    });
+    for(const decl of ['function pruneDeletedNodeIdsMap(', 'function recordDeletedNodeIds(']){
+        vm.runInContext(extractDecl(smartSrc, decl), context);
+    }
+
+    const branchNode = { id: 'n-fail-branch', type: 'smart-image', pending: 1, pendingTasks: [{ taskId: 'canvas_vid_dead', kind: 'video' }], images: [] };
+    context.recordDeletedNodeIds([branchNode.id]);
+
+    const staleRemoteBranch = { ...branchNode };
+    const sourceNode = { id: 'n-src', type: 'smart-image', images: [{ url: '/assets/src.png' }] };
+    const merged = context.mergeSmartNodeLists(
+        [sourceNode],
+        [sourceNode, staleRemoteBranch],
+        {
+            localDeleted: vm.runInContext('pruneDeletedNodeIdsMap(localDeletedNodeIds)', context),
+            remoteDeleted: context.pruneDeletedNodeIdsMap(canvas.deleted_node_ids),
+        }
+    );
+    const ids = [...merged.map(n => n.id)];
+    assert.deepEqual(ids, ['n-src']);
+    assert.ok(canvas.deleted_node_ids['n-fail-branch'] > 0);
+});

@@ -20529,14 +20529,20 @@ async def create_canvas_image_task(payload: OnlineImageRequest, request: Request
 
 @app.get("/api/canvas-image-tasks/{task_id}")
 async def get_canvas_image_task(task_id: str):
+    terminal_statuses = {"succeeded", "failed", "cancelled", "jimeng_pending"}
     with CANVAS_TASK_LOCK:
         task = dict(CANVAS_TASKS.get(task_id) or {})
-    if not task and _using_default_canvas_tasks():
+        has_live_handle = task_id in _CANVAS_TASK_HANDLES
+    cur_status = str(task.get("status") or "").strip().lower()
+    if _using_default_canvas_tasks() and (not task or (not has_live_handle and cur_status not in terminal_statuses)):
         db_task = await asyncio.to_thread(storage_db.get_task, _studio_db_path(), task_id)
         if db_task:
-            with CANVAS_TASK_LOCK:
-                CANVAS_TASKS[task_id] = db_task
-            task = dict(db_task)
+            db_status = str(db_task.get("status") or "").strip().lower()
+            if not task or float(db_task.get("updated_at") or 0) >= float(task.get("updated_at") or 0):
+                task = dict(db_task)
+            if db_status in terminal_statuses:
+                with CANVAS_TASK_LOCK:
+                    CANVAS_TASKS[task_id] = dict(db_task)
     if not task:
         raise HTTPException(status_code=404, detail="画布任务不存在，可能服务已重启或任务已过期")
     return task
@@ -22158,6 +22164,21 @@ def _is_seedance_video_edit_duration_error(err_text: Any) -> bool:
         low = str(err_text or "").lower()
     return "duration" in low and ("must be -1" in low or ("video editing" in low and "-1" in low))
 
+def _is_runware_unsupported_resolution_error(err_text: Any) -> bool:
+    if isinstance(err_text, (dict, list)):
+        low = json.dumps(err_text, ensure_ascii=False).lower()
+    else:
+        low = str(err_text or "").lower()
+    if "resolution" not in low:
+        return False
+    return (
+        "unsupported use of 'resolution'" in low
+        or "not supported for the selected model" in low
+        or "parameter 'resolution' is not supported" in low
+        or "unsupportedparameter" in low
+        or ("requires" in low and "inputs" in low)
+    )
+
 def is_soonstudio_runware_base_url(base_url: str) -> bool:
     if not is_soonstudio_provider({"base_url": base_url}):
         return False
@@ -22245,6 +22266,67 @@ RUNWARE_HAPPYWAN_DIMENSIONS = {
         "4:3": (1664, 1248),
         "3:4": (1248, 1664),
         "21:9": (2206, 946),
+    },
+}
+
+RUNWARE_KLING40_DIMENSIONS = {
+    "720p": {
+        "16:9": (1280, 720),
+        "1:1": (940, 940),
+        "9:16": (720, 1280),
+        "21:9": (1460, 624),
+        "4:3": (1280, 720),
+        "3:4": (720, 1280),
+        "9:21": (720, 1280),
+    },
+    "1080p": {
+        "16:9": (1920, 1080),
+        "1:1": (1440, 1440),
+        "9:16": (1080, 1920),
+        "21:9": (2200, 940),
+        "4:3": (1920, 1080),
+        "3:4": (1080, 1920),
+        "9:21": (1080, 1920),
+    },
+    "4k": {
+        "16:9": (3840, 2160),
+        "1:1": (2880, 2880),
+        "9:16": (2160, 3840),
+        "21:9": (4396, 1884),
+        "4:3": (3840, 2160),
+        "3:4": (2160, 3840),
+        "9:21": (2160, 3840),
+    },
+}
+
+RUNWARE_KLING40_FLASH_DIMENSIONS = {
+    "16:9": (1280, 720),
+    "1:1": (960, 960),
+    "9:16": (720, 1280),
+    "21:9": (1464, 628),
+    "4:3": (1280, 720),
+    "3:4": (720, 1280),
+    "9:21": (720, 1280),
+}
+
+RUNWARE_KLING3_DIMENSIONS = {
+    "720p": {
+        "16:9": (1280, 720),
+        "1:1": (960, 960),
+        "9:16": (720, 1280),
+        "4:3": (1280, 720),
+        "3:4": (720, 1280),
+        "21:9": (1280, 720),
+        "9:21": (720, 1280),
+    },
+    "1080p": {
+        "16:9": (1920, 1080),
+        "1:1": (1440, 1440),
+        "9:16": (1080, 1920),
+        "4:3": (1920, 1080),
+        "3:4": (1080, 1920),
+        "21:9": (1920, 1080),
+        "9:21": (1080, 1920),
     },
 }
 
@@ -22802,7 +22884,7 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
         task["positivePrompt"] = prompt_text
     if inputs:
         task["inputs"] = inputs
-    if not is_kling45 and not is_kling40 and not is_kling40_flash and payload.generate_audio:
+    if is_happywan and payload.generate_audio:
         task["settings"] = {"audio": True}
 
     ar = str(payload.aspect_ratio or "").strip()
@@ -22814,22 +22896,56 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
             tier_dims = RUNWARE_KLING45_DIMENSIONS.get(res_tier, {})
             task["width"], task["height"] = tier_dims.get(ar) or tier_dims["16:9"]
     elif is_kling40_flash:
-        dims = None if ar_lower in {"", "keep_ratio", "adaptive"} else RUNWARE_GENERIC_VIDEO_DIMENSIONS.get("720p", {}).get(ar)
-        if not inputs and dims:
-            task["width"], task["height"] = dims
+        if not inputs:
+            task["width"], task["height"] = RUNWARE_KLING40_FLASH_DIMENSIONS.get(ar) or RUNWARE_KLING40_FLASH_DIMENSIONS["16:9"]
+        elif "frameImages" not in inputs and "video" not in inputs and ar_lower not in {"", "keep_ratio", "adaptive"}:
+            dims = RUNWARE_KLING40_FLASH_DIMENSIONS.get(ar)
+            if dims:
+                task["width"], task["height"] = dims
+    elif is_kling40:
+        tier_dims = RUNWARE_KLING40_DIMENSIONS.get(res_tier) or RUNWARE_KLING40_DIMENSIONS["1080p"]
+        if not inputs:
+            task["width"], task["height"] = tier_dims.get(ar) or tier_dims["16:9"]
+        elif "frameImages" not in inputs and "video" not in inputs and ar_lower not in {"", "keep_ratio", "adaptive"} and tier_dims.get(ar):
+            task["width"], task["height"] = tier_dims[ar]
+        else:
+            task["resolution"] = res_tier
     elif is_happywan:
         dims = RUNWARE_HAPPYWAN_DIMENSIONS.get(res_tier, {}).get(ar)
         if not inputs and dims:
             task["width"], task["height"] = dims
         else:
             task["resolution"] = res_tier
+    elif is_kling3:
+        if not inputs:
+            tier_dims = RUNWARE_KLING3_DIMENSIONS.get("1080p" if res_tier == "1080p" else "720p")
+            task["width"], task["height"] = tier_dims.get(ar) or tier_dims["16:9"]
     else:
-        dims = None if ar_lower in {"", "keep_ratio", "adaptive"} else RUNWARE_GENERIC_VIDEO_DIMENSIONS.get(res_tier, {}).get(ar)
-        if not inputs and dims:
-            task["width"], task["height"] = dims
-        else:
-            task["resolution"] = res_tier
+        if not inputs:
+            tier_dims = RUNWARE_GENERIC_VIDEO_DIMENSIONS.get(res_tier) or RUNWARE_GENERIC_VIDEO_DIMENSIONS["720p"]
+            dims = None if ar_lower in {"", "keep_ratio", "adaptive"} else tier_dims.get(ar)
+            task["width"], task["height"] = dims or tier_dims["16:9"]
     return task
+
+def _retry_runware_task_without_resolution(
+    task_body: dict,
+    payload: CanvasVideoRequest,
+    requested_model: str,
+    new_task_uuid: str,
+) -> dict:
+    updated = dict(task_body)
+    prev_res = str(updated.pop("resolution", "") or "").strip().lower() or "720p"
+    updated["taskUUID"] = new_task_uuid
+    if not updated.get("inputs") and "width" not in updated:
+        ar = str(getattr(payload, "aspect_ratio", "") or "").strip()
+        lower = str(requested_model or "").strip().lower()
+        if lower.startswith("klingai:kling-video@4.0") and not lower.startswith("klingai:kling-video@4.0-flash"):
+            tier_dims = RUNWARE_KLING40_DIMENSIONS.get(prev_res) or RUNWARE_KLING40_DIMENSIONS["1080p"]
+            updated["width"], updated["height"] = tier_dims.get(ar) or tier_dims["16:9"]
+        else:
+            tier_dims = RUNWARE_GENERIC_VIDEO_DIMENSIONS.get(prev_res) or RUNWARE_GENERIC_VIDEO_DIMENSIONS["720p"]
+            updated["width"], updated["height"] = tier_dims.get(ar) or tier_dims["16:9"]
+    return updated
 
 async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
     origin = soonstudio_origin(provider)
@@ -22852,22 +22968,37 @@ async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provide
     timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
     LOG.info("soonstudio_runware_video_submit model=%s task_uuid=%s", requested_model, task_uuid)
     async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
-        resp = await post_with_safe_proxy_fallback(
-            client,
-            submit_url,
-            provider=provider,
-            timeout=timeout,
-            follow_redirects=True,
-            headers=headers,
-            json=[task_body],
-        )
-        if resp.status_code >= 400:
-            LOG.warning("soonstudio_runware_video_http_error model=%s status=%s body=%s", requested_model, resp.status_code, resp.text[:400])
-        resp.raise_for_status()
-        raw = resp.json()
-        err_msg = _runware_error_message(raw)
-        if err_msg:
-            raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频提交失败：{err_msg}")
+        raw = {}
+        for submit_attempt in range(2):
+            resp = await post_with_safe_proxy_fallback(
+                client,
+                submit_url,
+                provider=provider,
+                timeout=timeout,
+                follow_redirects=True,
+                headers=headers,
+                json=[task_body],
+            )
+            if resp.status_code >= 400:
+                LOG.warning("soonstudio_runware_video_http_error model=%s status=%s body=%s", requested_model, resp.status_code, resp.text[:400])
+                if submit_attempt == 0 and "resolution" in task_body and _is_runware_unsupported_resolution_error(resp.text):
+                    prev_uuid = task_uuid
+                    task_uuid = str(uuid.uuid4())
+                    LOG.warning("soonstudio_runware_retry_without_resolution model=%s prev_task_uuid=%s new_task_uuid=%s", requested_model, prev_uuid, task_uuid)
+                    task_body = _retry_runware_task_without_resolution(task_body, payload, requested_model, task_uuid)
+                    continue
+                resp.raise_for_status()
+            raw = resp.json()
+            err_msg = _runware_error_message(raw)
+            if err_msg:
+                if submit_attempt == 0 and "resolution" in task_body and _is_runware_unsupported_resolution_error(err_msg):
+                    prev_uuid = task_uuid
+                    task_uuid = str(uuid.uuid4())
+                    LOG.warning("soonstudio_runware_retry_without_resolution model=%s prev_task_uuid=%s new_task_uuid=%s", requested_model, prev_uuid, task_uuid)
+                    task_body = _retry_runware_task_without_resolution(task_body, payload, requested_model, task_uuid)
+                    continue
+                raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频提交失败：{err_msg}")
+            break
         urls = _extract_soonstudio_video_urls(raw, origin)
         LOG.info("soonstudio_runware_video_accepted model=%s task_uuid=%s immediate_urls=%s", requested_model, task_uuid, len(urls))
         status_url = ""

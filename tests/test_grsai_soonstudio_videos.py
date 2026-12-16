@@ -660,7 +660,7 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("x-studio-channel-group", cdn_dl[2])
 
     async def test_soonstudio_runware_generic_video_models_and_constraints(self):
-        # Kling 4.0: 3..30s, 720p/1080p standard 16-multiple dimensions (1440x1080, not HappyWan 1664x1248), multimodal & audio
+        # Kling 4.0: 3..30s, official 720p/1080p/4K pairs (only 16:9, 1:1, 9:16, 21:9 exist on Runware; 4:3->16:9, 3:4->9:16)
         t_k4_t2v = await main.build_soonstudio_runware_video_task(
             main.CanvasVideoRequest(
                 prompt="product orbit",
@@ -675,28 +675,138 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             "uuid-k4-t2v",
         )
         self.assertEqual(t_k4_t2v["duration"], 30)
-        self.assertEqual((t_k4_t2v["width"], t_k4_t2v["height"]), (1440, 1080))
+        self.assertEqual((t_k4_t2v["width"], t_k4_t2v["height"]), (1920, 1080))
         self.assertNotIn("resolution", t_k4_t2v)
         self.assertNotIn("settings", t_k4_t2v)
 
-        # Kling 4.0 keep_ratio / adaptive falls back to resolution without width/height
-        t_k4_keep = await main.build_soonstudio_runware_video_task(
+        # Kling 4.0 official dimension pairs across 720p/1080p (720p 1:1 -> 940x940, 21:9 -> 1460x624 / 2200x940)
+        t_k4_720_sq = await main.build_soonstudio_runware_video_task(
             main.CanvasVideoRequest(
-                prompt="adaptive frame",
+                prompt="square t2v",
                 provider_id="soonstudio",
                 model="klingai:kling-video@4.0",
-                resolution="",
-                aspect_ratio="keep_ratio",
-                duration=2,
+                resolution="720p",
+                aspect_ratio="1:1",
+                duration=5,
             ),
             "klingai:kling-video@4.0",
-            "uuid-k4-keep",
+            "uuid-k4-720-sq",
         )
-        self.assertEqual(t_k4_keep["duration"], 3)
-        self.assertEqual(t_k4_keep["resolution"], "1080p")
-        self.assertNotIn("width", t_k4_keep)
+        self.assertEqual((t_k4_720_sq["width"], t_k4_720_sq["height"]), (940, 940))
+        self.assertNotIn("resolution", t_k4_720_sq)
 
-        # Kling 4.0 Flash: locked to 720p and max 20s, standard 960x720 for 4:3 (NOT HappyWan 1112x834)
+        t_k4_720_wide = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="ultrawide t2v",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0",
+                resolution="720p",
+                aspect_ratio="21:9",
+                duration=5,
+            ),
+            "klingai:kling-video@4.0",
+            "uuid-k4-720-wide",
+        )
+        self.assertEqual((t_k4_720_wide["width"], t_k4_720_wide["height"]), (1460, 624))
+
+        t_k4_1080_wide = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="ultrawide 1080p t2v",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0",
+                resolution="1080p",
+                aspect_ratio="21:9",
+                duration=5,
+            ),
+            "klingai:kling-video@4.0",
+            "uuid-k4-1080-wide",
+        )
+        self.assertEqual((t_k4_1080_wide["width"], t_k4_1080_wide["height"]), (2200, 940))
+
+        # Kling 4.0 T2V with keep_ratio / adaptive / "" MUST use width/height (default 1080p 16:9), NEVER resolution without inputs
+        for ar_val in ("keep_ratio", "adaptive", ""):
+            t_k4_keep = await main.build_soonstudio_runware_video_task(
+                main.CanvasVideoRequest(
+                    prompt="adaptive frame",
+                    provider_id="soonstudio",
+                    model="klingai:kling-video@4.0",
+                    resolution="",
+                    aspect_ratio=ar_val,
+                    duration=2,
+                ),
+                "klingai:kling-video@4.0",
+                f"uuid-k4-{ar_val or 'empty'}",
+            )
+            self.assertEqual(t_k4_keep["duration"], 3)
+            self.assertEqual((t_k4_keep["width"], t_k4_keep["height"]), (1920, 1080))
+            self.assertNotIn("resolution", t_k4_keep)
+
+        # Kling 4.0 frameImages & inputs.video use resolution (no width/height); referenceImages/referenceVideos use width/height for explicit aspect ratio and resolution for keep_ratio
+        t_k4_frame = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="frame animation",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0",
+                resolution="720p",
+                aspect_ratio="9:16",
+                images=[{"url": "https://cdn.example.test/start.png", "role": "first_frame"}],
+            ),
+            "klingai:kling-video@4.0",
+            "uuid-k4-frame",
+        )
+        self.assertEqual(t_k4_frame["resolution"], "720p")
+        self.assertNotIn("width", t_k4_frame)
+        self.assertIn("frameImages", t_k4_frame["inputs"])
+
+        t_k4_refimg_explicit = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="multi image ref",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0",
+                resolution="1080p",
+                aspect_ratio="9:16",
+                multimodal=True,
+                images=[{"url": "https://cdn.example.test/ref1.png"}],
+            ),
+            "klingai:kling-video@4.0",
+            "uuid-k4-ref-explicit",
+        )
+        self.assertEqual((t_k4_refimg_explicit["width"], t_k4_refimg_explicit["height"]), (1080, 1920))
+        self.assertNotIn("resolution", t_k4_refimg_explicit)
+        self.assertIn("referenceImages", t_k4_refimg_explicit["inputs"])
+
+        t_k4_refvid_explicit = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="Follow <<<video_1>>> camera",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0",
+                resolution="720p",
+                aspect_ratio="9:16",
+                videos=["https://cdn.example.test/ref.mp4"],
+            ),
+            "klingai:kling-video@4.0",
+            "uuid-k4-refvid-explicit",
+        )
+        self.assertEqual((t_k4_refvid_explicit["width"], t_k4_refvid_explicit["height"]), (720, 1280))
+        self.assertNotIn("resolution", t_k4_refvid_explicit)
+        self.assertIn("referenceVideos", t_k4_refvid_explicit["inputs"])
+
+        t_k4_refvid_keep = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="Follow <<<video_1>>> camera",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0",
+                resolution="720p",
+                aspect_ratio="keep_ratio",
+                videos=["https://cdn.example.test/ref.mp4"],
+            ),
+            "klingai:kling-video@4.0",
+            "uuid-k4-refvid-keep",
+        )
+        self.assertEqual(t_k4_refvid_keep["resolution"], "720p")
+        self.assertNotIn("width", t_k4_refvid_keep)
+
+        # Kling 4.0 Flash: locked to 720p and max 20s, 4:3 maps to 1280x720, keep_ratio T2V still fills 1280x720, 21:9 uses 1464x628, never resolution
         t_k4f = await main.build_soonstudio_runware_video_task(
             main.CanvasVideoRequest(
                 prompt="flash shot",
@@ -710,7 +820,38 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             "uuid-k4f",
         )
         self.assertEqual(t_k4f["duration"], 20)
-        self.assertEqual((t_k4f["width"], t_k4f["height"]), (960, 720))
+        self.assertEqual((t_k4f["width"], t_k4f["height"]), (1280, 720))
+        self.assertNotIn("resolution", t_k4f)
+
+        t_k4f_keep_t2v = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="flash adaptive t2v",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0-flash",
+                resolution="",
+                aspect_ratio="keep_ratio",
+                duration=5,
+            ),
+            "klingai:kling-video@4.0-flash",
+            "uuid-k4f-keep-t2v",
+        )
+        self.assertEqual((t_k4f_keep_t2v["width"], t_k4f_keep_t2v["height"]), (1280, 720))
+        self.assertNotIn("resolution", t_k4f_keep_t2v)
+
+        t_k4f_wide = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="flash ultrawide",
+                provider_id="soonstudio",
+                model="klingai:kling-video@4.0-flash",
+                resolution="720p",
+                aspect_ratio="21:9",
+                duration=5,
+            ),
+            "klingai:kling-video@4.0-flash",
+            "uuid-k4f-wide",
+        )
+        self.assertEqual((t_k4f_wide["width"], t_k4f_wide["height"]), (1464, 628))
+        self.assertNotIn("resolution", t_k4f_wide)
 
         # Kling 4.0 Flash single video (auto + ordinary prompt) -> prompt-based video edit (inputs.video), keep_ratio omits resolution/width/height/settings
         t_k4f_edit = await main.build_soonstudio_runware_video_task(
@@ -751,7 +892,7 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t_k4f_ref["inputs"]["referenceVideos"], ["https://cdn.example.test/ref.mp4"])
         self.assertNotIn("video", t_k4f_ref["inputs"])
 
-        # Kling 3-pro: 3..15s, multimodal referenceImages + referenceVideos + referenceAudios
+        # Kling 3-omni / 3-pro: 3..15s, NEVER send resolution or settings.audio; T2V uses official width/height
         t_k3_ref = await main.build_soonstudio_runware_video_task(
             main.CanvasVideoRequest(
                 prompt="kling 3 omni ref",
@@ -759,6 +900,7 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
                 model="klingai:kling-video@3-omni",
                 resolution="720p",
                 duration=20,
+                generate_audio=True,
                 images=[{"url": "https://cdn.example.test/ref.png"}],
                 videos=["https://cdn.example.test/ref.mp4"],
                 audios=["https://cdn.example.test/ref.mp3"],
@@ -767,13 +909,46 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             "uuid-k3-ref",
         )
         self.assertEqual(t_k3_ref["duration"], 15)
-        self.assertEqual(t_k3_ref["resolution"], "720p")
+        self.assertNotIn("resolution", t_k3_ref)
+        self.assertNotIn("settings", t_k3_ref)
         self.assertIn("referenceImages", t_k3_ref["inputs"])
         self.assertIn("referenceVideos", t_k3_ref["inputs"])
         self.assertIn("referenceAudios", t_k3_ref["inputs"])
         self.assertNotIn("frameImages", t_k3_ref["inputs"])
 
-        # Generic Runware AIR model with 1..2 un-tagged images uses frameImages
+        t_k3_t2v = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="kling 3 pro t2v",
+                provider_id="soonstudio",
+                model="klingai:kling-video@3-pro",
+                resolution="1080p",
+                aspect_ratio="16:9",
+                duration=5,
+                generate_audio=True,
+            ),
+            "klingai:kling-video@3-pro",
+            "uuid-k3-t2v",
+        )
+        self.assertEqual((t_k3_t2v["width"], t_k3_t2v["height"]), (1920, 1080))
+        self.assertNotIn("resolution", t_k3_t2v)
+        self.assertNotIn("settings", t_k3_t2v)
+
+        t_k3_t2v_720 = await main.build_soonstudio_runware_video_task(
+            main.CanvasVideoRequest(
+                prompt="kling 3 pro t2v 720",
+                provider_id="soonstudio",
+                model="klingai:kling-video@3-pro",
+                resolution="720p",
+                aspect_ratio="16:9",
+                duration=5,
+            ),
+            "klingai:kling-video@3-pro",
+            "uuid-k3-t2v-720",
+        )
+        self.assertEqual((t_k3_t2v_720["width"], t_k3_t2v_720["height"]), (1280, 720))
+        self.assertNotIn("resolution", t_k3_t2v_720)
+
+        # Generic Runware AIR model with 1..2 un-tagged images uses frameImages and omits resolution
         t_gen_i2v = await main.build_soonstudio_runware_video_task(
             main.CanvasVideoRequest(
                 prompt="generic air animate",
@@ -789,6 +964,7 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             "vidu:2@1",
             "uuid-gen-i2v",
         )
+        self.assertNotIn("resolution", t_gen_i2v)
         self.assertEqual(
             t_gen_i2v["inputs"]["frameImages"],
             [
@@ -1118,13 +1294,13 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("frameImages", t_k4f_audio_only["inputs"])
             self.assertEqual(media_calls, [("https://cdn.example.test/start.png", True)])
 
-        # 3) Kling 4.0 4k resolution dimensions (T2V) and resolution="4k" (with inputs)
+        # 3) Kling 4.0 4k resolution dimensions (T2V, 4:3->16:9, 3:4->9:16) and resolution="4k" (with inputs.video)
         expected_4k = {
             "16:9": (3840, 2160),
             "9:16": (2160, 3840),
             "1:1": (2880, 2880),
-            "4:3": (2880, 2160),
-            "3:4": (2160, 2880),
+            "4:3": (3840, 2160),
+            "3:4": (2160, 3840),
             "21:9": (4396, 1884),
         }
         for ar, (exp_w, exp_h) in expected_4k.items():
@@ -1806,6 +1982,54 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submit_payload["videos"], ["/assets/input/in.mp4"])
         self.assertEqual(submit_payload["audios"], ["/assets/input/in.mp3"])
         self.assertEqual(submit_payload["video_input_mode"], "edit")
+
+        # 8) generate_soonstudio_runware_video one-shot retry without resolution on unsupported-resolution rejection
+        retry_posts = []
+
+        def retry_res_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/runware/v1" and request.method == "POST":
+                body = json.loads(request.content.decode("utf-8"))[0]
+                retry_posts.append(body)
+                if len(retry_posts) == 1:
+                    self.assertEqual(body.get("resolution"), "1080p")
+                    return httpx.Response(200, json={
+                        "errors": [{
+                            "code": "unsupportedParameter",
+                            "message": "Unsupported use of 'resolution' parameter. This parameter is not supported for the selected model. Allowed values are: 'includeCost', 'outputQuality'.",
+                        }]
+                    })
+                self.assertNotIn("resolution", body)
+                return httpx.Response(200, json={
+                    "data": [{
+                        "taskType": "videoInference",
+                        "taskUUID": body["taskUUID"],
+                        "status": "success",
+                        "videoURL": "https://cdn.example.test/rw_retry_ok.mp4",
+                    }]
+                })
+            if request.url.host == "cdn.example.test" and request.url.path == "/rw_retry_ok.mp4":
+                return httpx.Response(200, content=DUMMY_MP4, headers={"content-type": "video/mp4"})
+            raise AssertionError(f"Unexpected call in retry test: {request.method} {request.url}")
+
+        with patch.object(main, "provider_env_key_value", return_value="sk-soon-test"), \
+             patch.object(main.httpx, "AsyncClient", side_effect=lambda **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(retry_res_handler), **kw)):
+            retry_res = await main.generate_soonstudio_runware_video(
+                main.CanvasVideoRequest(
+                    prompt="kling 4.0 ref retry test",
+                    provider_id="soonstudio",
+                    model="klingai:kling-video@4.0",
+                    resolution="1080p",
+                    aspect_ratio="keep_ratio",
+                    videos=["https://cdn.example.test/source.mp4"],
+                ),
+                self.soonstudio,
+                "klingai:kling-video@4.0",
+            )
+        self.assertEqual(len(retry_posts), 2)
+        self.assertNotEqual(retry_posts[0]["taskUUID"], retry_posts[1]["taskUUID"])
+        self.assertIn("resolution", retry_posts[0])
+        self.assertNotIn("resolution", retry_posts[1])
+        self.assertTrue(retry_res["videos"][0].startswith("/assets/output/soon_rw_"))
 
 
 if __name__ == "__main__":

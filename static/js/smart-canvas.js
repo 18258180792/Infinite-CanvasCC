@@ -11557,7 +11557,10 @@ async function runJimengUpscale(node, index){
         live.running = false;
         live.pending = 0;
         delete live.pendingTasks;
-        if(!(live.images || []).length && !live.jimengPending) nodes = nodes.filter(item => item.id !== live.id);
+        if(!(live.images || []).length && !live.jimengPending){
+            nodes = nodes.filter(item => item.id !== live.id);
+            recordDeletedNodeIds([live.id]);
+        }
         render();
         scheduleSave();
     }
@@ -13601,6 +13604,7 @@ function clearNodeMediaBeforeDelete(id){
     const history = historyGroupForNode(node);
     if(history){
         nodes = nodes.filter(n => n.id !== history.id);
+        recordDeletedNodeIds([history.id]);
         if(canvas) canvas.connections = (canvas.connections || []).filter(c => c.from !== history.id && c.to !== history.id);
     }
     if(selectedImage.nodeId === id) selectedImage = {nodeId:'', index:-1};
@@ -20130,8 +20134,10 @@ async function runGeneration(){
             pendingNode.pending = 0;
             if(branchNode && !(pendingNode.images || []).length){
                 nodes = nodes.filter(n => n.id !== branchNode.id);
+                recordDeletedNodeIds([branchNode.id]);
                 canvas.connections = (canvas.connections || []).filter(c => c.from !== branchNode.id && c.to !== branchNode.id);
                 selectedId = node.id;
+                scheduleSave();
             } else {
                 pendingNode.pending = 0;
                 pendingNode.running = false;
