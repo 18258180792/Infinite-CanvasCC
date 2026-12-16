@@ -368,6 +368,9 @@ test('empty generate placeholder removes click-upload text and corner replace tr
     const imgBodyBefore = ctx.nodeBodyHtml(imgNode, { width: 240, height: 240 });
     assert.match(imgBodyBefore, /image-replace-btn/);
     assert.match(imgBodyBefore, /image-history-btn is-empty/);
+    assert.match(imgBodyBefore, /image-clear-btn/);
+    assert.match(imgBodyBefore, /data-image-clear="0"/);
+    assert.ok(!ctx.smartMediaCornerActionsHtml(imgNode, 0, true).includes('image-clear-btn'), 'Compact grid cell must not duplicate delete icon');
 
     const ok = ctx.replaceSmartNodeImageAt('n-rep-1', 0, {
         url: '/output/new.png',
@@ -389,6 +392,31 @@ test('empty generate placeholder removes click-upload text and corner replace tr
     assert.match(actionsAfter, /image-history-btn has-history/);
     assert.match(actionsAfter, /data-history-restore-idx="0"/);
     assert.ok(actionsAfter.includes('old.png'));
+
+    // Clearing current image keeps node, connections, prompt, and runSettings intact for instant regeneration
+    imgNode.runPrompt = '保持产品主体生成对比图';
+    imgNode.runSettings = { model: 'seedream-v5-pro', ratio: '1:1', resolution: '2k' };
+    imgNode.runStartedAt = 12345;
+    imgNode.runFinishedAt = 67890;
+    imgNode.runElapsedMs = 55545;
+    imgNode.outputKind = 'image';
+    imgNode.w = 360;
+    imgNode.h = 360;
+    const cleared = ctx.clearSmartNodeImageAt('n-rep-1', 0);
+    assert.equal(cleared, true);
+    assert.equal(imgNode.images.length, 0);
+    assert.equal(imgNode.runPrompt, '保持产品主体生成对比图');
+    assert.deepEqual(imgNode.runSettings, { model: 'seedream-v5-pro', ratio: '1:1', resolution: '2k' });
+    assert.deepEqual(connections, [{ from: 'p-1', to: 'n-rep-1' }]);
+    assert.equal(imgNode.replaceHistory[0].url, '/output/new.png');
+    assert.equal(imgNode.runStartedAt, undefined);
+    assert.equal(imgNode.runFinishedAt, undefined);
+    assert.equal(imgNode.w, undefined);
+    assert.equal(imgNode.h, undefined);
+    assert.equal(imgNode.title, '图片节点');
+    assert.equal(ctx.selectedId, 'n-rep-1');
+    const bodyAfterClear = ctx.nodeBodyHtml(imgNode, { width: 280, height: 180 });
+    assert.ok(bodyAfterClear.includes('is-generate-placeholder'));
 });
 
 test('cards disable resize handle, respect natural aspect ratio, and maintain readable min width', () => {

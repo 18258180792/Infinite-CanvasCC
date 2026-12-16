@@ -63,6 +63,8 @@ function smartHarness(extra={}){
         'function smartNodeHasCompletedResult(',
         'function mergeSmartImageLists(',
         'function mergeSmartNode(',
+        'function mergeSmartNodeLists(',
+        'const DELETED_NODE_TOMBSTONE_TTL_MS =',
         'function shortUpstreamTaskId(',
         'function smartPendingStageLabel(',
         'function smartPendingCellInnerHtml(',
@@ -254,4 +256,30 @@ test('pollSmartCanvasTask handles video recovery, non-recoverable business failu
     const cellHtml = context.smartPendingCellInnerHtml({taskId: 'canvas_vid_up1', stage: 'uploading'}, 'n-1');
     assert.ok(cellHtml.includes('上传素材中…'));
     assert.ok(cellHtml.includes('data-cancel-canvas-task="n-1"'));
+});
+
+test('mergeSmartNodeLists enforces deletion tombstones and prevents multi-tab or 409 card resurrection', () => {
+    const {context} = smartHarness({
+        cleanHistoryImages: imgs => imgs || [],
+    });
+
+    const nodeKeep = { id: 'n-keep', type: 'smart-image', images: [] };
+    const nodeDeletedInTabA = { id: 'n-del-a', type: 'smart-image', images: [{ url: '/output/del-a.png' }] };
+    const nodeDeletedInTabB = { id: 'n-del-b', type: 'smart-image', images: [{ url: '/output/del-b.png' }] };
+    const nodeInFlight = { id: 'n-busy', type: 'smart-image', pending: 1, pendingTasks: [{ taskId: 't1' }], images: [] };
+    const nodeNewLocal = { id: 'n-new', type: 'smart-image', images: [] };
+
+    // 1) Tab A deleted n-del-a locally; stale 409 server snapshot still has n-del-a -> must NOT resurrect
+    //    Tab B deleted n-del-b (in remoteDeleted); Tab A has stale local n-del-b -> must drop n-del-b
+    //    n-busy is actively running in Tab A -> still kept safely; n-new was newly created -> kept
+    const merged = context.mergeSmartNodeLists(
+        [nodeKeep, nodeDeletedInTabB, nodeInFlight, nodeNewLocal],
+        [nodeKeep, nodeDeletedInTabA],
+        {
+            localDeleted: { 'n-del-a': 1000 },
+            remoteDeleted: { 'n-del-b': 1000 },
+        }
+    );
+    const ids = [...merged.map(n => n.id)];
+    assert.deepEqual(ids, ['n-keep', 'n-busy', 'n-new']);
 });

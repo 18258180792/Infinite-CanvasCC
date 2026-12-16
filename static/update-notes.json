@@ -1,26 +1,14 @@
 {
-  "version": "2026.12.16.1",
-  "updated_at": "2026-12-16T15:50:00+08:00",
+  "version": "2026.12.16.2",
+  "updated_at": "2026-12-16T16:10:00+08:00",
   "items": [
     {
       "type": "feat",
-      "text": "视频生成全面升级为异步持久化后台任务（/api/canvas-video-tasks + WebSocket 推送），彻底避免长视频等待导致的浏览器断连，同步接入工作流级联下游视频节点、任务取消按钮（/api/canvas-tasks/{id}/cancel）与分阶段进度标签（上传素材中 / 生成中 / 下载保存中）。"
-    },
-    {
-      "type": "feat",
-      "text": "新增视频任务断点查询恢复接口（/api/video-task-query）与画布一键「查询结果」能力，覆盖 SoonStudio Runware / OpenRouter（含带鉴权内容拉取）与 Grsai，服务重启、超时或下载失败后可随时找回已生成视频。"
-    },
-    {
-      "type": "feat",
-      "text": "新增 SoonStudio Runware 独立通道预设（/runware/v1）与分组连通状态提示，支持 Kling 4.0 / Kling 4.0 Flash / HappyWan / Seedance 2.5 Flash 的视频输入模式切换（自动 / 视频编辑 / 参考生视频）与 auto 时长适配。"
+      "text": "单图/单媒体卡片右上角新增「删除当前图片」悬浮图标按钮（位于替换与历史版本旁），一键清空当前图片并保留节点本身、上游连线、提示词与生成参数（同时记入历史版本并支持撤销），方便复制保留旧图后直接原地重新生成对比。"
     },
     {
       "type": "fix",
-      "text": "修复 SoonStudio 相对路径 status_url / polling_url 导致的 502 协议错误、NO_PROXY=[::1] 引发的代理解析异常及 Seedance 2.5 视频编辑 duration 校验问题；加固受鉴权视频下载，失败时进入可恢复状态不再泄露未鉴权原链。"
-    },
-    {
-      "type": "improve",
-      "text": "新增私有云端视频图床（Cloudflare Workers / R2 / KV）自动上传与公网容灾回退，默认改为代理优先并缩短首轮切换超时；在无 ffmpeg 的 macOS 环境下自动通过系统 qlmanage 生成缓存视频首帧 WebP 缩略图，消除预览接口 415 报错。"
+      "text": "新增画布节点删除墓碑（deleted_node_ids）同步与服务端持久化机制，彻底修复多标签页同时打开同一画布或保存触发 409 Conflict 合并时已删除卡片反复复活的问题（同时完整兼容撤销 Ctrl+Z 恢复）。"
     }
   ]
 }

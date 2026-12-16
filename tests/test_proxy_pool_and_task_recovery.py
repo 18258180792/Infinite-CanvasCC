@@ -608,6 +608,87 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(sb_w * sb_h, main.GPT_IMAGE2_MAX_PIXELS)
         self.assertEqual(b4["quality"], "max")
 
+    async def test_canvas_put_patch_and_409_preserve_and_clear_deleted_node_tombstones(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            canvas_dir = root / "canvases"
+            data_dir = root / "data"
+            canvas_dir.mkdir(parents=True)
+            data_dir.mkdir(parents=True)
+            cid = "tombstone_test_canvas"
+            initial_canvas = {
+                "id": cid,
+                "title": "Tombstone Test",
+                "kind": "smart",
+                "nodes": [
+                    {"id": "n1", "type": "smart-image", "images": []},
+                    {"id": "n2", "type": "smart-image", "images": []},
+                ],
+                "connections": [],
+                "viewport": {"x": 0, "y": 0, "scale": 1},
+                "logs": [],
+                "settings": {},
+                "updated_at": 1000,
+            }
+            (canvas_dir / f"{cid}.json").write_text(json.dumps(initial_canvas), encoding="utf-8")
+
+            with (
+                patch.object(main, "CANVAS_DIR", str(canvas_dir)),
+                patch.object(main, "DATA_DIR", str(data_dir)),
+                patch.object(main.manager, "broadcast_canvas_updated", new=AsyncMock()),
+            ):
+                async with REAL_ASYNC_CLIENT(transport=httpx.ASGITransport(app=main.app), base_url="http://testserver") as api:
+                    # 1) PATCH delete_node_ids=["n1"] records tombstone on disk
+                    p_resp = await api.patch(f"/api/canvases/{cid}", json={
+                        "delete_node_ids": ["n1"],
+                        "base_updated_at": 1000,
+                        "client_id": "tab-a",
+                    })
+                    self.assertEqual(p_resp.status_code, 200)
+                    new_ts = p_resp.json()["canvas"]["updated_at"]
+                    loaded1 = (await api.get(f"/api/canvases/{cid}")).json()["canvas"]
+                    self.assertIn("n1", loaded1.get("deleted_node_ids") or {})
+                    self.assertEqual([n["id"] for n in loaded1["nodes"]], ["n2"])
+
+                    # 2) Stale Tab B PUT with old base_updated_at=1000 gets 409 carrying deleted_node_ids["n1"]
+                    stale_put = await api.put(f"/api/canvases/{cid}", json={
+                        "title": "Tombstone Test",
+                        "nodes": [
+                            {"id": "n1", "type": "smart-image", "images": []},
+                            {"id": "n2", "type": "smart-image", "images": []},
+                        ],
+                        "connections": [],
+                        "base_updated_at": 1000,
+                        "client_id": "tab-b",
+                    })
+                    self.assertEqual(stale_put.status_code, 409)
+                    detail_canvas = stale_put.json()["detail"]["canvas"]
+                    self.assertIn("n1", detail_canvas.get("deleted_node_ids") or {})
+
+                    # 3) Upsert n1 back (e.g. Undo) clears n1 tombstone
+                    restore_resp = await api.patch(f"/api/canvases/{cid}", json={
+                        "upsert_nodes": [{"id": "n1", "type": "smart-image", "images": []}],
+                        "base_updated_at": new_ts,
+                        "client_id": "tab-a",
+                    })
+                    self.assertEqual(restore_resp.status_code, 200)
+                    ts_after_restore = restore_resp.json()["canvas"]["updated_at"]
+                    loaded2 = (await api.get(f"/api/canvases/{cid}")).json()["canvas"]
+                    self.assertNotIn("n1", loaded2.get("deleted_node_ids") or {})
+
+                    # 4) PUT omitting n2 automatically tombstones n2
+                    put_del = await api.put(f"/api/canvases/{cid}", json={
+                        "title": "Tombstone Test",
+                        "nodes": [{"id": "n1", "type": "smart-image", "images": []}],
+                        "connections": [],
+                        "base_updated_at": ts_after_restore,
+                        "client_id": "tab-a",
+                    })
+                    self.assertEqual(put_del.status_code, 200)
+                    loaded3 = (await api.get(f"/api/canvases/{cid}")).json()["canvas"]
+                    self.assertIn("n2", loaded3.get("deleted_node_ids") or {})
+                    self.assertEqual([n["id"] for n in loaded3["nodes"]], ["n1"])
+
 
 if __name__ == "__main__":
     unittest.main()

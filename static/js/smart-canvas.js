@@ -294,7 +294,11 @@ function pushUndo(){
 }
 function applyUndoRedoState(snap){
     undoSuppressed = true;
+    const prevIds = new Set((nodes || []).map(n => n?.id).filter(Boolean));
     nodes = snap.nodes;
+    const nextIds = new Set((nodes || []).map(n => n?.id).filter(Boolean));
+    recordDeletedNodeIds([...prevIds].filter(nid => !nextIds.has(nid)));
+    clearDeletedNodeIds([...nextIds]);
     if(canvas) canvas.connections = snap.connections;
     selectedId = snap.selectedId;
     selectedIds = snap.selectedIds;
@@ -6395,6 +6399,63 @@ function syncRunButtonState(node=selectedNode()){
     runBtn.disabled = !isSmartRunnableNode(node) || busy;
     runBtn.classList.toggle('is-running', Boolean(busy));
 }
+const DELETED_NODE_TOMBSTONE_TTL_MS = 7 * 24 * 3600 * 1000;
+const DELETED_NODE_TOMBSTONE_MAX = 500;
+const localDeletedNodeIds = new Map();
+function pruneDeletedNodeIdsMap(raw, nowTs=nowMs()){
+    const out = {};
+    if(!raw) return out;
+    const entries = raw instanceof Map ? [...raw.entries()] : (typeof raw === 'object' ? Object.entries(raw) : []);
+    const cutoff = Number(nowTs || 0) - DELETED_NODE_TOMBSTONE_TTL_MS;
+    for(const [rawKey, rawVal] of entries){
+        const nid = String(rawKey || '').trim();
+        const ts = Number(rawVal || 0);
+        if(!nid || !Number.isFinite(ts) || ts <= 0 || ts < cutoff) continue;
+        if(!(nid in out) || ts > out[nid]) out[nid] = ts;
+    }
+    const keys = Object.keys(out);
+    if(keys.length <= DELETED_NODE_TOMBSTONE_MAX) return out;
+    keys.sort((a, b) => out[b] - out[a]);
+    const trimmed = {};
+    for(const k of keys.slice(0, DELETED_NODE_TOMBSTONE_MAX)) trimmed[k] = out[k];
+    return trimmed;
+}
+function mergeDeletedNodeIdsMaps(...sources){
+    const combined = {};
+    for(const src of sources){
+        if(!src) continue;
+        const cleaned = pruneDeletedNodeIdsMap(src);
+        for(const [k, ts] of Object.entries(cleaned)){
+            if(!(k in combined) || ts > combined[k]) combined[k] = ts;
+        }
+    }
+    return pruneDeletedNodeIdsMap(combined);
+}
+function recordDeletedNodeIds(ids, ts=nowMs()){
+    const list = Array.isArray(ids) ? ids : [...(ids || [])];
+    if(!list.length) return;
+    const stamp = Math.max(1, Number(ts || 0) || nowMs());
+    const targetMap = (canvas && typeof canvas === 'object') ? pruneDeletedNodeIdsMap(canvas.deleted_node_ids, stamp) : {};
+    for(const rawId of list){
+        const nid = String(rawId || '').trim();
+        if(!nid) continue;
+        localDeletedNodeIds.set(nid, Math.max(stamp, Number(localDeletedNodeIds.get(nid) || 0)));
+        targetMap[nid] = Math.max(stamp, Number(targetMap[nid] || 0));
+    }
+    if(canvas && typeof canvas === 'object') canvas.deleted_node_ids = pruneDeletedNodeIdsMap(targetMap, stamp);
+}
+function clearDeletedNodeIds(ids){
+    const list = Array.isArray(ids) ? ids : [...(ids || [])];
+    if(!list.length) return;
+    for(const rawId of list){
+        const nid = String(rawId || '').trim();
+        if(!nid) continue;
+        localDeletedNodeIds.delete(nid);
+        if(canvas?.deleted_node_ids && typeof canvas.deleted_node_ids === 'object'){
+            delete canvas.deleted_node_ids[nid];
+        }
+    }
+}
 function mergeSmartNode(local, remote){
     const images = mergeSmartImageLists(local.images, remote.images);
     const localDone = smartNodeHasCompletedResult(local);
@@ -6418,7 +6479,9 @@ function mergeSmartNode(local, remote){
         ? completeSmartNodeWithImages(merged, images)
         : merged;
 }
-function mergeSmartNodeLists(localNodes, remoteNodes){
+function mergeSmartNodeLists(localNodes, remoteNodes, options={}){
+    const localDeleted = options?.localDeleted || {};
+    const remoteDeleted = options?.remoteDeleted || {};
     const localById = new Map((localNodes || []).map(n => [n.id, n]));
     const remoteById = new Map((remoteNodes || []).map(n => [n.id, n]));
     const order = [];
@@ -6428,8 +6491,17 @@ function mergeSmartNodeLists(localNodes, remoteNodes){
     return order.map(id => {
         const local = localById.get(id);
         const remote = remoteById.get(id);
-        if(local && !remote) return local;     // 仅本地存在：保留（我新建的节点；对方删了也宁可复活也不丢结果）
-        if(remote && !local) return remote;     // 仅对方存在：加入对方新建的节点
+        const isLocallyDeleted = Number(localDeleted[id] || 0) > 0;
+        const isRemotelyDeleted = Number(remoteDeleted[id] || 0) > 0;
+        if(local && !remote){
+            if(isRemotelyDeleted && !smartNodeInFlight(local)) return null;
+            return local;     // 仅本地存在且对方未删：保留
+        }
+        if(remote && !local){
+            if(isLocallyDeleted) return null;
+            return remote;     // 仅对方存在且本地未主动删除：加入对方新建的节点
+        }
+        if(isLocallyDeleted && !smartNodeInFlight(local)) return null;
         return mergeSmartNode(local, remote);
     }).filter(Boolean);
 }
@@ -6448,9 +6520,31 @@ function mergeSmartConnections(localConns, remoteConns, nodeIds){
 function applyMergedServerCanvas(serverCanvas){
     if(!serverCanvas || !canvas) return false;
     const remoteNodes = (Array.isArray(serverCanvas.nodes) ? serverCanvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean);
-    const mergedNodes = mergeSmartNodeLists(nodes, remoteNodes);
+    const localDeleted = pruneDeletedNodeIdsMap(localDeletedNodeIds);
+    const remoteDeleted = pruneDeletedNodeIdsMap(serverCanvas.deleted_node_ids);
+    const suppressedRemote = remoteNodes.some(n => n?.id && Number(localDeleted[n.id] || 0) > 0);
+    const mergedNodes = mergeSmartNodeLists(nodes, remoteNodes, {localDeleted, remoteDeleted});
     const nodeIds = new Set(mergedNodes.map(n => n.id));
     nodes = mergedNodes;
+    const nextDeleted = mergeDeletedNodeIdsMaps(canvas.deleted_node_ids, localDeleted, remoteDeleted);
+    nodeIds.forEach(nid => {
+        delete nextDeleted[nid];
+        localDeletedNodeIds.delete(nid);
+    });
+    canvas.deleted_node_ids = nextDeleted;
+    let selectionChanged = false;
+    if(selectedId && !nodeIds.has(selectedId)){
+        selectedId = '';
+        selectionChanged = true;
+    }
+    const nextSelectedIds = selectedIds.filter(sid => nodeIds.has(sid));
+    if(nextSelectedIds.length !== selectedIds.length){
+        selectedIds = nextSelectedIds;
+        selectionChanged = true;
+    }
+    if(selectedImage.nodeId && !nodeIds.has(selectedImage.nodeId)){
+        selectedImage = {nodeId:'', index:-1};
+    }
     canvas.connections = mergeSmartConnections(canvas.connections, serverCanvas.connections, nodeIds);
     const cleanedState = clearCompletedNodeBusyStates();
     const recoveredLoopOutputs = recoverStuckLoopOutputsFromLogs();
@@ -6461,9 +6555,10 @@ function applyMergedServerCanvas(serverCanvas){
         if(titleEl) titleEl.textContent = canvas.title;
     }
     render();
+    if(selectionChanged && typeof updateComposer === 'function') updateComposer();
     smartSyncTracker?.reset();
     if(typeof scheduleConnectionLayerRefresh === 'function') scheduleConnectionLayerRefresh();
-    if(cleanedState || recoveredLoopOutputs) scheduleSave();
+    if(cleanedState || recoveredLoopOutputs || suppressedRemote) scheduleSave();
     resumeSmartPendingTasks();
     resumeJimengPendingNodes();
     return true;
@@ -7047,12 +7142,17 @@ async function loadCanvas(){
         if(!res.ok) return;
         const data = await res.json();
         canvas = data.canvas;
+        localDeletedNodeIds.clear();
         rememberCanvasListProject(canvas.project || 'default');
         canvasUsesConnections = Object.prototype.hasOwnProperty.call(canvas || {}, 'connections');
         document.title = canvas.title || tr('canvas.smartCanvas');
         document.getElementById('smartTitle').textContent = canvas.title || tr('canvas.smartCanvas');
         nodes = (Array.isArray(canvas.nodes) ? canvas.nodes : []).map(normalizeLegacySmartNode).filter(Boolean);
         migrateSmartGroupImageMembers();
+        const liveInitIds = new Set(nodes.map(n => n.id));
+        const cleanedInitDeleted = pruneDeletedNodeIdsMap(canvas.deleted_node_ids);
+        liveInitIds.forEach(nid => delete cleanedInitDeleted[nid]);
+        canvas.deleted_node_ids = cleanedInitDeleted;
         canvas.connections = Array.isArray(canvas.connections) ? canvas.connections : [];
         let recoveredStaleLlmRuns = false;
         nodes.forEach(n => {
@@ -7129,6 +7229,8 @@ function buildCoreCanvasPayload(){
     canvas.settings = settingsForStorage(canvasDefaultSmartSettings || initialSmartSettings);
     canvas.viewport = {...viewport};
     const storageCanvas = canvasForStorage();
+    const mergedDeleted = mergeDeletedNodeIdsMaps(storageCanvas.deleted_node_ids, localDeletedNodeIds);
+    (storageCanvas.nodes || []).forEach(n => { if(n?.id) delete mergedDeleted[n.id]; });
     return {
         title:storageCanvas.title || tr('smart.title'),
         icon:storageCanvas.icon || 'sparkles',
@@ -7137,6 +7239,7 @@ function buildCoreCanvasPayload(){
         viewport:storageCanvas.viewport || {x:0,y:0,scale:1},
         logs:storageCanvas.logs || [],
         settings:storageCanvas.settings,
+        deleted_node_ids:mergedDeleted,
     };
 }
 function scheduleSave(delayMs=550){
@@ -7229,14 +7332,18 @@ async function saveCanvas(){
         const baseUpdatedAt = canvas.updated_at || 0;
         let res;
         if(delta.mode === 'patch'){
+            const patchBody = {
+                ...delta.body,
+                base_updated_at:baseUpdatedAt,
+                client_id:smartClientId
+            };
+            if(localDeletedNodeIds.size > 0 || (Array.isArray(delta.body?.delete_node_ids) && delta.body.delete_node_ids.length)){
+                patchBody.deleted_node_ids = mergeDeletedNodeIdsMaps(corePayload.deleted_node_ids, localDeletedNodeIds);
+            }
             res = await fetch(`/api/canvases/${encodeURIComponent(canvasId)}?compact=1`, {
                 method:'PATCH',
                 headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({
-                    ...delta.body,
-                    base_updated_at:baseUpdatedAt,
-                    client_id:smartClientId
-                })
+                body:JSON.stringify(patchBody)
             });
             if(res.status === 404 || res.status === 405){
                 res = null;
@@ -7918,6 +8025,7 @@ async function cutSelectedNodes(options={}){
             if(!nodes.some(n => cutIdSet.has(n.id))) return false;
             pushUndo();
             nodes = nodes.filter(n => !cutIdSet.has(n.id));
+            recordDeletedNodeIds([...cutIdSet]);
             canvas.connections = (canvas.connections || []).filter(c => !cutIdSet.has(c.from) && !cutIdSet.has(c.to));
             nodes.forEach(node => {
                 if(Array.isArray(node.inputNodeIds)){
@@ -8022,6 +8130,7 @@ async function pasteNodes(options={}){
         });
         canvas.connections = [...(canvas.connections || []), ...newConnections];
         nodes.push(...copies);
+        clearDeletedNodeIds(copies.map(c => c.id));
         const topLevel = topLevelNodesAfterPaste(copies);
         selectedId = topLevel.length === 1 ? topLevel[0].id : '';
         selectedIds = topLevel.length > 1 ? topLevel.map(n => n.id) : [];
@@ -10543,6 +10652,45 @@ function replaceSmartNodeImageAt(nodeId, imageIndex, nextItem, options={}){
     if(typeof toast === 'function') toast(options.toastText || '已替换图片');
     return true;
 }
+function clearSmartNodeImageAt(nodeId, imageIndex=0, options={}){
+    const node = nodes.find(n => n.id === nodeId);
+    const idx = Number(imageIndex) || 0;
+    if(!node || !Array.isArray(node.images) || idx < 0 || idx >= node.images.length) return false;
+    const removed = node.images[idx];
+    if(!options.skipUndo && typeof pushUndo === 'function') pushUndo();
+    if(removed?.url){
+        const prevHistory = Array.isArray(node.replaceHistory) ? node.replaceHistory.filter(it => it?.url && it.url !== removed.url) : [];
+        prevHistory.unshift({...removed});
+        node.replaceHistory = prevHistory.slice(0, 12);
+    }
+    node.images = node.images.filter((_, i) => i !== idx);
+    if(node.images.length === 0){
+        node.pending = 0;
+        node.running = false;
+        delete node.pendingTasks;
+        delete node.jimengPending;
+        delete node.runStartedAt;
+        delete node.runFinishedAt;
+        delete node.runElapsedMs;
+        delete node.runTimerHidden;
+        delete node.outputKind;
+        delete node.w;
+        delete node.h;
+        const curTitle = String(node.title || '').trim();
+        const isGeneric = !curTitle
+            || (typeof GENERIC_SMART_NODE_TITLES !== 'undefined' && GENERIC_SMART_NODE_TITLES.has(curTitle))
+            || /\.(png|jpe?g|webp|gif|bmp|avif|mp4|webm|mov|mp3|wav)$/i.test(curTitle);
+        if(!node.customTitle && isGeneric) node.title = '图片节点';
+    }
+    selectedId = node.id;
+    selectedIds = [];
+    selectedImage = node.images.length ? {nodeId:node.id, index:Math.min(idx, node.images.length - 1)} : {nodeId:'', index:-1};
+    if(typeof render === 'function') render();
+    if(typeof updateComposer === 'function') updateComposer();
+    if(typeof scheduleSave === 'function') scheduleSave();
+    if(typeof toast === 'function') toast(node.images.length ? '已删除当前图片' : '已删除当前图片，可直接重新生成');
+    return true;
+}
 function pickMediaReplaceForSmartNode(nodeId, imageIndex=0){
     const input = document.createElement('input');
     input.type = 'file';
@@ -10596,6 +10744,7 @@ function smartMediaCornerActionsHtml(node, imageIndex=0, compact=false){
     return `<div class="image-corner-actions" data-node-id="${escapeAttr(node.id)}" data-image-index="${imageIndex}">
         <button type="button" class="image-corner-btn image-replace-btn" data-image-replace="${imageIndex}" data-node-id="${escapeAttr(node.id)}" title="替换图片" aria-label="替换图片"><i data-lucide="replace"></i></button>
         <button type="button" class="image-corner-btn image-history-btn ${hasHistory ? 'has-history' : 'is-empty'}" data-image-history="${imageIndex}" data-node-id="${escapeAttr(node.id)}" title="${escapeAttr(hasHistory ? `历史版本 (${historyList.length})` : '暂无历史版本')}" aria-label="历史版本"><i data-lucide="history"></i>${hasHistory ? '<span class="image-history-dot"></span>' : ''}</button>
+        <button type="button" class="image-corner-btn image-clear-btn" data-image-clear="${imageIndex}" data-node-id="${escapeAttr(node.id)}" title="删除当前图片（保留节点和参数，可直接重新生成）" aria-label="删除当前图片"><i data-lucide="trash-2"></i></button>
         <div class="image-history-popover" role="menu">
             <div class="image-history-head"><span>历史版本</span>${hasHistory ? `<small>${historyList.length} 条</small>` : ''}</div>
             <div class="image-history-list">${historyRows}</div>
@@ -13089,6 +13238,21 @@ function bindSingleNodeEvents(el){
                 pickMediaReplaceForSmartNode(targetNodeId, imageIndex);
             });
         });
+        el.querySelectorAll('.image-clear-btn').forEach(btn => {
+            btn.addEventListener('mousedown', e => {
+                e.preventDefault();
+                e.stopPropagation();
+            }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                closeAllSmartPopovers();
+                const targetNodeId = btn.dataset.nodeId || id;
+                const imageIndex = Number(btn.dataset.imageClear || 0);
+                clearSmartNodeImageAt(targetNodeId, imageIndex);
+            });
+        });
         el.querySelectorAll('.image-history-btn').forEach(btn => {
             btn.addEventListener('mousedown', e => {
                 e.preventDefault();
@@ -13410,6 +13574,7 @@ function deleteNode(id){
         if(isHistoryGroupNode(node) && node.historyFor === id) deleteIds.add(node.id);
     });
     nodes = nodes.filter(node => !deleteIds.has(node.id));
+    recordDeletedNodeIds([...deleteIds]);
     if(canvas) canvas.connections = (canvas.connections || []).filter(c => !deleteIds.has(c.from) && !deleteIds.has(c.to));
     nodes.forEach(node => {
         if(Array.isArray(node.inputNodeIds)) node.inputNodeIds = node.inputNodeIds.filter(inputId => !deleteIds.has(inputId));

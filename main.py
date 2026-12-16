@@ -240,7 +240,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.16.1"
+APP_VERSION = "2026.12.16.2"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -3797,6 +3797,7 @@ class CanvasPatchRequest(BaseModel):
     settings: Optional[Dict[str, Any]] = None
     upsert_nodes: Optional[List[Dict[str, Any]]] = None
     delete_node_ids: Optional[List[str]] = None
+    deleted_node_ids: Optional[Dict[str, int]] = None
     node_order: Optional[List[str]] = None
     connections: Optional[List[Dict[str, Any]]] = None
     logs: Optional[List[Dict[str, Any]]] = None
@@ -3827,6 +3828,7 @@ class CanvasSaveRequest(BaseModel):
     viewport: Dict[str, Any] = {}
     logs: List[Dict[str, Any]] = []
     settings: Dict[str, Any] = {}
+    deleted_node_ids: Optional[Dict[str, int]] = None
     client_id: str = ""
     base_updated_at: int = 0
 
@@ -26354,6 +26356,60 @@ def migrate_cached_remote_canvas_urls():
     return localized_count
 
 
+_DELETED_NODE_TOMBSTONE_MAX = 500
+_DELETED_NODE_TOMBSTONE_TTL_MS = 7 * 24 * 3600 * 1000
+
+
+def _normalize_deleted_node_ids(raw: Any, now_val: Optional[int] = None) -> Dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    ref_now = int(now_val if now_val is not None else now_ms())
+    cutoff = ref_now - _DELETED_NODE_TOMBSTONE_TTL_MS
+    cleaned: Dict[str, int] = {}
+    for k, v in raw.items():
+        nid = str(k or "").strip()
+        if not nid:
+            continue
+        try:
+            ts = int(v or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if ts <= 0 or ts < cutoff:
+            continue
+        if ts > cleaned.get(nid, 0):
+            cleaned[nid] = ts
+    if len(cleaned) <= _DELETED_NODE_TOMBSTONE_MAX:
+        return cleaned
+    newest = sorted(cleaned.items(), key=lambda item: item[1], reverse=True)[:_DELETED_NODE_TOMBSTONE_MAX]
+    return {k: v for k, v in newest}
+
+
+def _merge_deleted_node_ids(
+    existing: Any,
+    incoming: Any = None,
+    *,
+    remove_ids: Optional[Any] = None,
+    add_ids: Optional[Any] = None,
+    ts_ms: Optional[int] = None,
+) -> Dict[str, int]:
+    stamp = int(ts_ms if ts_ms is not None else now_ms())
+    merged = _normalize_deleted_node_ids(existing, now_val=stamp)
+    for nid, ts in _normalize_deleted_node_ids(incoming, now_val=stamp).items():
+        if ts > merged.get(nid, 0):
+            merged[nid] = ts
+    if add_ids:
+        for raw_id in add_ids:
+            nid = str(raw_id or "").strip()
+            if nid:
+                merged[nid] = max(merged.get(nid, 0), stamp)
+    if remove_ids:
+        for raw_id in remove_ids:
+            nid = str(raw_id or "").strip()
+            if nid:
+                merged.pop(nid, None)
+    return _normalize_deleted_node_ids(merged, now_val=stamp)
+
+
 @app.put("/api/canvases/{canvas_id}")
 async def update_canvas(canvas_id: str, payload: CanvasSaveRequest, compact: int = 0):
     canvas = await asyncio.to_thread(load_canvas, canvas_id)
@@ -26364,6 +26420,14 @@ async def update_canvas(canvas_id: str, payload: CanvasSaveRequest, compact: int
             "canvas": canvas,
             "updated_at": current_updated_at,
         })
+    prev_ids = {str(n.get("id")) for n in (canvas.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
+    next_ids = {str(n.get("id")) for n in (payload.nodes or []) if isinstance(n, dict) and n.get("id")}
+    canvas["deleted_node_ids"] = _merge_deleted_node_ids(
+        canvas.get("deleted_node_ids"),
+        payload.deleted_node_ids,
+        remove_ids=next_ids,
+        add_ids=(prev_ids - next_ids),
+    )
     canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
     canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
     canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
@@ -26408,11 +26472,11 @@ async def patch_canvas(canvas_id: str, payload: CanvasPatchRequest, compact: int
             node_by_id[nid] = item
             ordered_ids.append(nid)
 
-    if payload.delete_node_ids:
-        delete_set = {str(nid) for nid in payload.delete_node_ids if nid}
-        for nid in delete_set:
+    explicit_deleted = {str(nid) for nid in (payload.delete_node_ids or []) if nid}
+    if explicit_deleted:
+        for nid in explicit_deleted:
             node_by_id.pop(nid, None)
-        ordered_ids = [nid for nid in ordered_ids if nid not in delete_set]
+        ordered_ids = [nid for nid in ordered_ids if nid not in explicit_deleted]
 
     if payload.upsert_nodes:
         for item in payload.upsert_nodes:
@@ -26438,6 +26502,13 @@ async def patch_canvas(canvas_id: str, payload: CanvasPatchRequest, compact: int
         ordered_ids = reordered
 
     canvas["nodes"] = [node_by_id[nid] for nid in ordered_ids if nid in node_by_id]
+    live_ids = set(node_by_id.keys())
+    canvas["deleted_node_ids"] = _merge_deleted_node_ids(
+        canvas.get("deleted_node_ids"),
+        payload.deleted_node_ids,
+        remove_ids=live_ids,
+        add_ids=explicit_deleted,
+    )
 
     if payload.connections is not None:
         canvas["connections"] = payload.connections
