@@ -215,9 +215,9 @@ test('videoModelCapabilities and renderVideoCapabilityToggles adapt switches per
     assert.match(soonHwToggles, /videoUseFrameRoles/);
     assert.doesNotMatch(soonHwToggles, /videoEnhancePrompt|videoEnableUpsample|videoCameraFixed|videoWatermark|videoTrustedAsset/);
 
-    // SoonStudio Kling 4.0 & 4.0 Flash -> 生成音频 + 全能参考 + 首尾帧
+    // SoonStudio Kling 4.0 & 4.0 Flash -> 全能参考 + 首尾帧 (Runware Kling 4.0 不支持 generateAudio)
     const k4Caps = ctx.videoModelCapabilities('soonstudio-runware', 'klingai:kling-video@4.0');
-    assert.equal(k4Caps.generateAudio, true);
+    assert.equal(k4Caps.generateAudio, false);
     assert.equal(k4Caps.multimodal, true);
     assert.equal(k4Caps.frameRoles, true);
     assert.equal(ctx.videoModelDisplayLabel('soonstudio-runware', 'klingai:kling-video@4.0'), 'Kling 4.0');
@@ -433,4 +433,176 @@ test('HappyWan supports auto duration, Kling 4.0 preserves 4k selection, and vid
     assert.match(smartCanvasSrc, /if\(stage === 'uploading'\) return '上传素材中…';/);
     assert.match(smartCanvasSrc, /else if\(isApiLikeEngine\(runSettings\.engine\) && runSettings\.apiKind === 'video'\)\{[\s\S]*?submitApiVideoTask\(prompt,\s*request\.refs \|\| \[\],\s*runSettings\)/);
     assert.match(smartCanvasSrc, /expectedCount[\s\S]*?isApiLikeEngine\(settings\.engine\) && settings\.apiKind === 'video'[\s\S]*?\?\s*1/);
+});
+
+test('renderVideoCapabilityToggles has single definition and hides/shows controls per SoonStudio video route', () => {
+    const toggleDefs = smartCanvasSrc.match(/function renderVideoCapabilityToggles\(/g) || [];
+    assert.equal(toggleDefs.length, 1);
+
+    const providers = [
+        {
+            id: 'soonstudio',
+            name: 'SoonStudio',
+            base_url: 'https://api.soonstudio.ai/v1',
+            video_models: [
+                'higgsfield-v1',
+                'MiniMax-Hailuo-02',
+                'MiniMax-H3-Pro',
+                'kling-v2-1',
+                'viduq2',
+                'wan2.6-t2v',
+                'doubao-seedance-1-5-pro',
+                'future-video-99',
+                'my-custom-kling',
+            ],
+            model_protocols: {
+                'my-custom-kling': 'soonstudio-higgsfield',
+            },
+            model_names: {},
+        },
+    ];
+    const makeCtx = (initial = {}, media = { images: 0, videos: 0, audios: 0 }) => {
+        const ctx = vm.createContext({
+            providers,
+            videoApiProviders: () => providers,
+            providerVideoModels: p => p?.video_models || [],
+            escapeHtml: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])),
+            escapeAttr: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])),
+            tr: k => k,
+            videoProviderHasReadyModels: () => true,
+            activeComposerNode: () => ({ id: 'n1' }),
+            visibleReferenceImagesFor: () => [
+                ...Array.from({ length: media.images }, (_, i) => ({ url: `/img${i}.png`, kind: 'image' })),
+                ...Array.from({ length: media.videos }, (_, i) => ({ url: `https://cdn/vid${i}.mp4`, kind: 'video' })),
+                ...Array.from({ length: media.audios }, (_, i) => ({ url: `https://cdn/aud${i}.mp3`, kind: 'audio' })),
+            ],
+            imageRefsOnly: refs => refs.filter(r => r.kind === 'image'),
+            videoRefsOnly: refs => refs.filter(r => r.kind === 'video'),
+            audioRefsOnly: refs => refs.filter(r => r.kind === 'audio'),
+            settings: Object.assign({
+                videoProvider: 'soonstudio',
+                videoModel: 'higgsfield-v1',
+                videoDuration: 5,
+                videoResolution: '720p',
+                videoAspect: '16:9',
+                videoMultimodal: false,
+            }, initial),
+        });
+        vm.runInContext(extractBlock('function videoProviderById(', 'function optionHtml('), ctx);
+        return ctx;
+    };
+
+    // 1) Higgsfield hides resolution, aspect, duration, and warns about unsupported video/audio
+    const hf = makeCtx({ videoModel: 'higgsfield-v1' }, { images: 1, videos: 1, audios: 1 });
+    assert.equal(hf.renderVideoResolutionControl(), '');
+    assert.equal(hf.renderVideoAspectControl(), '');
+    assert.equal(hf.renderVideoDurationControl(), '');
+    const hfNotice = hf.renderVideoUnsupportedMediaNotice();
+    assert.match(hfNotice, /参考视频/);
+    assert.match(hfNotice, /音频/);
+    const hfToggles = hf.renderVideoCapabilityToggles('soonstudio', 'higgsfield-v1');
+    assert.match(hfToggles, /videoEnhancePrompt/);
+    assert.doesNotMatch(hfToggles, /videoGenerateAudio|videoWatermark|videoUseFrameRoles/);
+
+    // 2) MiniMax V1 (Hailuo) hides aspect ratio and renders discrete 6s / 10s without custom input
+    const mm1 = makeCtx({ videoModel: 'MiniMax-Hailuo-02', videoDuration: 7 });
+    assert.equal(mm1.renderVideoAspectControl(), '');
+    const mm1Dur = mm1.renderVideoDurationControl();
+    assert.equal(mm1.settings.videoDuration, 6);
+    assert.match(mm1Dur, /data-smart-value="6"/);
+    assert.match(mm1Dur, /data-smart-value="10"/);
+    assert.doesNotMatch(mm1Dur, /duration-custom/);
+
+    // 3) MiniMax V2 (H3) keeps aspect, multimodal, frameRoles, and 5..15s (<=10s at 1080p)
+    const mm2 = makeCtx({ videoModel: 'MiniMax-H3-Pro', videoResolution: '1080p', videoDuration: 15 });
+    assert.match(mm2.renderVideoAspectControl(), /data-smart-value="adaptive"/);
+    assert.match(mm2.renderVideoDurationControl(), /min="5" max="10"/);
+
+    // 4) Kling / Vidu / Qwen hide aspect on I2V, show restricted ratios on T2V, and use discrete durations
+    for (const [mdl, expectedQuick, allowRatio43] of [
+        ['kling-v2-1', [5, 10], false],
+        ['viduq2', [4, 5, 8], false],
+        ['wan2.6-t2v', [5, 10], true],
+    ]) {
+        const t2v = makeCtx({ videoModel: mdl }, { images: 0, videos: 0, audios: 0 });
+        const arHtml = t2v.renderVideoAspectControl();
+        assert.match(arHtml, /data-smart-value="16:9"/);
+        assert.doesNotMatch(arHtml, /data-smart-value="21:9"/);
+        if (allowRatio43) assert.match(arHtml, /data-smart-value="4:3"/);
+        else assert.doesNotMatch(arHtml, /data-smart-value="4:3"/);
+        const durHtml = t2v.renderVideoDurationControl();
+        assert.doesNotMatch(durHtml, /duration-custom/);
+        for (const q of expectedQuick) assert.match(durHtml, new RegExp(`data-smart-value="${q}"`));
+
+        const i2v = makeCtx({ videoModel: mdl }, { images: 1, videos: 0, audios: 0 });
+        assert.equal(i2v.renderVideoAspectControl(), '');
+    }
+
+    // 5) Seedance hides aspect on pure I2V, shows on T2V or multimodal
+    const sdPureI2v = makeCtx({ videoModel: 'doubao-seedance-1-5-pro', videoMultimodal: false }, { images: 1, videos: 0, audios: 0 });
+    assert.equal(sdPureI2v.renderVideoAspectControl(), '');
+    const sdMm = makeCtx({ videoModel: 'doubao-seedance-1-5-pro', videoMultimodal: true }, { images: 1, videos: 0, audios: 0 });
+    assert.match(sdMm.renderVideoAspectControl(), /data-smart-value="adaptive"/);
+
+    // 6) Unknown future SoonStudio video model uses v2_generic safely
+    const future = makeCtx({ videoModel: 'future-video-99' });
+    assert.equal(future.soonStudioVideoRouteForUi('soonstudio', 'future-video-99'), 'v2_generic');
+    assert.match(future.renderVideoResolutionControl(), /data-smart-value="1080p"/);
+    assert.match(future.renderVideoAspectControl(), /data-smart-value="16:9"/);
+    assert.match(future.renderVideoDurationControl(), /duration-custom/);
+
+    // 7) Explicit model_protocols override drives capability visibility
+    const overridden = makeCtx({ videoModel: 'my-custom-kling' });
+    assert.equal(overridden.soonStudioVideoRouteForUi('soonstudio', 'my-custom-kling'), 'higgsfield');
+    assert.equal(overridden.renderVideoResolutionControl(), '');
+    assert.equal(overridden.renderVideoAspectControl(), '');
+    assert.equal(overridden.renderVideoDurationControl(), '');
+});
+
+test('api-settings.html and api-settings.js align SoonStudio endpoints, account panel, catalog names and per-model routes', () => {
+    const apiSettingsSrc = fs.readFileSync(path.join(__dirname, '../static/js/api-settings.js'), 'utf8');
+    const apiSettingsHtml = fs.readFileSync(path.join(__dirname, '../static/api-settings.html'), 'utf8');
+
+    assert.match(apiSettingsHtml, /src="\/static\/js\/api-settings\.js\?v=[0-9.]+"/);
+    assert.doesNotMatch(apiSettingsHtml, /value="https:\/\/api-cn\.soonstudio\.ai\/v1"/);
+    assert.match(apiSettingsHtml, /id="soonStudioAccountBlock"/);
+    assert.match(apiSettingsHtml, /id="soonStudioGroupOptions"/);
+    assert.match(apiSettingsHtml, /id="soonStudioTaskIdInput"/);
+    assert.match(apiSettingsHtml, /onclick="loadSoonStudioSummary\(\)"/);
+    assert.match(apiSettingsHtml, /onclick="loadSoonStudioCatalog\(\)"/);
+
+    const routesStart = apiSettingsSrc.indexOf('const SOONSTUDIO_IMAGE_ROUTE_OPTIONS = [');
+    const helperEnd = apiSettingsSrc.indexOf('function selectSoonStudioEndpoint(');
+    const displayStart = apiSettingsSrc.indexOf('function modelDisplayName(');
+    const displayEnd = apiSettingsSrc.indexOf('function providerModelBadge(');
+    assert.notEqual(routesStart, -1);
+    assert.notEqual(helperEnd, -1);
+    assert.notEqual(displayStart, -1);
+    assert.notEqual(displayEnd, -1);
+
+    const ctx = vm.createContext({
+        URL,
+        providers: [],
+        lastFetchedModelNames: { 'wan2.6-t2v': '万相 2.6 文生视频' },
+        escapeHtml: s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])),
+        providerSupportsModelProtocol: () => true,
+        isRunningHubLike: () => false,
+        runningHubReadableModelName: m => m,
+    });
+    vm.runInContext(
+        apiSettingsSrc.slice(routesStart, helperEnd) + '\n' +
+        apiSettingsSrc.slice(displayStart, displayEnd),
+        ctx
+    );
+
+    const soonProvider = { id: 'soonstudio', base_url: 'https://api.soonstudio.ai/v1', model_protocols: {}, model_names: {} };
+    assert.equal(ctx.isSoonStudioProvider({ base_url: 'https://api-cn.soonstudio.ai/v1' }), true);
+    assert.equal(ctx.modelDisplayName('wan2.6-t2v', soonProvider), '万相 2.6 文生视频');
+
+    const vidSelect = ctx.modelProtocolSelectHtml('video', 0, 'kling-v2-1', soonProvider);
+    assert.match(vidSelect, /value="soonstudio-kling"/);
+    assert.match(vidSelect, /value="soonstudio-v2"/);
+    assert.match(vidSelect, /value="soonstudio-fal"/);
+    const chatSelect = ctx.modelProtocolSelectHtml('chat', 0, 'gpt-5.4', soonProvider);
+    assert.match(chatSelect, /value="soonstudio-responses"/);
 });

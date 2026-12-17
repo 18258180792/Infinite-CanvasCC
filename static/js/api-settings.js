@@ -8,6 +8,10 @@ const idInput = document.getElementById('idInput');
 const baseInput = document.getElementById('baseInput');
 const soonStudioEndpointRow = document.getElementById('soonStudioEndpointRow');
 const soonStudioEndpointInput = document.getElementById('soonStudioEndpointInput');
+const soonStudioAccountBlock = document.getElementById('soonStudioAccountBlock');
+const soonStudioTaskIdInput = document.getElementById('soonStudioTaskIdInput');
+const soonStudioSummaryResult = document.getElementById('soonStudioSummaryResult');
+const soonStudioGroupOptions = document.getElementById('soonStudioGroupOptions');
 const protocolInput = document.getElementById('protocolInput');
 const imageRequestModeInput = document.getElementById('imageRequestModeInput');
 const imageEditRouteInput = document.getElementById('imageEditRouteInput');
@@ -2611,6 +2615,15 @@ function renderEditor(){
         runninghubConfigBlock.hidden = !isRunningHub;
         runninghubConfigBlock.style.display = isRunningHub ? 'flex' : 'none';
     }
+    const isSoon = isSoonStudioProvider(item) && !isSoonStudioRunwareProvider(item);
+    if(soonStudioAccountBlock){
+        soonStudioAccountBlock.hidden = !isSoon;
+        soonStudioAccountBlock.style.display = isSoon ? 'flex' : 'none';
+        if(soonStudioSummaryResult){
+            const cached = soonStudioSummaryCache[item.id];
+            soonStudioSummaryResult.innerHTML = cached || '点击上方按钮查询 SoonStudio 余额、可用分组与近期请求对账。';
+        }
+    }
     if(!isRunningHub){
         if(rhPasteInput) rhPasteInput.value = '';
         if(rhAppsList) rhAppsList.innerHTML = '';
@@ -3170,6 +3183,16 @@ async function testConnection(){
 let lastFetchedAll = [];          // 全部模型 id 列表
 let lastFetchedSuggestion = null; // 后端自动分类建议
 let lastFetchedModelNames = {};   // {模型 id: 展示名}
+let lastFetchedModelGroups = {};  // {模型 id: 推荐分组}
+let lastFetchedModelRoutes = {};  // {模型 id: 默认通道}
+let lastFetchedSoonStudioGroups = [];
+const soonStudioSummaryCache = {};
+
+function syncSoonStudioGroupDatalist(groups){
+    if(!soonStudioGroupOptions) return;
+    const list = unique([...(groups || []), ...(lastFetchedSoonStudioGroups || [])].filter(Boolean));
+    soonStudioGroupOptions.innerHTML = list.map(g => `<option value="${escapeAttr(g)}"></option>`).join('');
+}
 
 function setFetchedModelState(data){
     lastFetchedAll = Array.isArray(data?.all) ? data.all : [];
@@ -3178,7 +3201,14 @@ function setFetchedModelState(data){
         chat: new Set(data?.chat_models || []),
         video: new Set(data?.video_models || []),
     };
-    lastFetchedModelNames = (data?.model_names && typeof data.model_names === 'object') ? {...data.model_names} : {};
+    lastFetchedModelNames = {
+        ...((data?.model_names_hint && typeof data.model_names_hint === 'object') ? data.model_names_hint : {}),
+        ...((data?.model_names && typeof data.model_names === 'object') ? data.model_names : {}),
+    };
+    lastFetchedModelGroups = (data?.model_groups_hint && typeof data.model_groups_hint === 'object') ? {...data.model_groups_hint} : {};
+    lastFetchedModelRoutes = (data?.model_routes_hint && typeof data.model_routes_hint === 'object') ? {...data.model_routes_hint} : {};
+    lastFetchedSoonStudioGroups = Array.isArray(data?.soonstudio_groups) ? [...data.soonstudio_groups] : [];
+    syncSoonStudioGroupDatalist(lastFetchedSoonStudioGroups);
 }
 const RH_KNOWN_MODEL_LABELS = {
     'gpt-image-2.0/text-to-image-channel-low-price':'全能图片G2 · 文生图 · 低价渠道版',
@@ -3240,7 +3270,14 @@ function runningHubReadableModelName(model, item){
     return raw;
 }
 function modelDisplayName(model, item){
-    return isRunningHubLike(item) ? runningHubReadableModelName(model, item) : String(model || '');
+    const raw = String(model || '').trim();
+    if(!raw) return '';
+    if(isRunningHubLike(item)) return runningHubReadableModelName(raw, item);
+    const saved = item?.model_names && typeof item.model_names === 'object' ? item.model_names[raw] : '';
+    if(saved && saved !== raw) return saved;
+    const fetched = lastFetchedModelNames?.[raw];
+    if(fetched && fetched !== raw) return fetched;
+    return raw;
 }
 function providerModelBadge(model, label){
     const text = `${model || ''} ${label || ''}`.toLowerCase();
@@ -3476,19 +3513,24 @@ async function applyModelPicker(){
     const item = provider(); if(!item) return;
     const image = [], chat = [], video = [];
     const modelNames = {};
+    const existingGroups = (item.model_groups && typeof item.model_groups === 'object') ? {...item.model_groups} : {};
     Object.entries(pickerState.selected).forEach(([id, sel]) => {
         if(!sel) return;
         const cat = pickerState.category[id];
         if(cat === 'image') image.push(id);
         else if(cat === 'video') video.push(id);
         else chat.push(id);
-        const label = modelDisplayName(id, item);
+        const label = modelDisplayName(id, item) || lastFetchedModelNames?.[id] || '';
         if(label && label !== id) modelNames[id] = label;
+        if(!existingGroups[id] && lastFetchedModelGroups?.[id]){
+            existingGroups[id] = lastFetchedModelGroups[id];
+        }
     });
     item.image_models = image;
     item.chat_models = chat;
     item.video_models = video;
     item.model_names = modelNames;
+    if(Object.keys(existingGroups).length) item.model_groups = existingGroups;
     renderModels('image'); renderModels('chat'); renderModels('video');
     renderMsLoras();
     closeModelPicker();
@@ -3517,11 +3559,55 @@ const FIXED_PROTOCOL_PROVIDER_IDS = new Set(['modelscope', 'volcengine', 'runnin
 function providerSupportsModelProtocol(item){
     return Boolean(item) && !FIXED_PROTOCOL_PROVIDER_IDS.has(item.id);
 }
+const SOONSTUDIO_IMAGE_ROUTE_OPTIONS = [
+    ['openai', 'OpenAI /v1/images'],
+    ['gemini', 'Gemini Native'],
+    ['soonstudio-fal', 'Fal (/fal/...)'],
+    ['soonstudio-runware', 'Runware (/runware/v1)'],
+];
+const SOONSTUDIO_CHAT_ROUTE_OPTIONS = [
+    ['openai', 'Chat (/v1/chat/completions)'],
+    ['soonstudio-responses', 'Responses (/v1/responses)'],
+    ['gemini', 'Gemini Native'],
+];
+const SOONSTUDIO_VIDEO_ROUTE_OPTIONS = [
+    ['soonstudio-v2', '通用 (/v2/videos)'],
+    ['soonstudio-kling', '可灵官方 (/kling/v1)'],
+    ['soonstudio-vidu', 'Vidu 官方 (/vidu/v2)'],
+    ['soonstudio-minimax-v2', 'MiniMax V2 (H3)'],
+    ['soonstudio-minimax-v1', 'MiniMax V1 (Hailuo)'],
+    ['soonstudio-seedance', 'Seedance 官方 (/seedance/v3)'],
+    ['soonstudio-qwen', '万相官方 (/qwen/api/v1)'],
+    ['soonstudio-higgsfield', 'Higgsfield 官方'],
+    ['soonstudio-fal', 'Fal (/fal/...)'],
+    ['soonstudio-runware', 'Runware (/runware/v1)'],
+    ['soonstudio-openrouter', 'OpenRouter (/openrouter)'],
+];
+const SOONSTUDIO_ALLOWED_MODEL_PROTOCOLS = new Set([
+    'openai', 'gemini',
+    'soonstudio-v2', 'soonstudio-kling', 'soonstudio-vidu',
+    'soonstudio-minimax-v2', 'soonstudio-minimax-v1', 'soonstudio-seedance',
+    'soonstudio-qwen', 'soonstudio-higgsfield', 'soonstudio-fal',
+    'soonstudio-runware', 'soonstudio-openrouter', 'soonstudio-responses',
+]);
+
 function modelProtocolSelectHtml(kind, index, model, item){
-    if(kind === 'video' || !providerSupportsModelProtocol(item)) return '';
+    const isSoon = isSoonStudioProvider(item) && !isSoonStudioRunwareProvider(item);
+    if(!isSoon && (kind === 'video' || !providerSupportsModelProtocol(item))) return '';
     const map = (item.model_protocols && typeof item.model_protocols === 'object') ? item.model_protocols : {};
     const current = String(map[String(model || '').trim()] || '').toLowerCase();
-    const opt = (val, label) => `<option value="${val}" ${current === val ? 'selected' : ''}>${label}</option>`;
+    const opt = (val, label) => `<option value="${val}" ${current === val ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+    if(isSoon){
+        const options = kind === 'video'
+            ? SOONSTUDIO_VIDEO_ROUTE_OPTIONS
+            : kind === 'chat'
+            ? SOONSTUDIO_CHAT_ROUTE_OPTIONS
+            : SOONSTUDIO_IMAGE_ROUTE_OPTIONS;
+        return `<select class="model-protocol-select" title="SoonStudio 通道/协议覆盖，默认自动按模型分流" onchange="updateModelProtocol('${kind}', ${index}, this.value)">
+            <option value="" ${current === '' ? 'selected' : ''}>自动路由</option>
+            ${options.map(([val, label]) => opt(val, label)).join('')}
+        </select>`;
+    }
     return `<select class="model-protocol-select" title="该模型使用的协议，默认跟随平台全局协议" onchange="updateModelProtocol('${kind}', ${index}, this.value)">
         <option value="" ${current === '' ? 'selected' : ''}>默认</option>
         ${opt('openai', 'OpenAI')}
@@ -3544,7 +3630,10 @@ function syncSoonStudioEndpointRow(){
     if(!soonStudioEndpointRow || !soonStudioEndpointInput) return;
     const url = String(baseInput?.value || '').trim().replace(/\/+$/, '');
     soonStudioEndpointRow.hidden = !isSoonStudioProvider({base_url:url});
-    if(!soonStudioEndpointRow.hidden) soonStudioEndpointInput.value = url;
+    if(!soonStudioEndpointRow.hidden){
+        const hasOption = [...soonStudioEndpointInput.options].some(o => o.value === url);
+        soonStudioEndpointInput.value = hasOption ? url : '';
+    }
 }
 function selectSoonStudioEndpoint(value){
     if(!isSoonStudioProvider({base_url:value})) return;
@@ -3552,6 +3641,85 @@ function selectSoonStudioEndpoint(value){
     const item = provider();
     if(item) item.base_url = value;
     clearVerifyResult();
+}
+async function loadSoonStudioSummary(){
+    const item = provider();
+    if(!item || !soonStudioSummaryResult) return;
+    const btn = document.getElementById('soonStudioSummaryBtn');
+    const baseUrl = String(baseInput?.value || item.base_url || '').trim();
+    const apiKey = currentProviderApiKey(item);
+    const taskId = String(soonStudioTaskIdInput?.value || '').trim();
+    if(btn){ btn.disabled = true; btn.querySelector('span').textContent = '查询中...'; }
+    soonStudioSummaryResult.textContent = '正在查询 SoonStudio 余额、分组与用量…';
+    try {
+        const data = await fetch('/api/providers/soonstudio/summary', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ provider_id: item.id, base_url: baseUrl, api_key: apiKey, task_id: taskId }),
+        }).then(async r => {
+            if(!r.ok) throw new Error((await r.json()).detail || '查询失败');
+            return r.json();
+        });
+        const parts = [];
+        const bal = data.balance;
+        if(bal){
+            const rem = bal.remaining !== null && bal.remaining !== undefined ? `${bal.remaining} ${bal.currency || ''}`.trim() : '未知';
+            const used = bal.used !== null && bal.used !== undefined ? ` · 已用 ${bal.used}` : '';
+            parts.push(`<div><strong>可用余额</strong>：${escapeHtml(rem)}${escapeHtml(used)}</div>`);
+        }
+        const groups = Array.isArray(data.groups) ? data.groups : [];
+        if(groups.length){
+            lastFetchedSoonStudioGroups = groups;
+            syncSoonStudioGroupDatalist(groups);
+            parts.push(`<div><strong>可用分组 (${groups.length})</strong>：${groups.map(g => `<code>${escapeHtml(g)}</code>`).join(' ')}</div>`);
+        }
+        const recs = Array.isArray(data.usage?.records) ? data.usage.records : [];
+        if(taskId){
+            parts.push(`<div><strong>任务对账 (${escapeHtml(taskId)})</strong>：命中 ${recs.length} 条记录</div>`);
+        } else if(data.usage){
+            parts.push(`<div><strong>近期用量记录</strong>：${recs.length || Number(data.usage.total || 0)} 条</div>`);
+        }
+        const html = parts.join('') || '接口已响应，暂无可展示明细。';
+        soonStudioSummaryCache[item.id] = html;
+        soonStudioSummaryResult.innerHTML = html;
+    } catch(e){
+        soonStudioSummaryResult.innerHTML = `<span style="color:#b45309">⚠ ${escapeHtml(e.message || String(e))}</span>`;
+    } finally {
+        if(btn){ btn.disabled = false; btn.querySelector('span').textContent = '查询余额与用量'; }
+    }
+}
+async function loadSoonStudioCatalog(){
+    const item = provider();
+    if(!item || !soonStudioSummaryResult) return;
+    const btn = document.getElementById('soonStudioCatalogBtn');
+    const baseUrl = String(baseInput?.value || item.base_url || '').trim();
+    const apiKey = currentProviderApiKey(item);
+    if(btn){ btn.disabled = true; btn.querySelector('span').textContent = '加载中...'; }
+    soonStudioSummaryResult.textContent = '正在加载 /v1/model-catalog 目录与分组…';
+    try {
+        const data = await fetch('/api/providers/soonstudio/catalog', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ provider_id: item.id, base_url: baseUrl, api_key: apiKey }),
+        }).then(async r => {
+            if(!r.ok) throw new Error((await r.json()).detail || '加载目录失败');
+            return r.json();
+        });
+        const groups = Array.isArray(data.groups) ? data.groups : [];
+        if(groups.length){
+            lastFetchedSoonStudioGroups = groups;
+            syncSoonStudioGroupDatalist(groups);
+        }
+        const g = data.grouped || {};
+        const html = `<div><strong>目录共 ${Number(data.total || 0)} 个模型</strong>：生图 ${(g.image || []).length} / 对话 ${(g.chat || []).length} / 视频 ${(g.video || []).length}</div>`
+            + (groups.length ? `<div><strong>目录分组</strong>：${groups.map(x => `<code>${escapeHtml(x)}</code>`).join(' ')}</div>` : '');
+        soonStudioSummaryCache[item.id] = html;
+        soonStudioSummaryResult.innerHTML = html;
+    } catch(e){
+        soonStudioSummaryResult.innerHTML = `<span style="color:#b45309">⚠ ${escapeHtml(e.message || String(e))}</span>`;
+    } finally {
+        if(btn){ btn.disabled = false; btn.querySelector('span').textContent = '查看目录分组'; }
+    }
 }
 function renderModels(kind){
     const item = provider();
@@ -3562,7 +3730,8 @@ function renderModels(kind){
         list.innerHTML = `<div class="empty">${tr('api.noModels')}</div>`;
         return;
     }
-    const showProtocol = kind !== 'video' && providerSupportsModelProtocol(item);
+    const isSoon = isSoonStudioProvider(item) && !isSoonStudioRunwareProvider(item);
+    const showProtocol = isSoon || (kind !== 'video' && providerSupportsModelProtocol(item));
     list.innerHTML = models.map((model, index) => {
         const label = modelDisplayName(model, item);
         return `
@@ -3570,7 +3739,7 @@ function renderModels(kind){
                 <div class="model-id-field">
                     ${label && label !== model ? `<div class="model-display-name">${escapeHtml(label)}</div>` : ''}
                     <input value="${escapeAttr(model)}" oninput="updateModel('${kind}', ${index}, this.value)">
-                    ${isSoonStudioProvider(item) ? `<label class="model-group-field"><span>${escapeHtml(tr('api.modelGroup'))}</span><input value="${escapeAttr(item.model_groups?.[model] || '')}" placeholder="${escapeAttr(tr('api.defaultGroup'))}" title="${escapeAttr(tr('api.modelGroupHint'))}" oninput="updateModelGroup('${kind}', ${index}, this.value)"></label>` : ''}
+                    ${isSoonStudioProvider(item) ? `<label class="model-group-field"><span>${escapeHtml(tr('api.modelGroup'))}</span><input list="soonStudioGroupOptions" value="${escapeAttr(item.model_groups?.[model] || '')}" placeholder="${escapeAttr(tr('api.defaultGroup'))}" title="${escapeAttr(tr('api.modelGroupHint'))}" oninput="updateModelGroup('${kind}', ${index}, this.value)"></label>` : ''}
                 </div>
                 ${modelProtocolSelectHtml(kind, index, model, item)}
                 <button class="icon-btn" type="button" onclick="removeModel('${kind}', ${index})" title="删除"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
@@ -3833,7 +4002,7 @@ function updateModelProtocol(kind, index, value){
     if(!name) return;
     if(!item.model_protocols || typeof item.model_protocols !== 'object') item.model_protocols = {};
     const proto = String(value || '').trim().toLowerCase();
-    if(proto === 'openai' || proto === 'gemini'){
+    if(SOONSTUDIO_ALLOWED_MODEL_PROTOCOLS.has(proto)){
         item.model_protocols[name] = proto;
     } else {
         delete item.model_protocols[name];

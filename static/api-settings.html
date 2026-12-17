@@ -16,13 +16,13 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.16.3.1794902612"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.12.16.3.1794902611"></script>
-    <script src="/static/js/theme.js?v=2026.12.16.3.1795234217"></script>
-    <script src="/static/js/i18n.js?v=2026.12.16.3.1797340602"></script>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.16.3.1795232862">
-    <link rel="stylesheet" href="/static/css/api-settings.css?v=2026.12.16.3.1795234108">
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.16.3.1797329550">
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.17.1.1794902612"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.12.17.1.1794902611"></script>
+    <script src="/static/js/theme.js?v=2026.12.17.1.1795234217"></script>
+    <script src="/static/js/i18n.js?v=2026.12.17.1.1797340602"></script>
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.17.1.1795232862">
+    <link rel="stylesheet" href="/static/css/api-settings.css?v=2026.12.17.1.1795234108">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.17.1.1797329550">
 </head>
 <body>
     <div class="page">
@@ -148,7 +148,6 @@
                                     <span data-i18n="api.soonstudioEndpoint">SoonStudio 线路</span>
                                     <select id="soonStudioEndpointInput" onchange="selectSoonStudioEndpoint(this.value)" title="SoonStudio API 线路">
                                         <option value="https://api.soonstudio.ai/v1" data-i18n="api.soonstudioDefault">默认</option>
-                                        <option value="https://api-cn.soonstudio.ai/v1" data-i18n="api.soonstudioCn">中国大陆</option>
                                         <option value="https://api-hk.soonstudio.ai/v1" data-i18n="api.soonstudioHk">香港</option>
                                         <option value="https://api-us.soonstudio.ai/v1" data-i18n="api.soonstudioUs">美西</option>
                                         <option value="https://api.soonstudio.ai/runware" data-i18n="api.soonstudioRunware">Runware 独立通道</option>
@@ -362,6 +361,22 @@
                             </div>
                             <div id="verifyResult" style="display:none;padding:2px 0;grid-column:1/-1"></div>
                         </div>
+                    </section>
+
+                    <datalist id="soonStudioGroupOptions"></datalist>
+                    <section id="soonStudioAccountBlock" class="block soonstudio-account-block" hidden>
+                        <div class="block-head">
+                            <div>
+                                <div class="block-title">SoonStudio 账户与目录</div>
+                                <div class="block-desc">查询实时余额 (/v1/account/balance)、可用分组 (/v1/model-groups) 与密钥用量/对账 (/v1/api-key/usage)。</div>
+                            </div>
+                        </div>
+                        <div class="rh-paste-row" style="gap:8px;flex-wrap:wrap">
+                            <input id="soonStudioTaskIdInput" class="rh-paste-input" type="text" placeholder="可选：输入 X-Studio-Task-Id 进行单任务对账">
+                            <button id="soonStudioSummaryBtn" class="btn" type="button" onclick="loadSoonStudioSummary()"><span>查询余额与用量</span></button>
+                            <button id="soonStudioCatalogBtn" class="btn" type="button" onclick="loadSoonStudioCatalog()"><span>查看目录分组</span></button>
+                        </div>
+                        <div id="soonStudioSummaryResult" style="font-size:12px;color:var(--muted);line-height:1.5">点击上方按钮查询 SoonStudio 余额、可用分组与近期请求对账。</div>
                     </section>
 
                     <section id="runninghubConfigBlock" class="block runninghub-config-block" hidden>
@@ -656,6 +671,6 @@
         </div>
     </div>
 
-    <script src="/static/js/api-settings.js?v=2026.12.16.3.1797354644"></script>
+    <script src="/static/js/api-settings.js?v=2026.12.17.1.1797477979"></script>
 </body>
 </html>

@@ -3298,12 +3298,14 @@ function syncJimengVideoModelPillForRefs(){
 }
 let _lastVideoInputModeRefSig = null;
 function syncVideoInputModePillForRefs(){
-    if(settings.engine !== 'api' || settings.apiKind !== 'video' || !supportsSoonStudioVideoInputMode(settings.videoProvider, settings.videoModel)){
+    if(!['api', 'volcengine'].includes(settings.engine) || settings.apiKind !== 'video'){
         _lastVideoInputModeRefSig = null;
         return;
     }
-    const count = connectedVideoInputCount();
-    const sig = `${settings.videoProvider || ''}|${settings.videoModel || ''}|${count}`;
+    const counts = typeof connectedVideoMediaCounts === 'function'
+        ? connectedVideoMediaCounts()
+        : { images: 0, videos: connectedVideoInputCount(), audios: 0 };
+    const sig = `${settings.videoProvider || ''}|${settings.videoModel || ''}|${settings.videoMultimodal ? 1 : 0}|${counts.images},${counts.videos},${counts.audios}`;
     if(sig === _lastVideoInputModeRefSig) return;
     _lastVideoInputModeRefSig = sig;
     scheduleDynamicParamsRefresh(80);
@@ -3352,7 +3354,7 @@ function videoApiProviders(){
     return [{id:'comfly', name:'Comfly', video_models:DEFAULT_VIDEO_MODELS, enabled:true}];
 }
 function videoProviderById(providerId){
-    if(providerId === 'volcengine') return volcengineProvider();
+    if(providerId === 'volcengine') return typeof volcengineProvider === 'function' ? volcengineProvider() : null;
     return videoApiProviders().find(p => p.id === providerId) || videoApiProviders()[0] || null;
 }
 function providerVideoModels(providerId){
@@ -3374,6 +3376,71 @@ const SOONSTUDIO_RUNWARE_FRIENDLY_NAMES = {
     'alibaba:happywan@0': 'HappyWan',
     'bytedance/seedance-2.5-flash': 'Seedance 2.5 Flash',
 };
+const SOONSTUDIO_FAL_PREFIXES_UI = [
+    'fal-ai/', 'lightricks/', 'bria/', 'pixverse/', 'luma/', 'veed/',
+    'heygen/', 'ideogram/', 'reve/', 'kling-video/', 'fal/',
+];
+const SOONSTUDIO_VIDEO_ROUTE_OVERRIDE_UI = {
+    'soonstudio-runware': 'runware',
+    'soonstudio-fal': 'fal',
+    'soonstudio-openrouter': 'openrouter',
+    'soonstudio-kling': 'kling',
+    'soonstudio-vidu': 'vidu',
+    'soonstudio-minimax-v2': 'minimax_v2',
+    'soonstudio-minimax-v1': 'minimax_v1',
+    'soonstudio-seedance': 'seedance',
+    'soonstudio-qwen': 'qwen',
+    'soonstudio-higgsfield': 'higgsfield',
+    'soonstudio-v2': 'v2_generic',
+};
+function isSoonStudioVideoProvider(providerId){
+    const pid = String(providerId || '').trim().toLowerCase();
+    if(!pid || pid === 'volcengine') return false;
+    if(pid === 'soonstudio' || pid.startsWith('soonstudio-')) return true;
+    const provider = typeof videoProviderById === 'function' ? videoProviderById(providerId) : null;
+    const baseUrl = String(provider?.base_url || '').trim().toLowerCase();
+    return baseUrl.includes('soonstudio.ai');
+}
+function soonStudioVideoRouteForUi(providerId, model){
+    if(!isSoonStudioVideoProvider(providerId)) return '';
+    const pid = String(providerId || '').trim().toLowerCase();
+    const raw = String(model || '').trim();
+    const m = raw.toLowerCase();
+    const provider = (pid && pid !== 'volcengine' && typeof videoProviderById === 'function')
+        ? videoProviderById(providerId)
+        : null;
+    const override = String(provider?.model_protocols?.[raw] || '').trim().toLowerCase();
+    if(SOONSTUDIO_VIDEO_ROUTE_OVERRIDE_UI[override]) return SOONSTUDIO_VIDEO_ROUTE_OVERRIDE_UI[override];
+    const baseUrl = String(provider?.base_url || '').trim().toLowerCase();
+    if(baseUrl.includes('/runware') || (m.includes(':') && m.includes('@'))) return 'runware';
+    if(SOONSTUDIO_FAL_PREFIXES_UI.some(prefix => m.startsWith(prefix))) return 'fal';
+    if(m.includes('/')) return 'openrouter';
+    if(m.startsWith('higgsfield')) return 'higgsfield';
+    if(/(^|[^a-z])kling([^a-z]|$)/.test(m) && m !== 'kling-4.0') return 'kling';
+    if(/^vidu/.test(m) || /viduq\d/.test(m)) return 'vidu';
+    if(/minimax|hailuo|i2v-01|t2v-01|s2v-01/.test(m) && !/speech|tts|voice|t2a|minimax-m\d/.test(m)){
+        return /^minimax-h\d/.test(m) ? 'minimax_v2' : 'minimax_v1';
+    }
+    if(/doubao-seedance|seedance/.test(m) && !/seedream|seed-audio|seed-tts|seededit/.test(m)) return 'seedance';
+    if((/^(?:wanx?|wan)\d/.test(m) || /wanx2|wan2\.\d|-t2v|-i2v|-kf2v|-r2v|-s2v/.test(m)) && !/wan\d.*image/.test(m)) return 'qwen';
+    return 'v2_generic';
+}
+function connectedVideoMediaCounts(){
+    try {
+        const node = (typeof activeComposerNode === 'function' ? activeComposerNode() : null)
+            || (typeof selectedNode === 'function' ? selectedNode() : null);
+        if(!node || typeof visibleReferenceImagesFor !== 'function') return { images: 0, videos: 0, audios: 0 };
+        const refs = visibleReferenceImagesFor(node);
+        const curSettings = (typeof settings === 'object' && settings) ? settings : {};
+        const effective = typeof applyUploadedUrlsToSmartRefs === 'function' ? applyUploadedUrlsToSmartRefs(refs, curSettings) : refs;
+        const images = typeof imageRefsOnly === 'function' ? imageRefsOnly(effective).length : 0;
+        const videos = typeof videoRefsOnly === 'function' ? videoRefsOnly(effective).length : 0;
+        const audios = typeof audioRefsOnly === 'function' ? audioRefsOnly(effective).length : 0;
+        return { images, videos, audios };
+    } catch(e) {
+        return { images: 0, videos: 0, audios: 0 };
+    }
+}
 function videoModelDisplayLabel(providerId, model){
     const key = String(model || '').trim();
     if(!key) return '';
@@ -3387,38 +3454,68 @@ function videoModelDisplayLabel(providerId, model){
     }
     return key;
 }
-function videoModelDurationSpec(model, resolution=''){
+function videoModelDurationSpec(model, resolution='', providerId=(typeof settings === 'object' && settings ? settings.videoProvider : '')){
     const lower = String(model || '').trim().toLowerCase();
     const resLower = String(resolution || '').trim().toLowerCase();
     if(lower === 'minimax-h3'){
         const maxSec = resLower === '1080p' ? 10 : 15;
-        return { min:1, max:maxSec, quick: resLower === '1080p' ? [3, 5, 8, 10] : [3, 5, 8, 10, 12, 15] };
+        return { min:1, max:maxSec, quick: resLower === '1080p' ? [3, 5, 8, 10] : [3, 5, 8, 10, 12, 15], allowCustom:true };
     }
     if(lower === 'alibaba:happywan@0'){
-        return { min:2, max:45, quick:[5, 8, 10, 15, 20, 30, 45], allowAuto:true };
+        return { min:2, max:45, quick:[5, 8, 10, 15, 20, 30, 45], allowAuto:true, allowCustom:true };
     }
     if(lower === 'happywan' || lower.startsWith('klingai:kling-video@4.5')){
         const minSec = lower.startsWith('klingai:kling-video@4.5') ? 3 : 2;
-        return { min:minSec, max:45, quick:[5, 8, 10, 15, 20, 30, 45] };
+        return { min:minSec, max:45, quick:[5, 8, 10, 15, 20, 30, 45], allowCustom:true };
     }
     if(lower.startsWith('klingai:kling-video@4.0-flash')){
-        return { min:3, max:20, quick:[3, 5, 8, 10, 15, 20] };
+        return { min:3, max:20, quick:[3, 5, 8, 10, 15, 20], allowCustom:true };
     }
     if(lower.startsWith('klingai:kling-video@4.0')){
-        return { min:3, max:30, quick:[3, 5, 8, 10, 15, 20, 30] };
+        return { min:3, max:30, quick:[3, 5, 8, 10, 15, 20, 30], allowCustom:true };
     }
     if(lower.startsWith('klingai:kling-video@3')){
-        return { min:3, max:15, quick:[3, 5, 8, 10, 15] };
+        return { min:3, max:15, quick:[3, 5, 8, 10, 15], allowCustom:true };
     }
     if(lower === 'bytedance/seedance-2.5-flash'){
-        return { min:4, max:30, quick:[4, 5, 8, 10, 15, 20, 30], allowAuto:true };
+        return { min:4, max:30, quick:[4, 5, 8, 10, 15, 20, 30], allowAuto:true, allowCustom:true };
     }
     if(lower.includes(':') && lower.includes('@')){
-        return { min:2, max:30, quick:[3, 5, 8, 10, 15, 20] };
+        return { min:2, max:30, quick:[3, 5, 8, 10, 15, 20], allowCustom:true };
     }
-    return { min:1, max:60, quick:[3, 4, 5, 6, 8, 10, 12, 15] };
+    const ssRoute = soonStudioVideoRouteForUi(providerId, model);
+    if(ssRoute === 'higgsfield'){
+        return { min:5, max:5, quick:[], allowCustom:false, hidden:true };
+    }
+    if(ssRoute === 'kling'){
+        return { min:5, max:10, quick:[5, 10], allowCustom:false };
+    }
+    if(ssRoute === 'vidu'){
+        return { min:4, max:8, quick:[4, 5, 8], allowCustom:false };
+    }
+    if(ssRoute === 'minimax_v1'){
+        return { min:6, max:10, quick:[6, 10], allowCustom:false };
+    }
+    if(ssRoute === 'minimax_v2'){
+        const maxSec = resLower === '1080p' ? 10 : 15;
+        return { min:5, max:maxSec, quick: resLower === '1080p' ? [5, 8, 10] : [5, 8, 10, 12, 15], allowCustom:true };
+    }
+    if(ssRoute === 'qwen'){
+        return { min:5, max:10, quick:[5, 10], allowCustom:false };
+    }
+    if(ssRoute === 'seedance'){
+        const maxSec = lower.includes('2.5') ? 30 : 15;
+        return {
+            min:4,
+            max:maxSec,
+            quick: lower.includes('2.5') ? [4, 5, 8, 10, 15, 20, 30] : [4, 5, 8, 10, 12, 15],
+            allowAuto:true,
+            allowCustom:true,
+        };
+    }
+    return { min:1, max:60, quick:[3, 4, 5, 6, 8, 10, 12, 15], allowCustom:true };
 }
-function videoModelResolutionOptions(model){
+function videoModelResolutionOptions(model, providerId=(typeof settings === 'object' && settings ? settings.videoProvider : '')){
     const lower = String(model || '').trim().toLowerCase();
     if(lower === 'minimax-h3'){
         return [['', '自动 (768P)'], ['480p', '480P'], ['768p', '768P'], ['1080p', '1080P (≤10s)']];
@@ -3444,7 +3541,38 @@ function videoModelResolutionOptions(model){
     if(lower.includes(':') && lower.includes('@')){
         return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
     }
+    const ssRoute = soonStudioVideoRouteForUi(providerId, model);
+    if(ssRoute === 'higgsfield') return [];
+    if(ssRoute === 'kling') return [['', '自动 (720P)'], ['720p', '720P'], ['1080p', '1080P']];
+    if(ssRoute === 'vidu') return [['', '自动 (720P)'], ['540p', '540P'], ['720p', '720P'], ['1080p', '1080P']];
+    if(ssRoute === 'minimax_v1') return [['', '自动 (768P)'], ['768p', '768P'], ['1080p', '1080P']];
+    if(ssRoute === 'minimax_v2') return [['', '自动 (768P)'], ['480p', '480P'], ['768p', '768P'], ['1080p', '1080P (≤10s)']];
+    if(ssRoute === 'seedance' || ssRoute === 'qwen') return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
     return [['', tr('smart.videoResAuto')], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
+}
+function videoModelAspectOptions(providerId, model, mediaCounts=null){
+    const caps = videoModelCapabilities(providerId, model, mediaCounts);
+    if(!caps.aspectRatio) return [];
+    const baseOptions = [
+        ['16:9','16:9'], ['9:16','9:16'], ['1:1','1:1'], ['4:3','4:3'], ['3:4','3:4'],
+        ['21:9','21:9'], ['9:21','9:21'], ['keep_ratio', tr('smart.videoAspectKeep')], ['adaptive', tr('smart.videoAspectAdaptive')]
+    ];
+    const ssRoute = soonStudioVideoRouteForUi(providerId, model);
+    if(!ssRoute) return baseOptions;
+    if(ssRoute === 'higgsfield' || ssRoute === 'minimax_v1') return [];
+    const allowMap = {
+        kling: new Set(['16:9', '9:16', '1:1']),
+        vidu: new Set(['16:9', '9:16', '1:1']),
+        qwen: new Set(['16:9', '9:16', '1:1', '4:3', '3:4']),
+        seedance: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive']),
+        minimax_v2: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive']),
+        openrouter: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive']),
+        fal: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', '9:21']),
+        runware: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'keep_ratio']),
+        v2_generic: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', '9:21', 'adaptive']),
+    };
+    const allowed = allowMap[ssRoute];
+    return allowed ? baseOptions.filter(([val]) => allowed.has(val)) : baseOptions;
 }
 function renderVideoProviderControl(providers){
     const current = (providers || []).find(p => p.id === settings.videoProvider) || videoProviderById(settings.videoProvider);
@@ -3470,16 +3598,27 @@ function renderVideoModelControl(models){
         </div>
     </div>`;
 }
-function renderVideoDurationControl(){
-    const spec = videoModelDurationSpec(settings.videoModel, settings.videoResolution);
+function renderVideoDurationControl(providerId=settings.videoProvider, model=settings.videoModel, mediaCounts=null){
+    const caps = videoModelCapabilities(providerId, model, mediaCounts);
+    const spec = videoModelDurationSpec(model, settings.videoResolution, providerId);
+    if(!caps.duration || spec.hidden) return '';
     const rawStr = String(settings.videoDuration ?? '').trim().toLowerCase();
     const isAuto = Boolean(spec.allowAuto && rawStr === 'auto');
-    const v = isAuto ? 'auto' : Math.max(spec.min, Math.min(spec.max, Number(settings.videoDuration) || 5));
+    let v = isAuto ? 'auto' : Math.max(spec.min, Math.min(spec.max, Number(settings.videoDuration) || 5));
+    if(!isAuto && spec.allowCustom === false && Array.isArray(spec.quick) && spec.quick.length){
+        v = spec.quick.reduce((best, n) => Math.abs(n - v) < Math.abs(best - v) ? n : best, spec.quick[0]);
+    }
     settings.videoDuration = v;
     const pillLabel = isAuto ? '自动' : `${v}s`;
     const autoButtonHtml = spec.allowAuto
         ? `<button type="button" class="duration-option duration-option-auto ${isAuto ? 'active' : ''}" style="grid-column:1 / -1;" data-smart-param="videoDuration" data-smart-value="auto">自动 (同原视频)</button>`
         : '';
+    const customInputHtml = spec.allowCustom === false
+        ? ''
+        : `<label class="duration-custom">
+                <span>${escapeHtml(tr('smart.custom'))}</span>
+                <input type="number" min="${spec.min}" max="${spec.max}" step="1" data-param="videoDuration" value="${isAuto ? '' : v}" placeholder="${spec.allowAuto ? '自动' : ''}">
+            </label>`;
     return `<div class="smart-control duration-control" title="${escapeHtml(tr('smart.videoDurationTip'))}">
         <button class="smart-pill" type="button"><i data-lucide="timer"></i><span>${escapeHtml(pillLabel)}</span></button>
         <div class="smart-popover compact-popover">
@@ -3488,32 +3627,37 @@ function renderVideoDurationControl(){
                 ${autoButtonHtml}
                 ${spec.quick.map(n => `<button type="button" class="duration-option ${!isAuto && n === v ? 'active' : ''}" data-smart-param="videoDuration" data-smart-value="${n}">${n}s</button>`).join('')}
             </div>
-            <label class="duration-custom">
-                <span>${escapeHtml(tr('smart.custom'))}</span>
-                <input type="number" min="${spec.min}" max="${spec.max}" step="1" data-param="videoDuration" value="${isAuto ? '' : v}" placeholder="${spec.allowAuto ? '自动' : ''}">
-            </label>
+            ${customInputHtml}
         </div>
     </div>`;
 }
-function renderVideoAspectControl(){
-    const options = [
-        ['16:9','16:9'], ['9:16','9:16'], ['1:1','1:1'], ['4:3','4:3'], ['3:4','3:4'],
-        ['21:9','21:9'], ['9:21','9:21'], ['keep_ratio', tr('smart.videoAspectKeep')], ['adaptive', tr('smart.videoAspectAdaptive')]
-    ];
-    const value = settings.videoAspect || '16:9';
+function renderVideoAspectControl(providerId=settings.videoProvider, model=settings.videoModel, mediaCounts=null){
+    const options = videoModelAspectOptions(providerId, model, mediaCounts);
+    if(!options.length) return '';
+    let value = settings.videoAspect || options[0][0] || '16:9';
+    if(!options.some(([optVal]) => optVal === value)){
+        value = options[0][0];
+        settings.videoAspect = value;
+    }
     const labelMap = Object.fromEntries(options);
+    const ratioIconCls = val => (typeof videoAspectIconClass === 'function' ? videoAspectIconClass(val) : '');
     return `<div class="smart-control aspect-control">
         <button class="smart-pill" type="button"><i data-lucide="scan"></i><span>${escapeHtml(labelMap[value] || value)}</span></button>
         <div class="smart-popover">
             <div class="smart-popover-title">${escapeHtml(tr('smart.videoAspect'))}</div>
             <div class="ratio-grid">
-                ${options.map(([v,l]) => `<button type="button" class="ratio-option ${v === value ? 'active' : ''}" data-smart-param="videoAspect" data-smart-value="${escapeHtml(v)}"><span class="ratio-icon ${videoAspectIconClass(v)}"></span><span>${escapeHtml(l)}</span></button>`).join('')}
+                ${options.map(([v,l]) => `<button type="button" class="ratio-option ${v === value ? 'active' : ''}" data-smart-param="videoAspect" data-smart-value="${escapeHtml(v)}"><span class="ratio-icon ${ratioIconCls(v)}"></span><span>${escapeHtml(l)}</span></button>`).join('')}
             </div>
         </div>
     </div>`;
 }
-function renderVideoResolutionControl(){
-    const options = videoModelResolutionOptions(settings.videoModel);
+function renderVideoResolutionControl(providerId=settings.videoProvider, model=settings.videoModel, mediaCounts=null){
+    const caps = videoModelCapabilities(providerId, model, mediaCounts);
+    const options = videoModelResolutionOptions(model, providerId);
+    if(!caps.resolution || !options.length){
+        settings.videoResolution = '';
+        return '';
+    }
     let value = settings.videoResolution || '';
     if(!options.some(([optVal]) => optVal === value)){
         value = '';
@@ -3530,9 +3674,13 @@ function renderVideoResolutionControl(){
         </div>
     </div>`;
 }
-function videoModelCapabilities(providerId, model){
+function videoModelCapabilities(providerId, model, mediaCounts=null){
     const pid = String(providerId || '').trim().toLowerCase();
     const m = String(model || '').trim().toLowerCase();
+    const counts = mediaCounts && typeof mediaCounts === 'object' ? mediaCounts : connectedVideoMediaCounts();
+    const hasImg = Number(counts.images || 0) > 0;
+    const hasVid = Number(counts.videos || 0) > 0;
+    const hasAud = Number(counts.audios || 0) > 0;
     const none = {
         enhancePrompt:false,
         enableUpsample:false,
@@ -3541,7 +3689,13 @@ function videoModelCapabilities(providerId, model){
         watermark:false,
         multimodal:false,
         frameRoles:false,
-        trustedAsset:false
+        trustedAsset:false,
+        resolution:true,
+        aspectRatio:true,
+        duration:true,
+        supportsImageInput:true,
+        supportsVideoInput:true,
+        supportsAudioInput:true
     };
     const all = {
         enhancePrompt:true,
@@ -3551,7 +3705,13 @@ function videoModelCapabilities(providerId, model){
         watermark:true,
         multimodal:true,
         frameRoles:true,
-        trustedAsset:true
+        trustedAsset:true,
+        resolution:true,
+        aspectRatio:true,
+        duration:true,
+        supportsImageInput:true,
+        supportsVideoInput:true,
+        supportsAudioInput:true
     };
     if((typeof isJimengProviderId === 'function' && isJimengProviderId(providerId)) || pid.includes('jimeng')){
         return {...none, multimodal:true, frameRoles:true};
@@ -3563,39 +3723,90 @@ function videoModelCapabilities(providerId, model){
     if(pid === 'volcengine' || baseUrl.includes('volces.com')){
         return {...none, generateAudio:true, cameraFixed:true, watermark:true, multimodal:true, frameRoles:true, trustedAsset:true};
     }
-    if(pid === 'soonstudio' || pid.startsWith('soonstudio-') || baseUrl.includes('soonstudio.ai')){
-        if(m.startsWith('klingai:kling-video@4.5')) return {...none, frameRoles:true};
-        if(m.includes('happywan')) return {...none, generateAudio:true, multimodal:true, frameRoles:true};
-        if(m.includes('seedance')) return {...none, generateAudio:true, multimodal:true, frameRoles:true};
-        return {...none, generateAudio:true, multimodal:true, frameRoles:true};
+    const ssRoute = soonStudioVideoRouteForUi(providerId, model);
+    if(ssRoute){
+        if(ssRoute === 'runware'){
+            if(m.startsWith('klingai:kling-video@4.5')) return {...none, frameRoles:true, supportsVideoInput:false, supportsAudioInput:false};
+            if(m.startsWith('klingai:kling-video@4.0')) return {...none, multimodal:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:false};
+            if(m.includes('happywan')) return {...none, generateAudio:true, multimodal:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
+            return {...none, generateAudio:true, multimodal:true, frameRoles:true, supportsVideoInput:false, supportsAudioInput:false};
+        }
+        if(ssRoute === 'openrouter'){
+            return {...none, generateAudio:true, multimodal:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
+        }
+        if(ssRoute === 'fal'){
+            return {...none, generateAudio:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:false};
+        }
+        if(ssRoute === 'kling'){
+            return {...none, frameRoles:true, aspectRatio:!hasImg, supportsVideoInput:false, supportsAudioInput:false};
+        }
+        if(ssRoute === 'vidu'){
+            return {...none, frameRoles:true, aspectRatio:!hasImg, supportsVideoInput:false, supportsAudioInput:false};
+        }
+        if(ssRoute === 'minimax_v2'){
+            return {...none, multimodal:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
+        }
+        if(ssRoute === 'minimax_v1'){
+            return {...none, enhancePrompt:true, frameRoles:true, aspectRatio:false, supportsVideoInput:false, supportsAudioInput:false};
+        }
+        if(ssRoute === 'seedance'){
+            const curMultimodal = Boolean((typeof settings === 'object' && settings) ? settings.videoMultimodal : false);
+            return {
+                ...none,
+                generateAudio:true,
+                watermark:true,
+                multimodal:true,
+                frameRoles:true,
+                aspectRatio: !hasImg || hasVid || hasAud || curMultimodal,
+                supportsVideoInput:true,
+                supportsAudioInput:true,
+            };
+        }
+        if(ssRoute === 'qwen'){
+            return {...none, enhancePrompt:true, generateAudio:true, frameRoles:true, aspectRatio:!hasImg, supportsVideoInput:false, supportsAudioInput:false};
+        }
+        if(ssRoute === 'higgsfield'){
+            return {...none, enhancePrompt:true, resolution:false, aspectRatio:false, duration:false, supportsVideoInput:false, supportsAudioInput:false};
+        }
+        return {...none, enhancePrompt:true, generateAudio:true, watermark:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
     }
     if(pid === 'grsai' || baseUrl.includes('grsai') || baseUrl.includes('dakka.com.cn')){
-        if(m === 'minimax-h3') return {...none, enhancePrompt:true, frameRoles:true};
-        return {...none, generateAudio:true, frameRoles:true};
+        if(m === 'minimax-h3') return {...none, enhancePrompt:true, frameRoles:true, supportsVideoInput:false, supportsAudioInput:false};
+        return {...none, generateAudio:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
     }
     if(pid === 'apimart' || baseUrl.includes('apimart')){
-        if(m.includes('veo3.1') || m.includes('veo-3.1')) return {...none};
+        if(m.includes('veo3.1') || m.includes('veo-3.1')) return {...none, supportsVideoInput:false, supportsAudioInput:false};
         return {...none, generateAudio:true, frameRoles:true, trustedAsset:true};
     }
     if(pid === 'runninghub'){
         return {...none, generateAudio:true, watermark:true, frameRoles:true};
     }
     if(pid === 'yuli' || baseUrl.includes('yuli.host')){
-        if(m.includes('veo3.1')) return {...none, watermark:true};
-        return {...none, enableUpsample:true, watermark:true};
+        if(m.includes('veo3.1')) return {...none, watermark:true, supportsVideoInput:false, supportsAudioInput:false};
+        return {...none, enableUpsample:true, watermark:true, supportsVideoInput:false, supportsAudioInput:false};
     }
     if(pid === 'tudou' || baseUrl.includes('tudou')){
-        if(m.includes('grok')) return {...none};
-        if(m.includes('pixverse')) return {...none, frameRoles:true};
-        return {...none, generateAudio:true};
+        if(m.includes('grok')) return {...none, supportsVideoInput:false, supportsAudioInput:false};
+        if(m.includes('pixverse')) return {...none, frameRoles:true, supportsVideoInput:false, supportsAudioInput:false};
+        return {...none, generateAudio:true, supportsVideoInput:false, supportsAudioInput:false};
     }
     if(pid === 'agnes' || m.includes('agnes')){
         return {...none, multimodal:true, frameRoles:true};
     }
     if(pid === 'lingjing'){
-        return {...none, watermark:true};
+        return {...none, watermark:true, supportsVideoInput:false, supportsAudioInput:false};
     }
     return all;
+}
+function renderVideoUnsupportedMediaNotice(providerId=settings.videoProvider, model=settings.videoModel, mediaCounts=null){
+    const counts = mediaCounts && typeof mediaCounts === 'object' ? mediaCounts : connectedVideoMediaCounts();
+    const caps = videoModelCapabilities(providerId, model, counts);
+    const unsupported = [];
+    if(Number(counts.videos || 0) > 0 && caps.supportsVideoInput === false) unsupported.push('参考视频');
+    if(Number(counts.audios || 0) > 0 && caps.supportsAudioInput === false) unsupported.push('音频');
+    if(Number(counts.images || 0) > 0 && caps.supportsImageInput === false) unsupported.push('参考图');
+    if(!unsupported.length) return '';
+    return `<span class="smart-pill" style="opacity:0.78;border-color:rgba(245,158,11,0.45);color:#f59e0b" title="当前所选模型暂不支持该类型参考输入，提交时会自动忽略">已忽略不支持的${escapeHtml(unsupported.join('、'))}</span>`;
 }
 function renderVideoToggleControl(key, label){
     const on = !!settings[key];
@@ -3632,16 +3843,7 @@ function supportsSoonStudioVideoInputMode(providerId, model){
     return m === 'alibaba:happywan@0' || m === 'klingai:kling-video@4.0' || m === 'klingai:kling-video@4.0-flash' || m === 'bytedance/seedance-2.5-flash';
 }
 function connectedVideoInputCount(){
-    try {
-        const node = (typeof activeComposerNode === 'function' ? activeComposerNode() : null)
-            || (typeof selectedNode === 'function' ? selectedNode() : null);
-        if(!node || typeof visibleReferenceImagesFor !== 'function' || typeof videoRefsOnly !== 'function') return 0;
-        const refs = visibleReferenceImagesFor(node);
-        const effective = typeof applyUploadedUrlsToSmartRefs === 'function' ? applyUploadedUrlsToSmartRefs(refs, settings) : refs;
-        return videoRefsOnly(effective).length;
-    } catch(e) {
-        return 0;
-    }
+    return connectedVideoMediaCounts().videos;
 }
 function renderVideoInputModeControl(providerId=settings.videoProvider, model=settings.videoModel, videoCount=null){
     if(!supportsSoonStudioVideoInputMode(providerId, model)) return '';
@@ -3667,8 +3869,8 @@ function renderVideoInputModeControl(providerId=settings.videoProvider, model=se
         </div>
     </div>`;
 }
-function renderVideoCapabilityToggles(providerId, model){
-    const caps = videoModelCapabilities(providerId, model);
+function renderVideoCapabilityToggles(providerId, model, mediaCounts=null){
+    const caps = videoModelCapabilities(providerId, model, mediaCounts);
     const parts = [];
     if(caps.enhancePrompt) parts.push(renderVideoToggleControl('videoEnhancePrompt', tr('smart.videoEnhancePrompt')));
     if(caps.enableUpsample) parts.push(renderVideoToggleControl('videoEnableUpsample', tr('smart.videoUpsample')));
@@ -3905,6 +4107,7 @@ function renderApiVideoParams(){
         ${renderVideoAspectControl()}
         ${renderVideoDurationControl()}
         ${renderVideoInputModeControl(settings.videoProvider, settings.videoModel)}
+        ${renderVideoUnsupportedMediaNotice(settings.videoProvider, settings.videoModel)}
         ${renderVideoCapabilityToggles(settings.videoProvider, settings.videoModel)}
     `;
 }
@@ -3933,9 +4136,10 @@ function renderVolcengineVideoParams(){
     dynamicParams.innerHTML = `
         ${renderVideoProviderControl(providers)}
         ${renderVideoModelControl(models)}
-        ${renderVideoResolutionControl()}
-        ${renderVideoAspectControl()}
-        ${renderVideoDurationControl()}
+        ${renderVideoResolutionControl('volcengine', settings.videoModel)}
+        ${renderVideoAspectControl('volcengine', settings.videoModel)}
+        ${renderVideoDurationControl('volcengine', settings.videoModel)}
+        ${renderVideoUnsupportedMediaNotice('volcengine', settings.videoModel)}
         ${renderVideoCapabilityToggles('volcengine', settings.videoModel)}
     `;
 }
@@ -17528,19 +17732,6 @@ function promptHtmlWithMentionTokens(text, refs=[]){
     }
     return html;
 }
-function renderVideoCapabilityToggles(providerId, model){
-    const caps = videoModelCapabilities(providerId, model);
-    const parts = [];
-    if(caps.enhancePrompt) parts.push(renderVideoToggleControl('videoEnhancePrompt', tr('smart.videoEnhancePrompt')));
-    if(caps.enableUpsample) parts.push(renderVideoToggleControl('videoEnableUpsample', tr('smart.videoUpsample')));
-    if(caps.generateAudio) parts.push(renderVideoToggleControl('videoGenerateAudio', tr('smart.videoGenerateAudio')));
-    if(caps.cameraFixed) parts.push(renderVideoToggleControl('videoCameraFixed', tr('smart.videoCameraFixed')));
-    if(caps.watermark) parts.push(renderVideoToggleControl('videoWatermark', tr('smart.videoWatermark')));
-    if(caps.multimodal) parts.push(renderVideoToggleControl('videoMultimodal', tr('smart.videoMultimodal')));
-    if(caps.frameRoles) parts.push(renderVideoToggleControl('videoUseFrameRoles', tr('smart.videoUseFrameRoles')));
-    if(caps.trustedAsset) parts.push(renderVideoTrustedAssetControl());
-    return parts.join('');
-}
 function snapshotRunMeta(prompt, sourceId, displayPrompt='', refs=[]){
     return {
         prompt,
@@ -20414,14 +20605,25 @@ async function submitApiVideoTask(prompt, refs, runSettings=settings){
         // 云端上传/手动链接只替换素材 URL，不能改变原引用的媒体类型。
         // 否则图片的云端 URL 会被无条件塞进 videos，导致 APIMart 把 PNG 当参考视频解析。
         const maxAudios = /happywan/i.test(runSettings.videoModel || '') ? 10 : 3;
-        const refVideos = videoRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean);
-        const refAudios = audioRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean).slice(0, maxAudios);
+        const refVideos = caps.supportsVideoInput === false ? [] : videoRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean);
+        const refAudios = caps.supportsAudioInput === false ? [] : audioRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean).slice(0, maxAudios);
+        const submitMediaCounts = { images: refImages.length, videos: refVideos.length, audios: refAudios.length };
+        const submitCaps = videoModelCapabilities(runSettings.videoProvider || 'comfly', runSettings.videoModel || 'veo3-fast', submitMediaCounts);
         if(mismatchedAsset) toast('部分认证素材属于其它平台，已回退为普通素材。切换到对应平台的视频接口才能用 asset:// 认证地址。');
         const durSpec = typeof videoModelDurationSpec === 'function' ? videoModelDurationSpec(runSettings.videoModel, runSettings.videoResolution) : { min:1, max:60 };
         const rawDurStr = String(runSettings.videoDuration ?? '').trim().toLowerCase();
-        const resolvedDuration = (durSpec.allowAuto && rawDurStr === 'auto')
+        let resolvedDuration = (durSpec.allowAuto && rawDurStr === 'auto')
             ? 'auto'
             : Math.max(durSpec.min, Math.min(durSpec.max, Number(runSettings.videoDuration) || 5));
+        const scopedDurSpec = (typeof videoModelDurationSpec === 'function' && runSettings.videoProvider)
+            ? videoModelDurationSpec(runSettings.videoModel, runSettings.videoResolution, runSettings.videoProvider)
+            : durSpec;
+        if(resolvedDuration !== 'auto' && scopedDurSpec){
+            resolvedDuration = Math.max(scopedDurSpec.min, Math.min(scopedDurSpec.max, resolvedDuration));
+            if(scopedDurSpec.allowCustom === false && Array.isArray(scopedDurSpec.quick) && scopedDurSpec.quick.length){
+                resolvedDuration = scopedDurSpec.quick.reduce((best, n) => Math.abs(n - resolvedDuration) < Math.abs(best - resolvedDuration) ? n : best, scopedDurSpec.quick[0]);
+            }
+        }
         const rawInputMode = String(runSettings.videoInputMode || 'auto').trim().toLowerCase();
         const videoInputMode = ['auto', 'edit', 'reference'].includes(rawInputMode) ? rawInputMode : 'auto';
         const payload = {
@@ -20430,8 +20632,8 @@ async function submitApiVideoTask(prompt, refs, runSettings=settings){
             provider_id: runSettings.videoProvider || 'comfly',
             model: runSettings.videoModel || 'veo3-fast',
             duration: resolvedDuration,
-            aspect_ratio: runSettings.videoAspect || '16:9',
-            resolution: runSettings.videoResolution || '',
+            aspect_ratio: submitCaps.aspectRatio === false ? '' : (runSettings.videoAspect || '16:9'),
+            resolution: submitCaps.resolution === false ? '' : (runSettings.videoResolution || ''),
             images: refImages,
             videos: refVideos,
             audios: refAudios,

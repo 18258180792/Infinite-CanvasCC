@@ -19,6 +19,7 @@ import traceback
 import shutil
 import glob
 import asyncio
+import inspect
 import logging
 import contextvars
 import concurrent.futures
@@ -240,7 +241,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.16.2"
+APP_VERSION = "2026.12.17.1"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -3383,16 +3384,100 @@ def _current_canvas_upstream_task_id(local_task_id: str = "") -> str:
         return str((CANVAS_TASKS.get(lid) or {}).get("upstream_task_id") or "").strip()
 
 
+_UPSTREAM_TASK_META: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_UPSTREAM_TASK_META_MAX = 1000
+
+
+def _record_upstream_task_meta(provider_id: str, upstream_task_id: str, **meta: Any) -> None:
+    pid = str(provider_id or "").strip().lower()
+    tid = str(upstream_task_id or "").strip()
+    if not tid:
+        return
+    clean = {k: v for k, v in meta.items() if v not in (None, "", {}, [])}
+    if not clean:
+        return
+    key = (pid, tid)
+    with CANVAS_TASK_LOCK:
+        cur = dict(_UPSTREAM_TASK_META.get(key) or {})
+        cur.update(clean)
+        cur["updated_at"] = time.time()
+        _UPSTREAM_TASK_META[key] = cur
+        if len(_UPSTREAM_TASK_META) > _UPSTREAM_TASK_META_MAX:
+            oldest = sorted(
+                _UPSTREAM_TASK_META.items(),
+                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0),
+            )[: max(1, len(_UPSTREAM_TASK_META) - _UPSTREAM_TASK_META_MAX)]
+            for k_old, _ in oldest:
+                _UPSTREAM_TASK_META.pop(k_old, None)
+
+
+def _lookup_upstream_task_meta(provider_id: str, upstream_task_id: str) -> Dict[str, Any]:
+    pid = str(provider_id or "").strip().lower()
+    tid = str(upstream_task_id or "").strip()
+    if not tid:
+        return {}
+    with CANVAS_TASK_LOCK:
+        cached = _UPSTREAM_TASK_META.get((pid, tid)) or _UPSTREAM_TASK_META.get(("", tid))
+        if cached:
+            return dict(cached)
+        for item in CANVAS_TASKS.values():
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("upstream_task_id") or "").strip() != tid:
+                continue
+            item_pid = str(item.get("provider_id") or "").strip().lower()
+            if pid and item_pid and item_pid != pid:
+                continue
+            return dict(item)
+    try:
+        for item in storage_db.load_recent_tasks(_studio_db_path(), max_age_sec=86400.0 * 7, limit=CANVAS_TASKS_MAX_ITEMS):
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("upstream_task_id") or "").strip() != tid:
+                continue
+            item_pid = str(item.get("provider_id") or "").strip().lower()
+            if pid and item_pid and item_pid != pid:
+                continue
+            return dict(item)
+    except Exception:
+        pass
+    return {}
+
+
 async def report_canvas_task_progress(
     stage: str = "",
     upstream_task_id: str = "",
     provider_id: str = "",
     model: str = "",
     message: str = "",
+    poll_url: str = "",
+    response_url: str = "",
+    cancel_url: str = "",
+    upstream_route: str = "",
+    studio_task_id: str = "",
+    extra_meta: Optional[Dict[str, Any]] = None,
 ):
     local_id = _ACTIVE_CANVAS_TASK_ID.get()
     tid = str(upstream_task_id or "").strip()
+    meta_fields: Dict[str, Any] = {}
+    if model:
+        meta_fields["model"] = str(model).strip()
+    if poll_url:
+        meta_fields["poll_url"] = str(poll_url).strip()
+    if response_url:
+        meta_fields["response_url"] = str(response_url).strip()
+    if cancel_url:
+        meta_fields["cancel_url"] = str(cancel_url).strip()
+    if upstream_route:
+        meta_fields["upstream_route"] = str(upstream_route).strip()
+    if studio_task_id:
+        meta_fields["studio_task_id"] = str(studio_task_id).strip()
+    if isinstance(extra_meta, dict):
+        for ek, ev in extra_meta.items():
+            if ev not in (None, "", {}, []):
+                meta_fields[str(ek)] = ev
     if tid:
+        _record_upstream_task_meta(provider_id, tid, **meta_fields)
         LOG.info(
             "image_async_submitted local_task_id=%s provider=%s model=%s upstream_task_id=%s",
             local_id or "-",
@@ -3416,6 +3501,10 @@ async def report_canvas_task_progress(
         if message and entry.get("message") != message:
             entry["message"] = message
             changed = True
+        for mk, mv in meta_fields.items():
+            if entry.get(mk) != mv:
+                entry[mk] = mv
+                changed = True
         if changed:
             entry["updated_at"] = time.time()
     if changed:
@@ -5110,7 +5199,12 @@ def log_net_error(context, exc, url=""):
         except Exception:
             pass
 
-def api_headers(json_body=True, provider=None, model=""):
+def new_soonstudio_task_id(prefix: str = "canvas") -> str:
+    clean_prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", str(prefix or "canvas")).strip("-") or "canvas"
+    return f"{clean_prefix[:24]}-{uuid.uuid4().hex[:24]}"[:80]
+
+
+def api_headers(json_body=True, provider=None, model="", studio_task_id=""):
     if provider:
         if is_codex_provider(provider) or is_gemini_cli_provider(provider):
             raise HTTPException(status_code=400, detail="CLI 协议使用本机登录态，不需要 API Key。当前入口应走对应 CLI 专用通道。")
@@ -5135,6 +5229,10 @@ def api_headers(json_body=True, provider=None, model=""):
         if group:
             headers["x-studio-channel-group"] = group
         headers["x-studio-request-model"] = model
+    if provider and studio_task_id and is_soonstudio_provider(provider):
+        clean_tid = re.sub(r"[\x00-\x1f\x7f]+", "", str(studio_task_id)).strip()[:80]
+        if clean_tid:
+            headers["X-Studio-Task-Id"] = clean_tid
     if json_body:
         headers["Content-Type"] = "application/json"
     return headers
@@ -5234,7 +5332,7 @@ def text_delta_from_chat_chunk(data):
 def chat_reasoning_options(payload, model):
     effort = getattr(payload, "reasoning_effort", "")
     name = str(model or "").strip().lower().rsplit("/", 1)[-1]
-    supported = bool(re.match(r"^(?:gpt-[56](?:[.-]|$)|o[134](?:-|$))", name))
+    supported = bool(re.match(r"^(?:gpt-[5-9](?:[.-]|$)|gpt-\d{2,}(?:[.-]|$)|o[134](?:-|$))", name))
     if not effort or not supported or any(part in name for part in ("image", "chat-latest", "realtime", "audio", "-pro", "o1-mini", "o1-preview")):
         return {}
     return {"reasoning_effort": effort}
@@ -5261,12 +5359,376 @@ def chat_response_error(data):
             return str(error.get("message") or error.get("detail") or error)
         return str(error)
     code = data.get("code")
-    if code is not None and str(code) not in {"0", "200"} and not data.get("choices"):
+    if code is not None and str(code) not in {"0", "200"} and not data.get("choices") and "output" not in data:
         return str(data.get("message") or data.get("msg") or f"上游接口错误：{code}")
     unwrapped = unwrap_apimart_response(data)
     if unwrapped is not data:
         return chat_response_error(unwrapped)
     return ""
+
+
+def is_soonstudio_responses_chat_model(provider: Optional[dict], model: str) -> bool:
+    """SoonStudio GPT-5+ 与显式 soonstudio-responses 对话模型走 /v1/responses。"""
+    if not is_soonstudio_provider(provider):
+        return False
+    if effective_protocol(provider, model) != "openai":
+        return False
+    override = soonstudio_model_route_override(provider, model)
+    if override == "soonstudio-responses":
+        return True
+    if override:
+        return False
+    name = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    if not name:
+        return False
+    if any(tok in name for tok in ("image", "realtime", "audio", "transcribe", "tts", "embedding", "moderation", "sora", "veo", "kling", "video", "whisper")):
+        return False
+    return bool(re.match(r"^gpt-(?:[5-9]|\d{2,})(?:[.-]|$)", name))
+
+
+def _with_soonstudio_chat_headers(headers: Optional[Dict[str, str]], provider_cfg: Optional[dict], studio_task_id: str = "") -> Dict[str, str]:
+    out = dict(headers or {})
+    if is_soonstudio_provider(provider_cfg) and not any(k.lower() == "x-studio-task-id" for k in out):
+        out["X-Studio-Task-Id"] = studio_task_id or new_soonstudio_task_id()
+    return out
+
+
+def chat_messages_to_responses_payload(
+    model: str,
+    messages: List[dict],
+    *,
+    stream: bool = False,
+    reasoning_opts: Optional[dict] = None,
+    tools: Optional[List[dict]] = None,
+    tool_choice: Any = None,
+) -> Dict[str, Any]:
+    """将 Chat Completions messages/tools 结构转换为 OpenAI/SoonStudio /v1/responses 请求体。"""
+    input_items: List[Dict[str, Any]] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        raw_role = str(msg.get("role") or "user").strip().lower()
+        role = raw_role if raw_role in {"user", "assistant", "system", "developer"} else "user"
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts: List[Dict[str, Any]] = []
+            text_type = "output_text" if role == "assistant" else "input_text"
+            for part in content:
+                if isinstance(part, str):
+                    if part:
+                        parts.append({"type": text_type, "text": part})
+                    continue
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype in {"text", "input_text", "output_text", ""}:
+                    txt = part.get("text")
+                    if txt is None:
+                        txt = part.get("content")
+                    if txt:
+                        parts.append({"type": text_type, "text": str(txt)})
+                elif ptype in {"image_url", "input_image"} and role != "assistant":
+                    img = part.get("image_url")
+                    url_val = img.get("url") if isinstance(img, dict) else img
+                    if url_val:
+                        entry: Dict[str, Any] = {"type": "input_image", "image_url": str(url_val)}
+                        if isinstance(img, dict) and img.get("detail"):
+                            entry["detail"] = str(img["detail"])
+                        parts.append(entry)
+            if parts:
+                input_items.append({"role": role, "content": parts})
+        else:
+            txt = str(content or "")
+            if txt:
+                input_items.append({"role": role, "content": txt})
+    if not input_items:
+        input_items = [{"role": "user", "content": ""}]
+    body: Dict[str, Any] = {
+        "model": str(model or "").strip(),
+        "input": input_items,
+    }
+    if stream:
+        body["stream"] = True
+    if isinstance(reasoning_opts, dict):
+        effort = str(reasoning_opts.get("reasoning_effort") or "").strip()
+        if effort:
+            body["reasoning"] = {"effort": effort}
+    if tools:
+        resp_tools: List[Dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                fn = tool["function"]
+                fn_name = str(fn.get("name") or "").strip()
+                if not fn_name:
+                    continue
+                converted: Dict[str, Any] = {"type": "function", "name": fn_name}
+                if fn.get("description"):
+                    converted["description"] = fn["description"]
+                if fn.get("parameters") is not None:
+                    converted["parameters"] = fn["parameters"]
+                resp_tools.append(converted)
+            elif tool.get("type") == "function" and tool.get("name"):
+                resp_tools.append(dict(tool))
+        if resp_tools:
+            body["tools"] = resp_tools
+            if tool_choice is not None:
+                body["tool_choice"] = tool_choice
+    return body
+
+
+def extract_responses_chat_result(raw: Any) -> Tuple[str, str, List[Dict[str, str]], Any]:
+    """解析 /v1/responses 响应中的文本、思考过程、tool_calls 与 usage。"""
+    if not isinstance(raw, dict):
+        return "", "", [], None
+    obj = raw.get("response") if isinstance(raw.get("response"), dict) and (
+        "output" in raw["response"] or "output_text" in raw["response"] or "error" in raw["response"] or "status" in raw["response"] or "usage" in raw["response"]
+    ) else raw
+    err = obj.get("error")
+    if err:
+        msg = err.get("message") or err.get("detail") or err if isinstance(err, dict) else str(err)
+        raise HTTPException(status_code=502, detail=str(msg))
+    if str(obj.get("status") or "").strip().lower() == "failed":
+        inc = obj.get("incomplete_details") or {}
+        reason = inc.get("reason") if isinstance(inc, dict) else ""
+        raise HTTPException(status_code=502, detail=f"上游 Responses 接口返回失败{f'：{reason}' if reason else ''}")
+    text_parts: List[str] = []
+    reasoning_parts: List[str] = []
+    tool_calls: List[Dict[str, str]] = []
+    for item in (obj.get("output") or []):
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type") or "").strip().lower()
+        if itype == "message":
+            for part in (item.get("content") or []):
+                if not isinstance(part, dict):
+                    continue
+                pt = str(part.get("type") or "").strip().lower()
+                if pt in {"output_text", "text", ""}:
+                    val = part.get("text")
+                    if isinstance(val, dict):
+                        val = val.get("value") or ""
+                    if val:
+                        text_parts.append(str(val))
+                elif pt in {"reasoning", "reasoning_text", "summary_text"}:
+                    val = part.get("text") or part.get("summary") or ""
+                    if val:
+                        reasoning_parts.append(str(val))
+        elif itype == "reasoning":
+            for container_key in ("summary", "content"):
+                for part in (item.get(container_key) or []):
+                    if isinstance(part, dict):
+                        val = part.get("text") or part.get("summary") or ""
+                        if val:
+                            reasoning_parts.append(str(val))
+                    elif isinstance(part, str) and part:
+                        reasoning_parts.append(part)
+        elif itype == "function_call":
+            fn_name = str(item.get("name") or "").strip()
+            if fn_name:
+                args = item.get("arguments")
+                args_str = json.dumps(args, ensure_ascii=False) if isinstance(args, (dict, list)) else str(args or "")
+                tool_calls.append({"name": fn_name, "arguments": args_str})
+    if not text_parts and isinstance(obj.get("output_text"), str) and obj.get("output_text"):
+        text_parts.append(obj["output_text"])
+    if not text_parts and obj.get("choices"):
+        fallback_txt = text_from_chat_response(obj)
+        if fallback_txt:
+            text_parts.append(fallback_txt)
+        fallback_reasoning = reasoning_from_chat_response(obj)
+        if fallback_reasoning and not reasoning_parts:
+            reasoning_parts.append(fallback_reasoning)
+    return "".join(text_parts), "".join(reasoning_parts), tool_calls, obj.get("usage")
+
+
+async def post_soonstudio_responses_chat(
+    chat_base: str,
+    chat_hdrs: Dict[str, str],
+    provider_cfg: Optional[dict],
+    model: str,
+    messages: List[dict],
+    *,
+    timeout: Any = AI_REQUEST_TIMEOUT,
+    reasoning_opts: Optional[dict] = None,
+    studio_task_id: str = "",
+) -> Tuple[str, str, Any, Dict[str, Any]]:
+    headers = _with_soonstudio_chat_headers(chat_hdrs, provider_cfg, studio_task_id=studio_task_id)
+    req_body = chat_messages_to_responses_payload(
+        model,
+        messages,
+        stream=False,
+        reasoning_opts=reasoning_opts,
+    )
+    async with shared_async_http_client(timeout=timeout, trust_env=provider_trust_env(provider_cfg)) as client:
+        response = await client.post(
+            f"{chat_base}/responses",
+            headers=headers,
+            json=req_body,
+        )
+        if response.status_code >= 400:
+            body = response.text or ""
+            friendly = friendly_chat_error_detail(body, model, provider_cfg, status_code=response.status_code)
+            raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
+        if not response.content:
+            raise HTTPException(status_code=502, detail="上游接口返回了空响应")
+        raw = response.json()
+    text, reasoning, _tool_calls, usage = extract_responses_chat_result(raw)
+    return text, reasoning, usage, raw
+
+
+async def iter_soonstudio_responses_stream(
+    chat_base: str,
+    chat_hdrs: Dict[str, str],
+    provider_cfg: Optional[dict],
+    model: str,
+    messages: List[dict],
+    *,
+    timeout: Any = AI_REQUEST_TIMEOUT,
+    reasoning_opts: Optional[dict] = None,
+    tools: Optional[List[dict]] = None,
+    tool_choice: Any = None,
+    studio_task_id: str = "",
+):
+    headers = _with_soonstudio_chat_headers(chat_hdrs, provider_cfg, studio_task_id=studio_task_id)
+    req_body = chat_messages_to_responses_payload(
+        model,
+        messages,
+        stream=True,
+        reasoning_opts=reasoning_opts,
+        tools=tools,
+        tool_choice=tool_choice,
+    )
+    seen_text = False
+    seen_reasoning = False
+    seen_tool_calls = False
+    raw_usage = None
+    stream_completed = False
+    fc_meta: Dict[str, Dict[str, Any]] = {}
+    current_event = ""
+
+    async with shared_async_http_client(timeout=timeout, trust_env=provider_trust_env(provider_cfg)) as client:
+        async with client.stream("POST", f"{chat_base}/responses", headers=headers, json=req_body) as response:
+            if response.status_code >= 400:
+                body = (await response.aread()).decode("utf-8", errors="replace")
+                friendly = friendly_chat_error_detail(body, model, provider_cfg, status_code=response.status_code)
+                raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
+            if "text/event-stream" not in response.headers.get("content-type", "").lower():
+                try:
+                    raw = json.loads(await response.aread())
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise HTTPException(status_code=502, detail="上游未返回有效的 Responses JSON 或事件流。") from exc
+                text, reasoning, tool_calls, raw_usage = extract_responses_chat_result(raw)
+                if reasoning:
+                    yield {"type": "reasoning", "delta": reasoning}
+                for idx, tc in enumerate(tool_calls):
+                    yield {"type": "tool_call", "index": idx, "name": tc["name"], "arguments": tc["arguments"]}
+                if text:
+                    yield {"type": "delta", "delta": text}
+                yield {"type": "done", "completed": True, "usage": raw_usage}
+                return
+
+            async for line in response.aiter_lines():
+                if not line:
+                    current_event = ""
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[6:].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    stream_completed = True
+                    break
+                if not data:
+                    continue
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError as exc:
+                    raise HTTPException(status_code=502, detail="上游返回了无效的 Responses 流数据。") from exc
+                if not isinstance(obj, dict):
+                    continue
+                etype = str(obj.get("type") or current_event or "").strip()
+                if etype == "error" or (obj.get("error") and not etype):
+                    err = obj.get("error") or obj
+                    msg = err.get("message") or err.get("detail") or err if isinstance(err, dict) else str(err)
+                    raise HTTPException(status_code=502, detail=str(msg))
+                if etype == "response.failed":
+                    err_txt, _, _, _ = extract_responses_chat_result(obj)
+                    raise HTTPException(status_code=502, detail=err_txt or "上游 Responses 接口返回失败")
+                if etype == "response.output_text.delta":
+                    delta = str(obj.get("delta") or "")
+                    if delta:
+                        seen_text = True
+                        yield {"type": "delta", "delta": delta}
+                    continue
+                if etype in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+                    delta = str(obj.get("delta") or "")
+                    if delta:
+                        seen_reasoning = True
+                        yield {"type": "reasoning", "delta": delta}
+                    continue
+                if etype == "response.output_item.added":
+                    item = obj.get("item")
+                    if isinstance(item, dict) and str(item.get("type") or "").strip().lower() == "function_call":
+                        idx = int(obj.get("output_index") if obj.get("output_index") is not None else len(fc_meta))
+                        meta = {"index": idx, "name": str(item.get("name") or "").strip()}
+                        if item.get("id"):
+                            fc_meta[str(item["id"])] = meta
+                        fc_meta[f"idx:{idx}"] = meta
+                    continue
+                if etype == "response.function_call_arguments.delta":
+                    key = str(obj.get("item_id") or f"idx:{obj.get('output_index', 0)}")
+                    meta = fc_meta.get(key) or fc_meta.get(f"idx:{obj.get('output_index', 0)}") or {"index": int(obj.get("output_index") or 0), "name": ""}
+                    seen_tool_calls = True
+                    yield {
+                        "type": "tool_call_delta",
+                        "index": int(meta.get("index") or 0),
+                        "name": str(meta.get("name") or ""),
+                        "delta": str(obj.get("delta") or ""),
+                    }
+                    continue
+                if etype == "response.function_call_arguments.done":
+                    key = str(obj.get("item_id") or f"idx:{obj.get('output_index', 0)}")
+                    meta = fc_meta.get(key) or fc_meta.get(f"idx:{obj.get('output_index', 0)}") or {"index": int(obj.get("output_index") or 0), "name": ""}
+                    seen_tool_calls = True
+                    yield {
+                        "type": "tool_call",
+                        "index": int(meta.get("index") or 0),
+                        "name": str(obj.get("name") or meta.get("name") or ""),
+                        "arguments": str(obj.get("arguments") or ""),
+                    }
+                    continue
+                if etype == "response.completed":
+                    stream_completed = True
+                    text, reasoning, tool_calls, raw_usage = extract_responses_chat_result(obj)
+                    if reasoning and not seen_reasoning:
+                        seen_reasoning = True
+                        yield {"type": "reasoning", "delta": reasoning}
+                    if tool_calls and not seen_tool_calls:
+                        seen_tool_calls = True
+                        for idx, tc in enumerate(tool_calls):
+                            yield {"type": "tool_call", "index": idx, "name": tc["name"], "arguments": tc["arguments"]}
+                    if text and not seen_text:
+                        seen_text = True
+                        yield {"type": "delta", "delta": text}
+                    continue
+                if obj.get("choices"):
+                    if obj.get("usage"):
+                        raw_usage = obj["usage"]
+                    choices = obj.get("choices") or []
+                    if choices and isinstance(choices[0], dict) and choices[0].get("finish_reason"):
+                        stream_completed = True
+                    reasoning = reasoning_from_chat_response(obj, streaming=True)
+                    if reasoning:
+                        seen_reasoning = True
+                        yield {"type": "reasoning", "delta": reasoning}
+                    delta = text_delta_from_chat_chunk(obj)
+                    if delta:
+                        seen_text = True
+                        yield {"type": "delta", "delta": delta}
+    yield {"type": "done", "completed": stream_completed or seen_text or seen_tool_calls, "usage": raw_usage}
 
 def sse_event(data):
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -5901,19 +6363,43 @@ def provider_protocol(provider):
 
 # 单模型可覆盖的协议（仅 OpenAI / Gemini，二者可共用同一站点的 Base URL + Key）
 PER_MODEL_PROTOCOL_OPTIONS = {"openai", "gemini"}
+SOONSTUDIO_MODEL_ROUTE_OPTIONS = {
+    "soonstudio-v2",
+    "soonstudio-kling",
+    "soonstudio-vidu",
+    "soonstudio-minimax-v2",
+    "soonstudio-minimax-v1",
+    "soonstudio-seedance",
+    "soonstudio-qwen",
+    "soonstudio-higgsfield",
+    "soonstudio-fal",
+    "soonstudio-runware",
+    "soonstudio-openrouter",
+    "soonstudio-responses",
+}
 # 协议固定、不支持单模型覆盖的内置平台
 FIXED_PROTOCOL_PROVIDER_IDS = {"modelscope", "volcengine", "jimeng", "runninghub"}
 
 def normalize_model_protocols(value):
-    """规整 {模型名: 协议} 覆盖表，仅保留 openai/gemini。"""
+    """规整 {模型名: 协议/路由} 覆盖表，保留 openai/gemini 与 SoonStudio 显式路由。"""
     out = {}
     if isinstance(value, dict):
         for raw_name, raw_proto in value.items():
             name = str(raw_name or "").strip()
             proto = str(raw_proto or "").strip().lower()
-            if name and proto in PER_MODEL_PROTOCOL_OPTIONS:
+            if name and (proto in PER_MODEL_PROTOCOL_OPTIONS or proto in SOONSTUDIO_MODEL_ROUTE_OPTIONS):
                 out[name] = proto
     return out
+
+
+def soonstudio_model_route_override(provider, model="") -> str:
+    if not isinstance(provider, dict):
+        return ""
+    overrides = provider.get("model_protocols")
+    if not isinstance(overrides, dict):
+        return ""
+    val = str(overrides.get(str(model or "").strip()) or "").strip().lower()
+    return val if val in SOONSTUDIO_MODEL_ROUTE_OPTIONS else ""
 
 def normalize_model_name_map(value):
     """规整 {模型ID: 展示名}，只保存真正有意义的显示标签。"""
@@ -8242,8 +8728,44 @@ async def _poll_with_live_client_and_fallback(
             raise
 
 
-async def fetch_image_task_payload(client, task_id, provider=None, model=""):
-    task_url = image_task_url_for_provider(provider, task_id)
+def _append_query_param_if_missing(url: str, key: str, value: str) -> str:
+    raw = str(url or "").strip()
+    if not raw or not key or value is None:
+        return raw
+    parsed = urllib.parse.urlsplit(raw)
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    if any(k == key for k, _ in pairs):
+        return raw
+    pairs.append((key, str(value)))
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(pairs), parsed.fragment))
+
+
+def extract_image_poll_url(data, provider=None) -> str:
+    if not isinstance(data, dict):
+        return ""
+    nested = data.get("data") if isinstance(data.get("data"), dict) else {}
+    raw_url = str(
+        data.get("pollUrl")
+        or data.get("poll_url")
+        or nested.get("pollUrl")
+        or nested.get("poll_url")
+        or ""
+    ).strip()
+    if not raw_url:
+        return ""
+    if is_soonstudio_provider(provider):
+        return resolve_soonstudio_url(soonstudio_origin(provider), raw_url, "")
+    if raw_url.startswith(("http://", "https://")):
+        return raw_url
+    return ""
+
+
+async def fetch_image_task_payload(client, task_id, provider=None, model="", poll_url: str = ""):
+    task_url = str(poll_url or "").strip() or image_task_url_for_provider(provider, task_id)
+    if is_soonstudio_provider(provider):
+        if not task_url.startswith(("http://", "https://")):
+            task_url = resolve_soonstudio_url(soonstudio_origin(provider), task_url, image_task_url_for_provider(provider, task_id))
+        task_url = _append_query_param_if_missing(task_url, "language", "zh")
     headers = api_headers(provider=provider, model=model)
     response = await _poll_with_live_client_and_fallback(
         client,
@@ -8260,7 +8782,7 @@ async def fetch_image_task_payload(client, task_id, provider=None, model=""):
     response.raise_for_status()
     return response.json()
 
-async def wait_for_image_task(client, task_id, provider=None, response_validator=None, model=""):
+async def wait_for_image_task(client, task_id, provider=None, response_validator=None, model="", poll_url: str = ""):
     is_apimart = is_apimart_provider(provider) and not is_soonstudio_provider(provider)
     is_tudou_async = is_tudou_async_image_mode(provider)
     timeout = TUDOU_ASYNC_IMAGE_TASK_TIMEOUT if is_tudou_async else APIMART_IMAGE_TASK_TIMEOUT if is_apimart else IMAGE_TASK_TIMEOUT
@@ -8279,7 +8801,7 @@ async def wait_for_image_task(client, task_id, provider=None, response_validator
             if time.monotonic() >= deadline:
                 break
         try:
-            last_payload = await fetch_image_task_payload(client, task_id, provider, model=model)
+            last_payload = await fetch_image_task_payload(client, task_id, provider, model=model, poll_url=poll_url)
             consecutive_poll_errors = 0
         except httpx.HTTPStatusError:
             raise
@@ -12900,7 +13422,28 @@ def friendly_runware_error_detail(text, model=""):
     return ""
 
 
-def friendly_image_error_detail(text, size="", model=""):
+def _is_insufficient_balance_error(text: str = "", status_code: int = 0) -> bool:
+    if int(status_code or 0) == 402:
+        return True
+    lower_text = str(text or "").lower()
+    if not lower_text:
+        return False
+    return any(
+        tok in lower_text
+        for tok in (
+            "insufficient_user_quota",
+            "insufficient_balance",
+            "insufficient_credits",
+            "insufficient credits",
+            "payment required",
+            "not enough credits",
+            "余额不足",
+            "积分不足",
+        )
+    )
+
+
+def friendly_image_error_detail(text, size="", model="", status_code=0):
     text = str(text or "")
     lower_text = text.lower()
     rw_friendly = friendly_runware_error_detail(text, model=model)
@@ -12909,7 +13452,9 @@ def friendly_image_error_detail(text, size="", model=""):
     rw_err = _runware_error_message(parse_error_payload_text(text))
     if rw_err:
         return f"Runware 生图接口错误：{rw_err}"
-    if "insufficient_user_quota" in lower_text:
+    if _is_insufficient_balance_error(text, status_code=status_code):
+        if int(status_code or 0) == 402:
+            return "SoonStudio / 上游账户余额不足（HTTP 402），请先充值或检查 API Key 额度后再试。"
         return "上游账户余额不足，无法支付本次生图的预扣费；请检查余额或换用其他模型。"
     if "width must be integer in [64,2048]" in lower_text or "height must be integer in [64,2048]" in lower_text:
         return f"上游接口要求宽度和高度必须是 64–2048 的整数，当前尺寸为 {size or '未指定'}。已自动按比例缩放；如果仍失败，请改用 2048 或更小的尺寸。"
@@ -12960,9 +13505,13 @@ def parse_error_payload_text(text):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
-def friendly_chat_error_detail(text, model="", provider=None):
+def friendly_chat_error_detail(text, model="", provider=None, status_code=0):
     raw_text = str(text or "")
     lower_text = raw_text.lower()
+    if _is_insufficient_balance_error(raw_text, status_code=status_code):
+        if int(status_code or 0) == 402:
+            return "SoonStudio / 上游账户余额不足（HTTP 402），请先充值或检查 API Key 额度后再试。"
+        return "上游账户余额不足，请充值或检查 API Key 额度后再试。"
     payload = parse_error_payload_text(raw_text)
     error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
     code = str(error.get("code") or payload.get("code") or "").strip()
@@ -14892,8 +15441,19 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
         return await generate_soonstudio_midjourney_image(
             prompt, size, reference_images, provider, aspect_ratio=aspect_ratio
         )
-    if is_soonstudio and is_soonstudio_runware_image_model(model):
+    if is_soonstudio and is_soonstudio_runware_image_model(model, provider):
         return await generate_soonstudio_runware_image(
+            prompt,
+            size,
+            model,
+            reference_images=reference_images,
+            provider=provider,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            output_format=output_format,
+        )
+    if is_soonstudio and is_soonstudio_fal_model(model, provider):
+        return await generate_soonstudio_fal_image(
             prompt,
             size,
             model,
@@ -14941,6 +15501,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
         request_timeout = httpx.Timeout(connect=15.0, read=120.0, write=120.0, pool=15.0)
     async with shared_async_http_client(timeout=request_timeout, trust_env=provider_trust_env(provider)) as client:
         response = None
+        studio_task_id = new_soonstudio_task_id("img") if is_soonstudio else ""
         async def post_openai_edits(edit_files=None):
             data = {"model": model, "prompt": prompt, "size": size}
             if quality:
@@ -14965,7 +15526,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 provider=provider,
                 timeout=request_timeout,
                 params={"async": "true"} if is_soonstudio else None,
-                headers=api_headers(json_body=False, provider=provider, model=model),
+                headers=api_headers(json_body=False, provider=provider, model=model, studio_task_id=studio_task_id),
                 data=data,
                 files=edit_files if edit_files is not None else {},
             )
@@ -15016,7 +15577,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         status_code=413,
                         detail="SoonStudio Seedream 参考图总量仍过大，请减少图片数量或改用公网图片链接。",
                     )
-            headers = api_headers(provider=provider, model=model)
+            headers = api_headers(provider=provider, model=model, studio_task_id=studio_task_id)
             try:
                 response = await post_with_safe_proxy_fallback(
                     client,
@@ -15059,7 +15620,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         status_code=413,
                         detail="SoonStudio gpt-image-2.6 参考图总量仍过大，请减少图片数量或改用公网图片链接。",
                     )
-            headers = api_headers(provider=provider, model=model)
+            headers = api_headers(provider=provider, model=model, studio_task_id=studio_task_id)
             try:
                 response = await post_with_safe_proxy_fallback(
                     client,
@@ -15194,7 +15755,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 provider=provider,
                 timeout=request_timeout,
                 params={"async": "true"} if is_soonstudio else None,
-                headers=api_headers(provider=provider, model=model),
+                headers=api_headers(provider=provider, model=model, studio_task_id=studio_task_id),
                 json=body,
             )
         elif is_apimart:
@@ -15205,7 +15766,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 provider=provider,
                 timeout=request_timeout,
                 params={"async": "true"} if is_soonstudio else None,
-                headers=api_headers(provider=provider, model=model),
+                headers=api_headers(provider=provider, model=model, studio_task_id=studio_task_id),
                 json=body,
             )
         elif is_soonstudio_nano_banana_3 and not image_refs and not mask_refs:
@@ -15226,7 +15787,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 provider=provider,
                 timeout=request_timeout,
                 params={"async": "true"},
-                headers=api_headers(provider=provider, model=model),
+                headers=api_headers(provider=provider, model=model, studio_task_id=studio_task_id),
                 json=body,
             )
         elif is_gpt_family and not image_refs and not mask_refs:
@@ -15250,7 +15811,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 provider=provider,
                 timeout=request_timeout,
                 params={"async": "true"} if is_soonstudio else None,
-                headers=api_headers(provider=provider, model=model),
+                headers=api_headers(provider=provider, model=model, studio_task_id=studio_task_id),
                 json=body,
             )
             if response.status_code >= 400 and images_api_unsupported(response):
@@ -15378,7 +15939,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 provider=provider,
                 timeout=request_timeout,
                 params={"async": "true"} if is_soonstudio else None,
-                headers=api_headers(provider=provider, model=model),
+                headers=api_headers(provider=provider, model=model, studio_task_id=studio_task_id),
                 json=body,
             )
             if response.status_code >= 400 and images_api_unsupported(response):
@@ -15404,17 +15965,20 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 if comfly_async:
                     raise HTTPException(status_code=502, detail="Comfly 异步提交未返回可识别的任务 ID 或图片；未自动重复提交，请检查供应商任务记录。") from exc
                 raise
+        poll_url = extract_image_poll_url(raw, provider)
         await report_canvas_task_progress(
             stage="polling",
             upstream_task_id=task_id,
             provider_id=provider.get("id", ""),
             model=model,
+            poll_url=poll_url,
+            studio_task_id=studio_task_id,
         )
         try:
             if comfly_async:
                 task_result = await wait_for_image_task(client, task_id, provider, response_validator=validate_comfly_image_response)
             else:
-                task_result = await wait_for_image_task(client, task_id, provider, model=model)
+                task_result = await wait_for_image_task(client, task_id, provider, model=model, poll_url=poll_url)
             return extract_image(task_result), task_result
         except HTTPException as exc:
             setattr(exc, "upstream_task_id", task_id)
@@ -15828,13 +16392,33 @@ async def decide_chat_agent_action(payload, conversation, refs):
     })
     router_timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
     try:
+        if is_soonstudio_responses_chat_model(provider_cfg, model):
+            text, _, _, _raw = await post_soonstudio_responses_chat(
+                chat_base,
+                chat_hdrs,
+                provider_cfg,
+                model,
+                upstream_messages,
+                timeout=router_timeout,
+                reasoning_opts=reasoning_opts,
+            )
+            decision = parse_agent_decision(
+                text,
+                payload.message,
+                refs,
+                has_context_images,
+                latest_prompt=latest_prompt,
+            )
+            decision["router_model"] = model
+            return decision
+        req_headers = _with_soonstudio_chat_headers(chat_hdrs, provider_cfg)
         async with shared_async_http_client(timeout=router_timeout, trust_env=provider_trust_env(provider_cfg)) as client:
             req_body = {"model": model, "messages": upstream_messages, **reasoning_opts}
             if is_apimart_provider(provider_cfg):
                 req_body["stream"] = False
             response = await client.post(
                 f"{chat_base}/chat/completions",
-                headers=chat_hdrs,
+                headers=req_headers,
                 json=req_body,
             )
             response.raise_for_status()
@@ -15857,7 +16441,7 @@ async def decide_chat_agent_action(payload, conversation, refs):
                 raise
             if isinstance(exc, httpx.HTTPStatusError):
                 body = exc.response.text or ""
-                friendly = friendly_chat_error_detail(body, model, provider_cfg)
+                friendly = friendly_chat_error_detail(body, model, provider_cfg, status_code=exc.response.status_code)
                 raise HTTPException(
                     status_code=exc.response.status_code,
                     detail=friendly or f"上游接口错误：{body[:1000]}",
@@ -15903,73 +16487,97 @@ async def iter_chat_text_reply(payload, conversation):
         1280,
     )
     upstream_messages = [{"role": "system", "content": chat_system_prompt(payload)}, *history_msgs]
-    req_body = {"model": model, "messages": upstream_messages, "stream": True, **chat_reasoning_options(payload, model)}
+    reasoning_opts = chat_reasoning_options(payload, model)
+    req_body = {"model": model, "messages": upstream_messages, "stream": True, **reasoning_opts}
     content_parts = []
     reasoning_parts = []
     raw_usage = None
     stream_completed = True
     yield {"type": "status", "stage": "chat", "message": "正在等待模型回复…"}
     try:
-        async with shared_async_http_client(timeout=AI_REQUEST_TIMEOUT, trust_env=provider_trust_env(provider_cfg)) as client:
-            async with client.stream("POST", f"{chat_base}/chat/completions", headers=chat_hdrs, json=req_body) as response:
-                if response.status_code >= 400:
-                    body = (await response.aread()).decode("utf-8", errors="replace")
-                    friendly = friendly_chat_error_detail(body, model, provider_cfg)
-                    raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
-                if "text/event-stream" not in response.headers.get("content-type", "").lower():
-                    try:
-                        raw = json.loads(await response.aread())
-                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                        raise HTTPException(status_code=502, detail="上游未返回有效的聊天 JSON 或事件流。") from exc
-                    error = chat_response_error(raw)
-                    if error:
-                        raise HTTPException(status_code=502, detail=error)
-                    raw_data = unwrap_apimart_response(raw)
-                    if not isinstance(raw_data, dict):
-                        raise HTTPException(status_code=502, detail="上游聊天响应格式不正确。")
-                    raw_usage = raw_data.get("usage")
-                    reasoning = reasoning_from_chat_response(raw)
-                    if reasoning:
-                        reasoning_parts.append(reasoning)
-                        yield {"type": "reasoning", "delta": reasoning}
-                    text = text_from_chat_response(raw)
-                    if text:
-                        content_parts.append(text)
-                        yield {"type": "delta", "delta": text}
-                else:
-                    stream_completed = False
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            stream_completed = True
-                            break
-                        if not data:
-                            continue
+        if is_soonstudio_responses_chat_model(provider_cfg, model):
+            async for evt in iter_soonstudio_responses_stream(
+                chat_base,
+                chat_hdrs,
+                provider_cfg,
+                model,
+                upstream_messages,
+                timeout=AI_REQUEST_TIMEOUT,
+                reasoning_opts=reasoning_opts,
+            ):
+                etype = evt.get("type")
+                if etype == "reasoning" and evt.get("delta"):
+                    reasoning_parts.append(evt["delta"])
+                    yield {"type": "reasoning", "delta": evt["delta"]}
+                elif etype == "delta" and evt.get("delta"):
+                    content_parts.append(evt["delta"])
+                    yield {"type": "delta", "delta": evt["delta"]}
+                elif etype == "done":
+                    stream_completed = bool(evt.get("completed", True))
+                    if evt.get("usage") is not None:
+                        raw_usage = evt.get("usage")
+        else:
+            req_headers = _with_soonstudio_chat_headers(chat_hdrs, provider_cfg)
+            async with shared_async_http_client(timeout=AI_REQUEST_TIMEOUT, trust_env=provider_trust_env(provider_cfg)) as client:
+                async with client.stream("POST", f"{chat_base}/chat/completions", headers=req_headers, json=req_body) as response:
+                    if response.status_code >= 400:
+                        body = (await response.aread()).decode("utf-8", errors="replace")
+                        friendly = friendly_chat_error_detail(body, model, provider_cfg, status_code=response.status_code)
+                        raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
+                    if "text/event-stream" not in response.headers.get("content-type", "").lower():
                         try:
-                            raw = json.loads(data)
-                        except json.JSONDecodeError as exc:
-                            raise HTTPException(status_code=502, detail="上游返回了无效的聊天流数据。") from exc
+                            raw = json.loads(await response.aread())
+                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                            raise HTTPException(status_code=502, detail="上游未返回有效的聊天 JSON 或事件流。") from exc
                         error = chat_response_error(raw)
                         if error:
                             raise HTTPException(status_code=502, detail=error)
-                        chunk = unwrap_apimart_response(raw)
-                        if not isinstance(chunk, dict):
-                            raise HTTPException(status_code=502, detail="上游聊天流响应格式不正确。")
-                        if chunk.get("usage"):
-                            raw_usage = chunk["usage"]
-                        choices = chunk.get("choices") or []
-                        if choices and isinstance(choices[0], dict) and choices[0].get("finish_reason"):
-                            stream_completed = True
-                        reasoning = reasoning_from_chat_response(chunk, streaming=True)
+                        raw_data = unwrap_apimart_response(raw)
+                        if not isinstance(raw_data, dict):
+                            raise HTTPException(status_code=502, detail="上游聊天响应格式不正确。")
+                        raw_usage = raw_data.get("usage")
+                        reasoning = reasoning_from_chat_response(raw)
                         if reasoning:
                             reasoning_parts.append(reasoning)
                             yield {"type": "reasoning", "delta": reasoning}
-                        delta = text_delta_from_chat_chunk(chunk)
-                        if delta:
-                            content_parts.append(delta)
-                            yield {"type": "delta", "delta": delta}
+                        text = text_from_chat_response(raw)
+                        if text:
+                            content_parts.append(text)
+                            yield {"type": "delta", "delta": text}
+                    else:
+                        stream_completed = False
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                stream_completed = True
+                                break
+                            if not data:
+                                continue
+                            try:
+                                raw = json.loads(data)
+                            except json.JSONDecodeError as exc:
+                                raise HTTPException(status_code=502, detail="上游返回了无效的聊天流数据。") from exc
+                            error = chat_response_error(raw)
+                            if error:
+                                raise HTTPException(status_code=502, detail=error)
+                            chunk = unwrap_apimart_response(raw)
+                            if not isinstance(chunk, dict):
+                                raise HTTPException(status_code=502, detail="上游聊天流响应格式不正确。")
+                            if chunk.get("usage"):
+                                raw_usage = chunk["usage"]
+                            choices = chunk.get("choices") or []
+                            if choices and isinstance(choices[0], dict) and choices[0].get("finish_reason"):
+                                stream_completed = True
+                            reasoning = reasoning_from_chat_response(chunk, streaming=True)
+                            if reasoning:
+                                reasoning_parts.append(reasoning)
+                                yield {"type": "reasoning", "delta": reasoning}
+                            delta = text_delta_from_chat_chunk(chunk)
+                            if delta:
+                                content_parts.append(delta)
+                                yield {"type": "delta", "delta": delta}
     except httpx.HTTPError as exc:
         log_net_error("对话(流式) 网络/TLS错误", exc)
         raise HTTPException(status_code=502, detail=f"请求上游接口失败：{exc}") from exc
@@ -16089,7 +16697,7 @@ async def iter_chat_agent_reply(payload, conversation, image_refs):
     except Exception as exc:
         if isinstance(exc, httpx.HTTPStatusError):
             text = exc.response.text or ""
-            detail = friendly_image_error_detail(text, image_size, model) or f"上游生图接口错误：{text[:300]}"
+            detail = friendly_image_error_detail(text, image_size, model, status_code=exc.response.status_code) or f"上游生图接口错误：{text[:300]}"
             failure = HTTPException(status_code=exc.response.status_code, detail=detail)
         elif isinstance(exc, httpx.HTTPError):
             log_net_error(f"对话生图 网络/TLS错误 model={model}", exc)
@@ -18098,10 +18706,20 @@ async def probe_volcengine_auto_detect(client, base_url: str, api_key: str):
 
 def classify_upstream_model(mid):
     lc = str(mid or "").lower()
-    video_keys = ["veo", "sora", "wan2", "wanx", "doubao-seedance", "doubao-1", "kling", "hailuo", "video", "t2v-", "i2v-", "s2v"]
+    video_keys = [
+        "veo", "sora", "wan2", "wanx", "wan-2", "happywan", "doubao-seedance", "seedance",
+        "doubao-1", "kling", "hailuo", "minimax-h", "vidu", "luma/ray", "luma/dream",
+        "ray-2", "pixverse", "higgsfield", "lightricks", "ltx-", "veed", "heygen",
+        "video", "t2v-", "t2v/", "i2v-", "i2v/", "v2v", "s2v",
+    ]
     if any(k in lc for k in video_keys):
         return "video"
-    image_keys = ["banana", "image", "dalle", "dall-e", "imagen", "flux", "stable", "sdxl", "midjourney", "nano-banana", "ideogram", "fal-ai", "z-image", "qwen-image", "klein", "seedream", "doubao-seedream", "text-to-image", "image-to-image"]
+    image_keys = [
+        "banana", "image", "dalle", "dall-e", "imagen", "flux", "stable", "sdxl",
+        "midjourney", "nano-banana", "ideogram", "fal-ai", "z-image", "qwen-image",
+        "klein", "seedream", "doubao-seedream", "dola-", "bria/", "reve/", "recraft",
+        "bfl:", "sourceful/", "riverflow", "photon", "text-to-image", "image-to-image",
+    ]
     if any(k in lc for k in image_keys):
         return "image"
     return "chat"
@@ -18548,6 +19166,149 @@ async def probe_async_endpoint(payload: TestConnectionPayload):
     except httpx.HTTPError as e:
         raise HTTPException(status_code=502, detail=str(e)[:300])
 
+def _soonstudio_extract_groups(raw: Any) -> List[str]:
+    found: List[str] = []
+    seen = set()
+
+    def _add(val: Any):
+        text = str(val or "").strip()
+        if text and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", text) and text not in seen:
+            seen.add(text)
+            found.append(text)
+
+    if isinstance(raw, list):
+        for it in raw:
+            if isinstance(it, str):
+                _add(it)
+            elif isinstance(it, dict):
+                _add(it.get("id") or it.get("group") or it.get("name") or it.get("slug"))
+    elif isinstance(raw, dict):
+        for key in ("groups", "data", "items", "list"):
+            sub = raw.get(key)
+            if isinstance(sub, list):
+                for g in _soonstudio_extract_groups(sub):
+                    _add(g)
+            elif isinstance(sub, dict):
+                for k, v in sub.items():
+                    if isinstance(v, dict) and (v.get("id") or v.get("name") or v.get("group")):
+                        _add(v.get("id") or v.get("group") or k)
+                    else:
+                        _add(k)
+    return found
+
+
+def _soonstudio_catalog_item_category(item: dict) -> str:
+    ptype = str(item.get("primary_type") or item.get("type") or "").strip().lower()
+    cats = [str(c).strip().lower() for c in (item.get("categories") or []) if c]
+    if ptype == "video" or (not ptype and "video" in cats):
+        return "video"
+    if ptype == "image" or (not ptype and "image" in cats):
+        return "image"
+    if ptype in {"chat", "text", "llm", "reasoning", "responses"} or (
+        not ptype and any(c in {"chat", "text", "llm", "reasoning", "responses"} for c in cats)
+    ):
+        return "chat"
+    return classify_upstream_model(item.get("id") or item.get("model") or item.get("name") or "")
+
+
+def _soonstudio_catalog_item_route_hint(mid: str, category: str) -> str:
+    if is_soonstudio_fal_model(mid):
+        return "soonstudio-fal"
+    if category == "video":
+        route = resolve_soonstudio_video_route({"base_url": "https://api.soonstudio.ai/v1"}, mid)
+        route_map = {
+            "v2_generic": "soonstudio-v2",
+            "minimax_v2": "soonstudio-minimax-v2",
+            "minimax_v1": "soonstudio-minimax-v1",
+            "kling": "soonstudio-kling",
+            "vidu": "soonstudio-vidu",
+            "seedance": "soonstudio-seedance",
+            "qwen": "soonstudio-qwen",
+            "higgsfield": "soonstudio-higgsfield",
+            "fal": "soonstudio-fal",
+            "runware": "soonstudio-runware",
+            "openrouter": "soonstudio-openrouter",
+        }
+        return route_map.get(route, "soonstudio-v2")
+    if category == "image":
+        if is_soonstudio_runware_image_model(mid):
+            return "soonstudio-runware"
+        return "openai"
+    if category == "chat" and is_soonstudio_responses_chat_model({"base_url": "https://api.soonstudio.ai/v1", "protocol": "openai"}, mid):
+        return "soonstudio-responses"
+    return "openai"
+
+
+async def _fetch_soonstudio_catalog_and_groups(client: httpx.AsyncClient, base_url: str, api_key: str) -> Dict[str, Any]:
+    origin = soonstudio_origin({"base_url": base_url})
+    headers = {"Accept": "application/json", "Authorization": bearer_auth_value(api_key)}
+
+    async def _safe_get(path: str):
+        try:
+            resp = await client.get(f"{origin}{path}", headers=headers)
+            if resp.status_code >= 400 or looks_like_html_response(resp.text):
+                return None, {"status": resp.status_code, "error": (resp.text or "")[:300]}
+            return (resp.json() if resp.text else {}), None
+        except Exception as exc:
+            return None, {"status": 0, "error": str(exc)[:300]}
+
+    (catalog_raw, catalog_err), (groups_raw, groups_err) = await asyncio.gather(
+        _safe_get("/v1/model-catalog"),
+        _safe_get("/v1/model-groups"),
+    )
+    groups = _soonstudio_extract_groups(groups_raw)
+    group_seen = set(groups)
+    catalog_items: List[Dict[str, Any]] = []
+    model_names_hint: Dict[str, str] = {}
+    model_groups_hint: Dict[str, str] = {}
+    model_routes_hint: Dict[str, str] = {}
+    cat_map: Dict[str, str] = {}
+
+    raw_list = catalog_raw.get("data") if isinstance(catalog_raw, dict) else (catalog_raw if isinstance(catalog_raw, list) else [])
+    if isinstance(raw_list, list):
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            mid = str(entry.get("id") or entry.get("model") or "").strip()
+            if not mid:
+                continue
+            cat = _soonstudio_catalog_item_category(entry)
+            cat_map[mid] = cat
+            label = re.sub(r"\s+", " ", str(entry.get("name") or "").strip())[:160]
+            if label and label != mid:
+                model_names_hint[mid] = label
+            item_groups = _soonstudio_extract_groups(entry.get("groups") or entry.get("group") or entry.get("channel_groups") or [])
+            for g in item_groups:
+                if g not in group_seen:
+                    group_seen.add(g)
+                    groups.append(g)
+            route_hint = _soonstudio_catalog_item_route_hint(mid, cat)
+            model_routes_hint[mid] = route_hint
+            if item_groups and route_hint != "soonstudio-fal":
+                model_groups_hint[mid] = item_groups[0]
+            catalog_items.append({
+                "id": mid,
+                "name": label or mid,
+                "category": cat,
+                "primary_type": str(entry.get("primary_type") or ""),
+                "groups": item_groups,
+                "route": route_hint,
+            })
+
+    return {
+        "origin": origin,
+        "groups": groups,
+        "catalog_items": catalog_items,
+        "category_map": cat_map,
+        "model_names_hint": model_names_hint,
+        "model_groups_hint": model_groups_hint,
+        "model_routes_hint": model_routes_hint,
+        "raw_catalog": catalog_raw,
+        "raw_groups": groups_raw,
+        "errors": {k: v for k, v in (("catalog", catalog_err), ("groups", groups_err)) if v},
+    }
+
+
 async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str = "openai", image_request_mode: str = "openai"):
     """从上游模型列表端点拉取模型，并按名称做轻量分类。"""
     protocol = protocol if protocol in SUPPORTED_PROVIDER_PROTOCOLS else "openai"
@@ -18593,6 +19354,8 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
         defaults["raw"] = rw_probe.get("raw")
         return defaults
     url = upstream_models_url(base_url, protocol)
+    soonstudio_extra = None
+    is_soon = is_soonstudio_provider({"base_url": base_url}) and protocol == "openai"
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.get(url, headers=upstream_model_headers(api_key, protocol))
@@ -18642,6 +19405,8 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
                         }
                 raise HTTPException(status_code=resp.status_code, detail=f"上游 {endpoint_label} 失败：{resp.text[:300]}")
             raw = resp.json()
+            if is_soon:
+                soonstudio_extra = await _fetch_soonstudio_catalog_and_groups(client, base_url, api_key)
     except httpx.HTTPError as e:
         if protocol == "volcengine":
             try:
@@ -18667,6 +19432,18 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
                 pass
         raise HTTPException(status_code=502, detail=f"请求上游模型列表失败：{e}")
     grouped, ids = parse_upstream_models(raw, protocol)
+    if soonstudio_extra:
+        cat_map = soonstudio_extra.get("category_map") or {}
+        if cat_map:
+            rebuilt = {"image": [], "chat": [], "video": []}
+            merged_ids = sorted(set([*ids, *cat_map.keys()]))
+            for mid in merged_ids:
+                cat = cat_map.get(mid) or classify_upstream_model(mid)
+                if cat not in rebuilt:
+                    cat = "chat"
+                rebuilt[cat].append(mid)
+            grouped = rebuilt
+            ids = merged_ids
     grouped, ids = apply_agnes_model_defaults(base_url, grouped, ids)
     grouped = apply_locked_recommended_model_rules(base_url, grouped)
     if protocol == "volcengine" and not ids:
@@ -18680,7 +19457,7 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
             "message": payload["message"],
             "raw": payload["raw"],
         }
-    return {
+    result = {
         "total": len(ids),
         "image_models": grouped["image"],
         "chat_models": grouped["chat"],
@@ -18688,6 +19465,13 @@ async def fetch_models_from_upstream(base_url: str, api_key: str, protocol: str 
         "all": ids,
         "image_request_mode": detect_image_request_mode(base_url, ids) or normalize_image_request_mode(image_request_mode),
     }
+    if soonstudio_extra:
+        result["soonstudio_groups"] = soonstudio_extra.get("groups") or []
+        result["soonstudio_catalog"] = soonstudio_extra.get("catalog_items") or []
+        result["model_names_hint"] = soonstudio_extra.get("model_names_hint") or {}
+        result["model_groups_hint"] = soonstudio_extra.get("model_groups_hint") or {}
+        result["model_routes_hint"] = soonstudio_extra.get("model_routes_hint") or {}
+    return result
 
 @app.post("/api/providers/fetch-models")
 async def fetch_upstream_models_from_payload(payload: TestConnectionPayload):
@@ -18710,6 +19494,145 @@ async def fetch_upstream_models(provider_id: str):
     if not api_key:
         raise HTTPException(status_code=400, detail=f"{provider.get('name') or provider_id} 未配置 API Key")
     return await fetch_models_from_upstream(provider.get("base_url") or "", api_key, provider_protocol(provider), provider.get("image_request_mode") or "openai")
+
+
+class SoonStudioManagePayload(BaseModel):
+    provider_id: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    task_id: str = ""
+    limit: int = 20
+
+
+def _resolve_soonstudio_manage_target(payload: SoonStudioManagePayload) -> Tuple[str, str, dict]:
+    pid = str(payload.provider_id or "").strip().lower()
+    provider: dict = {}
+    if pid:
+        try:
+            provider = get_api_provider_exact(pid)
+        except HTTPException:
+            provider = {"id": pid, "name": pid}
+    base_url = str(payload.base_url or provider.get("base_url") or "https://api.soonstudio.ai/v1").strip().rstrip("/")
+    if not is_soonstudio_provider({"base_url": base_url}):
+        raise HTTPException(status_code=400, detail="当前平台地址不是 SoonStudio 站点")
+    api_key = str(payload.api_key or "").strip() or (provider_env_key_value(pid) if pid else "")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="请先填写或保存 SoonStudio API Key")
+    origin = soonstudio_origin({"base_url": base_url})
+    return origin, api_key, provider
+
+
+def _normalize_soonstudio_balance(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"raw": raw}
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    remaining = None
+    for key in ("balance", "remaining_balance", "remaining_quota", "remaining", "available_balance", "credit_balance", "quota"):
+        val = data.get(key)
+        if val is None and data is not raw:
+            val = raw.get(key)
+        if val is not None and val != "":
+            remaining = val
+            break
+    used = None
+    for key in ("used_quota", "used", "total_used", "spent"):
+        val = data.get(key)
+        if val is None and data is not raw:
+            val = raw.get(key)
+        if val is not None and val != "":
+            used = val
+            break
+    currency = str(data.get("currency") or raw.get("currency") or "USD").strip() or "USD"
+    return {
+        "remaining": remaining,
+        "used": used,
+        "currency": currency,
+        "raw": raw,
+    }
+
+
+def _normalize_soonstudio_usage(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"records": raw if isinstance(raw, list) else [], "raw": raw}
+    records = None
+    for key in ("data", "records", "items", "list", "usage"):
+        if isinstance(raw.get(key), list):
+            records = raw.get(key)
+            break
+    return {
+        "records": records or [],
+        "total": raw.get("total") or (len(records) if isinstance(records, list) else 0),
+        "raw": raw,
+    }
+
+
+@app.post("/api/providers/soonstudio/summary")
+async def soonstudio_account_summary(payload: SoonStudioManagePayload):
+    """查询 SoonStudio 账户余额 (/v1/account/balance)、模型分组 (/v1/model-groups) 与用量/对账 (/v1/api-key/usage)。"""
+    origin, api_key, _provider = _resolve_soonstudio_manage_target(payload)
+    headers = {"Accept": "application/json", "Authorization": bearer_auth_value(api_key)}
+    tid = re.sub(r"[\x00-\x1f\x7f]+", "", str(payload.task_id or "")).strip()[:80]
+    usage_params = {"task_id": tid} if tid else None
+
+    async def _fetch_json(client: httpx.AsyncClient, path: str, params: Optional[dict] = None):
+        try:
+            resp = await client.get(f"{origin}{path}", headers=headers, params=params)
+            if resp.status_code >= 400 or looks_like_html_response(resp.text):
+                return None, {"status": resp.status_code, "message": (resp.text or "")[:300]}
+            return (resp.json() if resp.text else {}), None
+        except Exception as exc:
+            return None, {"status": 0, "message": str(exc)[:300]}
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        (bal_raw, bal_err), (grp_raw, grp_err), (usg_raw, usg_err) = await asyncio.gather(
+            _fetch_json(client, "/v1/account/balance"),
+            _fetch_json(client, "/v1/model-groups"),
+            _fetch_json(client, "/v1/api-key/usage", params=usage_params),
+        )
+    errors = {k: v for k, v in (("balance", bal_err), ("groups", grp_err), ("usage", usg_err)) if v}
+    if len(errors) == 3:
+        statuses = {int(v.get("status") or 0) for v in errors.values()}
+        if statuses & {401, 403}:
+            raise HTTPException(status_code=401, detail="SoonStudio API Key 无效或无权限查看账户信息")
+        first_msg = next((v.get("message") for v in errors.values() if v.get("message")), "SoonStudio 账户信息查询失败")
+        raise HTTPException(status_code=502, detail=f"SoonStudio 查询失败：{first_msg}")
+
+    return {
+        "ok": True,
+        "origin": origin,
+        "balance": _normalize_soonstudio_balance(bal_raw) if bal_raw is not None else None,
+        "groups": _soonstudio_extract_groups(grp_raw) if grp_raw is not None else [],
+        "usage": _normalize_soonstudio_usage(usg_raw) if usg_raw is not None else None,
+        "errors": errors,
+    }
+
+
+@app.post("/api/providers/soonstudio/catalog")
+async def soonstudio_model_catalog(payload: SoonStudioManagePayload):
+    """查询 SoonStudio /v1/model-catalog 与 /v1/model-groups，返回按模型分类与默认路由信息。"""
+    origin, api_key, _provider = _resolve_soonstudio_manage_target(payload)
+    async with httpx.AsyncClient(timeout=25) as client:
+        info = await _fetch_soonstudio_catalog_and_groups(client, origin, api_key)
+    errs = info.get("errors") or {}
+    if errs.get("catalog") and int((errs["catalog"] or {}).get("status") or 0) in {401, 403}:
+        raise HTTPException(status_code=401, detail="SoonStudio API Key 无效或无权限访问模型目录")
+    items = info.get("catalog_items") or []
+    grouped = {"image": [], "chat": [], "video": []}
+    for it in items:
+        cat = it.get("category") if it.get("category") in grouped else "chat"
+        grouped[cat].append(it["id"])
+    return {
+        "ok": True,
+        "origin": origin,
+        "total": len(items),
+        "items": items,
+        "groups": info.get("groups") or [],
+        "grouped": grouped,
+        "model_names_hint": info.get("model_names_hint") or {},
+        "model_groups_hint": info.get("model_groups_hint") or {},
+        "model_routes_hint": info.get("model_routes_hint") or {},
+        "errors": errs,
+    }
 
 async def build_online_image_result(payload: OnlineImageRequest):
     provider = get_api_provider(payload.provider_id)
@@ -18788,7 +19711,7 @@ async def build_online_image_result(payload: OnlineImageRequest):
     except httpx.HTTPStatusError as exc:
         log_net_error(f"生图 HTTP状态错误 provider={provider.get('id')} model={model} size={request_size}", exc)
         text = exc.response.text or ''
-        friendly = friendly_image_error_detail(text, request_size, model)
+        friendly = friendly_image_error_detail(text, request_size, model, status_code=exc.response.status_code)
         detail = friendly or f"上游生图接口错误：{text[:300]}"
         err = HTTPException(status_code=exc.response.status_code, detail=detail)
         upstream_tid = getattr(exc, "upstream_task_id", "") or _current_canvas_upstream_task_id()
@@ -20114,10 +21037,172 @@ async def query_image_task(payload: ImageTaskQueryRequest):
             "raw": raw,
         }
 
+    if is_soonstudio_provider(provider):
+        provider_name = provider.get("name") or provider["id"]
+        api_key = provider_env_key_value(provider["id"])
+        if not api_key:
+            raise HTTPException(status_code=400, detail=f"未配置 {provider_name} 的 API Key，请在 API 设置中填写。")
+        origin = soonstudio_origin(provider)
+        saved_meta = _lookup_upstream_task_meta(provider.get("id") or "", task_id)
+        model_val = str(payload.model or saved_meta.get("model") or "").strip()
+        saved_route = str(saved_meta.get("upstream_route") or "").strip().lower()
+        is_rw = (
+            saved_route == "runware"
+            or is_soonstudio_runware_provider(provider)
+            or is_soonstudio_runware_image_model(model_val, provider)
+        )
+        is_fal = (saved_route == "fal") or (not is_rw and bool(model_val) and is_soonstudio_fal_model(model_val, provider))
+        timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
+        if is_rw:
+            poll_headers = {
+                "Authorization": bearer_auth_value(api_key),
+                "x-studio-channel-group": "runware",
+            }
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/runware/requests/{urllib.parse.quote(task_id, safe='')}"
+            try:
+                async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+                    resp = await _poll_with_live_client_and_fallback(
+                        client,
+                        "GET",
+                        poll_url,
+                        provider=provider,
+                        attempts=3,
+                        retry_delay=0.8,
+                        hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                        timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                        headers=poll_headers,
+                    )
+                    resp.raise_for_status()
+                    raw = resp.json() if resp.text else {}
+            except httpx.HTTPStatusError as exc:
+                text = exc.response.text or ""
+                raise HTTPException(status_code=exc.response.status_code, detail=friendly_image_error_detail(text, "", model_val, status_code=exc.response.status_code) or f"查询 Runware 生图任务失败：{text[:300]}") from exc
+            except (httpx.HTTPError, ssl.SSLError) as exc:
+                raise HTTPException(status_code=502, detail=f"查询 Runware 生图任务失败：{exc}") from exc
+            poll_err = _runware_error_message(raw)
+            if poll_err:
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": friendly_runware_error_detail(json.dumps(raw, ensure_ascii=False), model=model_val) or f"Runware 生图失败：{poll_err}",
+                    "raw": raw,
+                }
+            data_items = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), list) else []
+            first_item = next((it for it in data_items if isinstance(it, dict)), {})
+            st = str(first_item.get("status") or (raw.get("status") if isinstance(raw, dict) else "") or "").strip().lower()
+            if st in {"error", "failed"}:
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": friendly_runware_error_detail(json.dumps(raw, ensure_ascii=False), model=model_val) or f"Runware 生图失败：{raw}",
+                    "raw": raw,
+                }
+            image_items = _extract_runware_image_items(raw)
+            for it in image_items:
+                if isinstance(it, dict) and it.get("type") == "url":
+                    val = str(it.get("value") or "").strip()
+                    if val and not val.startswith(("/output/", "/assets/")):
+                        it["value"] = resolve_soonstudio_url(origin, val, val)
+            if image_items:
+                return await _finalize_recovered_image_query(
+                    image_items, provider=provider, task_id=task_id, payload=payload, raw=raw
+                )
+            return {
+                "status": "running",
+                "task_id": task_id,
+                "provider_id": provider["id"],
+                "provider_name": provider_name,
+                "message": "SoonStudio Runware 任务仍在生成中",
+                "raw": raw,
+            }
+
+        if is_fal:
+            poll_headers = soonstudio_fal_headers(provider, model_val, json_body=False)
+            endpoint = normalize_soonstudio_fal_endpoint(model_val)
+            status_url = str(saved_meta.get("poll_url") or "").strip() or (
+                f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(task_id, safe='')}/status" if endpoint else ""
+            )
+            response_url = str(saved_meta.get("response_url") or "").strip() or (
+                f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(task_id, safe='')}" if endpoint else ""
+            )
+            if not status_url:
+                raise HTTPException(status_code=400, detail="缺少 Fal 任务查询地址或模型标识")
+            try:
+                async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+                    resp = await _poll_with_live_client_and_fallback(
+                        client,
+                        "GET",
+                        status_url,
+                        provider=provider,
+                        attempts=3,
+                        retry_delay=0.8,
+                        hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                        timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                        headers=poll_headers,
+                    )
+                    resp.raise_for_status()
+                    st_raw = resp.json() if resp.text else {}
+                    st = str(st_raw.get("status") or "").strip().upper()
+                    if st in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
+                        return {
+                            "status": "failed",
+                            "task_id": task_id,
+                            "provider_id": provider["id"],
+                            "provider_name": provider_name,
+                            "error": f"SoonStudio Fal 生图失败：{st_raw.get('error') or st_raw.get('detail') or st_raw}",
+                            "raw": st_raw,
+                        }
+                    image_items = _extract_fal_image_items(st_raw)
+                    final_raw = st_raw
+                    if not image_items and st == "COMPLETED":
+                        resp_eff = resolve_soonstudio_url(origin, st_raw.get("response_url"), response_url)
+                        if resp_eff:
+                            res_resp = await _poll_with_live_client_and_fallback(
+                                client,
+                                "GET",
+                                resp_eff,
+                                provider=provider,
+                                attempts=3,
+                                retry_delay=0.8,
+                                hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                                timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                                headers=poll_headers,
+                            )
+                            res_resp.raise_for_status()
+                            final_raw = res_resp.json() if res_resp.text else {}
+                            image_items = _extract_fal_image_items(final_raw)
+            except httpx.HTTPStatusError as exc:
+                text = exc.response.text or ""
+                raise HTTPException(status_code=exc.response.status_code, detail=friendly_image_error_detail(text, "", model_val, status_code=exc.response.status_code) or f"查询 SoonStudio Fal 生图任务失败：{text[:300]}") from exc
+            except (httpx.HTTPError, ssl.SSLError) as exc:
+                raise HTTPException(status_code=502, detail=f"查询 SoonStudio Fal 生图任务失败：{exc}") from exc
+            for it in image_items:
+                if isinstance(it, dict) and it.get("type") == "url":
+                    val = str(it.get("value") or "").strip()
+                    if val and not val.startswith(("/output/", "/assets/")):
+                        it["value"] = resolve_soonstudio_url(origin, val, val)
+            if image_items:
+                return await _finalize_recovered_image_query(
+                    image_items, provider=provider, task_id=task_id, payload=payload, raw=final_raw
+                )
+            return {
+                "status": "running",
+                "task_id": task_id,
+                "provider_id": provider["id"],
+                "provider_name": provider_name,
+                "message": "SoonStudio Fal 任务仍在生成中",
+                "raw": final_raw,
+            }
+
+    saved_image_poll_url = str(_lookup_upstream_task_meta(provider.get("id") or "", task_id).get("poll_url") or "").strip()
     timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
     try:
         async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
-            raw = await fetch_image_task_payload(client, task_id, provider, model=payload.model)
+            raw = await fetch_image_task_payload(client, task_id, provider, model=payload.model, poll_url=saved_image_poll_url)
     except httpx.HTTPStatusError as exc:
         log_net_error(f"查询生图任务 HTTP状态错误 provider={provider.get('id')} task_id={task_id}", exc)
         text = exc.response.text or ""
@@ -20173,47 +21258,82 @@ async def query_video_task(payload: ImageTaskQueryRequest):
     provider_name = provider.get("name") or provider["id"]
 
     if is_soonstudio_provider(provider):
+        provider_name = provider.get("name") or provider["id"]
         api_key = provider_env_key_value(provider["id"])
         if not api_key:
             raise HTTPException(status_code=400, detail=f"未配置 {provider_name} 的 API Key，请在 API 设置中填写。")
         origin = soonstudio_origin(provider)
         origin_host = (urllib.parse.urlsplit(origin).hostname or "").lower()
-        model_val = str(payload.model or "").strip()
-        use_openrouter = task_id.startswith("gen-vid-") or (
-            bool(model_val)
-            and is_soonstudio_openrouter_video_model(model_val)
-            and not is_soonstudio_runware_video_model(model_val)
-        )
-        if use_openrouter:
-            poll_headers = {
-                "Authorization": f"Bearer {api_key}",
-                "x-studio-channel-group": "openrouter",
+        saved_meta = _lookup_upstream_task_meta(provider.get("id") or "", task_id)
+        model_val = str(payload.model or saved_meta.get("model") or "").strip()
+        saved_route = str(saved_meta.get("upstream_route") or "").strip().lower()
+        if saved_route:
+            route = saved_route
+        elif task_id.startswith("gen-vid-"):
+            route = "openrouter"
+        elif model_val:
+            route = resolve_soonstudio_video_route(provider, model_val)
+        elif (
+            is_soonstudio_runware_provider(provider)
+            or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", task_id, re.I)
+            or not model_val
+        ):
+            route = "runware"
+        else:
+            route = "v2_generic"
+
+        async def _finish_video_recovery(urls_found: List[str], prefix: str, dl_hdrs: Dict[str, str], raw_obj: Any):
+            local_urls = []
+            for url in urls_found:
+                resolved_url = url if str(url or "").startswith(("/output/", "/assets/")) else resolve_soonstudio_url(origin, url, url)
+                url_host = (urllib.parse.urlsplit(str(resolved_url or "")).hostname or "").lower()
+                eff_dl = dl_hdrs if (origin_host and url_host == origin_host) else None
+                local_urls.append(await save_remote_video_to_output(resolved_url, prefix=prefix, extra_headers=eff_dl, raise_on_error=True))
+            return {
+                "status": "succeeded",
+                "videos": local_urls,
+                "task_id": task_id,
+                "provider_id": provider["id"],
+                "provider_name": provider_name,
+                "raw": raw_obj,
             }
-            poll_url = f"{origin}/openrouter/v1/videos/{urllib.parse.quote(task_id, safe='')}"
+
+        async def _poll_once(method: str, url: str, hdrs: Dict[str, str], json_body: Optional[dict] = None):
             try:
                 async with shared_async_http_client(
                     timeout=VIDEO_TASK_POLL_REQUEST_TIMEOUT,
                     follow_redirects=True,
                     trust_env=provider_trust_env(provider),
                 ) as client:
-                    resp = await _poll_with_live_client_and_fallback(
-                        client,
-                        "GET",
-                        poll_url,
-                        provider=provider,
-                        attempts=3,
-                        retry_delay=0.8,
-                        hard_timeout=VIDEO_TASK_POLL_HARD_TIMEOUT,
-                        timeout=VIDEO_TASK_POLL_REQUEST_TIMEOUT,
-                        headers=poll_headers,
-                    )
+                    kw: Dict[str, Any] = {
+                        "provider": provider,
+                        "attempts": 3,
+                        "retry_delay": 0.8,
+                        "hard_timeout": VIDEO_TASK_POLL_HARD_TIMEOUT,
+                        "timeout": VIDEO_TASK_POLL_REQUEST_TIMEOUT,
+                        "headers": hdrs,
+                    }
+                    if json_body is not None:
+                        kw["json"] = json_body
+                    resp = await _poll_with_live_client_and_fallback(client, method, url, **kw)
                     resp.raise_for_status()
-                    raw = resp.json()
+                    return resp.json() if resp.text else {}
             except httpx.HTTPStatusError as exc:
                 text = exc.response.text or ""
-                raise HTTPException(status_code=exc.response.status_code, detail=f"查询 SoonStudio 视频任务失败：{text[:300]}") from exc
+                raise HTTPException(
+                    status_code=exc.response.status_code,
+                    detail=friendly_video_error_detail(text, model_val, provider, status_code=exc.response.status_code) or f"查询 SoonStudio 视频任务失败：{text[:300]}",
+                ) from exc
             except (httpx.HTTPError, ssl.SSLError) as exc:
                 raise HTTPException(status_code=502, detail=f"查询 SoonStudio 视频任务失败：{exc}") from exc
+
+        if route == "openrouter":
+            poll_headers = {
+                "Authorization": f"Bearer {api_key}",
+                "x-studio-channel-group": "openrouter",
+            }
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/openrouter/v1/videos/{urllib.parse.quote(task_id, safe='')}"
+            raw = await _poll_once("GET", poll_url, poll_headers)
             st = str(raw.get("status") or "").strip().lower() if isinstance(raw, dict) else ""
             if st in {"failed", "cancelled", "expired", "error"}:
                 err_val = (raw.get("error") or raw.get("message") or st) if isinstance(raw, dict) else st
@@ -20231,20 +21351,7 @@ async def query_video_task(payload: ImageTaskQueryRequest):
             if not urls and st in {"completed", "succeeded"}:
                 urls = [f"{origin}/openrouter/v1/videos/{urllib.parse.quote(task_id, safe='')}/content?index=0"]
             if urls:
-                local_urls = []
-                for url in urls:
-                    resolved_url = url if str(url or "").startswith(("/output/", "/assets/")) else resolve_soonstudio_url(origin, url, url)
-                    url_host = (urllib.parse.urlsplit(str(resolved_url or "")).hostname or "").lower()
-                    dl_headers = poll_headers if (origin_host and url_host == origin_host) else None
-                    local_urls.append(await save_remote_video_to_output(resolved_url, prefix="soon_or_", extra_headers=dl_headers, raise_on_error=True))
-                return {
-                    "status": "succeeded",
-                    "videos": local_urls,
-                    "task_id": task_id,
-                    "provider_id": provider["id"],
-                    "provider_name": provider_name,
-                    "raw": raw,
-                }
+                return await _finish_video_recovery(urls, "soon_or_", poll_headers, raw)
             return {
                 "status": "running",
                 "task_id": task_id,
@@ -20254,75 +21361,168 @@ async def query_video_task(payload: ImageTaskQueryRequest):
                 "raw": raw,
             }
 
-        poll_headers = {
-            "Authorization": f"Bearer {api_key}",
-            "x-studio-channel-group": "runware",
-        }
-        poll_url = f"{origin}/runware/requests/{urllib.parse.quote(task_id, safe='')}"
-        try:
+        if route == "runware":
+            poll_headers = {
+                "Authorization": f"Bearer {api_key}",
+                "x-studio-channel-group": "runware",
+            }
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/runware/requests/{urllib.parse.quote(task_id, safe='')}"
+            raw = await _poll_once("GET", poll_url, poll_headers)
+            poll_err = _runware_error_message(raw)
+            if poll_err:
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": f"SoonStudio Runware 视频失败：{poll_err}",
+                    "raw": raw,
+                }
+            data_items = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), list) else []
+            first_item = next((it for it in data_items if isinstance(it, dict)), {})
+            st = str(first_item.get("status") or (raw.get("status") if isinstance(raw, dict) else "") or "").strip().lower()
+            if st in {"error", "failed"}:
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": f"SoonStudio Runware 视频生成失败：{raw}",
+                    "raw": raw,
+                }
+            urls = _extract_soonstudio_video_urls(raw, origin)
+            if urls:
+                return await _finish_video_recovery(urls, "soon_rw_", poll_headers, raw)
+            if st in {"success", "partial", "completed", "succeeded"}:
+                raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频已完成但未返回视频地址：{raw}")
+            return {
+                "status": "running",
+                "task_id": task_id,
+                "provider_id": provider["id"],
+                "provider_name": provider_name,
+                "message": "SoonStudio 视频仍在生成中",
+                "raw": raw,
+            }
+
+        if route == "fal":
+            poll_headers = soonstudio_fal_headers(provider, model_val, json_body=False)
+            endpoint = normalize_soonstudio_fal_endpoint(model_val)
+            status_url = str(saved_meta.get("poll_url") or "").strip() or (
+                f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(task_id, safe='')}/status" if endpoint else ""
+            )
+            response_url = str(saved_meta.get("response_url") or "").strip() or (
+                f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(task_id, safe='')}" if endpoint else ""
+            )
+            if not status_url:
+                raise HTTPException(status_code=400, detail="缺少 Fal 视频查询地址或模型标识")
+            st_raw = await _poll_once("GET", status_url, poll_headers)
+            st = str(st_raw.get("status") or "").strip().upper()
+            if st in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": f"SoonStudio Fal 视频失败：{st_raw.get('error') or st_raw.get('detail') or st_raw}",
+                    "raw": st_raw,
+                }
+            urls = _extract_soonstudio_video_urls(st_raw, origin)
+            final_raw = st_raw
+            if not urls and st == "COMPLETED":
+                resp_eff = resolve_soonstudio_url(origin, st_raw.get("response_url"), response_url)
+                if resp_eff:
+                    final_raw = await _poll_once("GET", resp_eff, poll_headers)
+                    urls = _extract_soonstudio_video_urls(final_raw, origin)
+            if urls:
+                return await _finish_video_recovery(urls, "soon_fal_", poll_headers, final_raw)
+            return {
+                "status": "running",
+                "task_id": task_id,
+                "provider_id": provider["id"],
+                "provider_name": provider_name,
+                "message": "SoonStudio Fal 视频仍在生成中",
+                "raw": final_raw,
+            }
+
+        poll_headers = soonstudio_channel_headers(provider, model_val, json_body=(route == "higgsfield"))
+        if route == "kling":
+            kling_kind = str(saved_meta.get("kling_kind") or "").strip()
+            candidate_urls = (
+                [str(saved_meta.get("poll_url") or "").strip() or f"{origin}/kling/v1/videos/{kling_kind}/{urllib.parse.quote(task_id, safe='')}"]
+                if kling_kind
+                else [
+                    f"{origin}/kling/v1/videos/image2video/{urllib.parse.quote(task_id, safe='')}",
+                    f"{origin}/kling/v1/videos/text2video/{urllib.parse.quote(task_id, safe='')}",
+                ]
+            )
+            raw = None
+            last_404 = None
+            for cand in candidate_urls:
+                try:
+                    raw = await _poll_once("GET", cand, poll_headers)
+                    break
+                except HTTPException as exc:
+                    if exc.status_code == 404:
+                        last_404 = exc
+                        continue
+                    raise
+            if raw is None:
+                raise last_404 or HTTPException(status_code=404, detail="未找到 SoonStudio 可灵视频任务")
+            status_flag, urls, err_msg = _soonstudio_kling_check(raw, origin)
+            prefix = "soon_kling_"
+        elif route == "vidu":
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/vidu/v2/tasks/{urllib.parse.quote(task_id, safe='')}/creations"
+            raw = await _poll_once("GET", poll_url, poll_headers)
+            status_flag, urls, err_msg = _soonstudio_vidu_check(raw, origin)
+            prefix = "soon_vidu_"
+        elif route == "minimax_v2":
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/minimax/v2/query/video_generation/{urllib.parse.quote(task_id, safe='')}"
+            raw = await _poll_once("GET", poll_url, poll_headers)
+            status_flag, urls, err_msg = _soonstudio_minimax_v2_check(raw, origin)
+            prefix = "soon_mm2_"
+        elif route == "minimax_v1":
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/minimax/v1/query/video_generation?{urllib.parse.urlencode({'task_id': task_id})}"
+            raw = await _poll_once("GET", poll_url, poll_headers)
             async with shared_async_http_client(
                 timeout=VIDEO_TASK_POLL_REQUEST_TIMEOUT,
                 follow_redirects=True,
                 trust_env=provider_trust_env(provider),
             ) as client:
-                resp = await _poll_with_live_client_and_fallback(
-                    client,
-                    "GET",
-                    poll_url,
-                    provider=provider,
-                    attempts=3,
-                    retry_delay=0.8,
-                    hard_timeout=VIDEO_TASK_POLL_HARD_TIMEOUT,
-                    timeout=VIDEO_TASK_POLL_REQUEST_TIMEOUT,
-                    headers=poll_headers,
-                )
-                resp.raise_for_status()
-                raw = resp.json()
-        except httpx.HTTPStatusError as exc:
-            text = exc.response.text or ""
-            raise HTTPException(status_code=exc.response.status_code, detail=f"查询 SoonStudio 视频任务失败：{text[:300]}") from exc
-        except (httpx.HTTPError, ssl.SSLError) as exc:
-            raise HTTPException(status_code=502, detail=f"查询 SoonStudio 视频任务失败：{exc}") from exc
-        poll_err = _runware_error_message(raw)
-        if poll_err:
+                status_flag, urls, err_msg = await _soonstudio_minimax_v1_check(client, raw, origin, provider, poll_headers)
+            prefix = "soon_mm1_"
+        elif route == "seedance":
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/seedance/v3/contents/generations/tasks/{urllib.parse.quote(task_id, safe='')}"
+            raw = await _poll_once("GET", poll_url, poll_headers)
+            status_flag, urls, err_msg = _soonstudio_seedance_check(raw, origin)
+            prefix = "soon_sd_"
+        elif route == "qwen":
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/qwen/api/v1/tasks/{urllib.parse.quote(task_id, safe='')}"
+            raw = await _poll_once("GET", poll_url, poll_headers)
+            status_flag, urls, err_msg = _soonstudio_qwen_check(raw, origin)
+            prefix = "soon_wan_"
+        elif route == "higgsfield":
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/higgsfield/feed/{urllib.parse.quote(task_id, safe='')}"
+            raw = await _poll_once("POST", poll_url, poll_headers, json_body={"task_id": task_id})
+            status_flag, urls, err_msg = _soonstudio_higgsfield_check(raw, origin)
+            prefix = "soon_hf_"
+        else:
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/v2/videos/generations/{urllib.parse.quote(task_id, safe='')}"
+            poll_url = _append_query_param_if_missing(poll_url, "language", "zh")
+            raw = await _poll_once("GET", poll_url, poll_headers)
+            status_flag, urls, err_msg = _soonstudio_v2_check(raw, origin)
+            prefix = "soon_v2_"
+
+        if status_flag == "failed":
             return {
                 "status": "failed",
                 "task_id": task_id,
                 "provider_id": provider["id"],
                 "provider_name": provider_name,
-                "error": f"SoonStudio Runware 视频失败：{poll_err}",
+                "error": err_msg or "SoonStudio 视频失败",
                 "raw": raw,
             }
-        data_items = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), list) else []
-        first_item = next((it for it in data_items if isinstance(it, dict)), {})
-        st = str(first_item.get("status") or (raw.get("status") if isinstance(raw, dict) else "") or "").strip().lower()
-        if st in {"error", "failed"}:
-            return {
-                "status": "failed",
-                "task_id": task_id,
-                "provider_id": provider["id"],
-                "provider_name": provider_name,
-                "error": f"SoonStudio Runware 视频生成失败：{raw}",
-                "raw": raw,
-            }
-        urls = _extract_soonstudio_video_urls(raw, origin)
-        if urls:
-            local_urls = []
-            for url in urls:
-                resolved_url = url if str(url or "").startswith(("/output/", "/assets/")) else resolve_soonstudio_url(origin, url, url)
-                url_host = (urllib.parse.urlsplit(str(resolved_url or "")).hostname or "").lower()
-                dl_headers = poll_headers if (origin_host and url_host == origin_host) else None
-                local_urls.append(await save_remote_video_to_output(resolved_url, prefix="soon_rw_", extra_headers=dl_headers, raise_on_error=True))
-            return {
-                "status": "succeeded",
-                "videos": local_urls,
-                "task_id": task_id,
-                "provider_id": provider["id"],
-                "provider_name": provider_name,
-                "raw": raw,
-            }
-        if st in {"success", "partial", "completed", "succeeded"}:
-            raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频已完成但未返回视频地址：{raw}")
+        if status_flag == "succeeded" and urls:
+            return await _finish_video_recovery(urls, prefix, poll_headers, raw)
         return {
             "status": "running",
             "task_id": task_id,
@@ -22146,9 +23346,12 @@ def _extract_soonstudio_video_urls(raw: Any, origin: str) -> List[str]:
                 val = node.get(k)
                 if isinstance(val, str):
                     s = val.strip()
-                    if s.startswith(("/openrouter/", "/runware/")):
+                    if s.startswith(("/openrouter/", "/runware/", "http://", "https://")):
                         _add(s)
-            for container_key in ("videos", "outputs", "data", "detail", "result", "results", "content"):
+            for container_key in (
+                "videos", "outputs", "output", "data", "detail", "result", "results",
+                "content", "task_result", "creations", "file", "raw",
+            ):
                 if container_key in node:
                     _scan_rel(node.get(container_key))
 
@@ -22191,18 +23394,388 @@ def is_soonstudio_runware_base_url(base_url: str) -> bool:
 def is_soonstudio_runware_provider(provider) -> bool:
     return is_soonstudio_runware_base_url((provider or {}).get("base_url") or "")
 
-def is_soonstudio_runware_image_model(model: str) -> bool:
+SOONSTUDIO_FAL_AUTHOR_PREFIXES = (
+    "fal-ai/",
+    "fal/",
+    "xai/",
+    "bria/",
+    "lightricks/",
+    "pixverse/",
+    "ideogram/",
+    "luma/",
+    "veed/",
+    "heygen/",
+    "reve/",
+    "tripo3d/",
+    "hitem3d/",
+    "meshy/",
+)
+
+
+def normalize_soonstudio_fal_endpoint(model: str) -> str:
+    raw = str(model or "").strip().lstrip("/")
+    if raw.lower().startswith("fal/"):
+        raw = raw[4:]
+    return raw
+
+
+def is_soonstudio_runware_image_model(model: str, provider: Optional[dict] = None) -> bool:
+    override = soonstudio_model_route_override(provider, model)
+    if override == "soonstudio-runware":
+        return True
+    if override:
+        return False
     raw = str(model or "").strip()
     return bool(raw and RUNWARE_AIR_MODEL_RE.fullmatch(raw))
 
-def is_soonstudio_runware_video_model(model: str) -> bool:
+
+def is_soonstudio_runware_video_model(model: str, provider: Optional[dict] = None) -> bool:
+    override = soonstudio_model_route_override(provider, model)
+    if override == "soonstudio-runware":
+        return True
+    if override:
+        return False
     raw = str(model or "").strip()
     lower = raw.lower()
     return is_soonstudio_runware_image_model(raw) or lower.startswith(("klingai:", "alibaba:", "runware:")) or "@" in lower
 
-def is_soonstudio_openrouter_video_model(model: str) -> bool:
+
+def is_soonstudio_fal_model(model: str, provider: Optional[dict] = None) -> bool:
+    override = soonstudio_model_route_override(provider, model)
+    if override == "soonstudio-fal":
+        return True
+    if override:
+        return False
     raw = str(model or "").strip()
-    return "/" in raw and not is_soonstudio_runware_video_model(raw)
+    lower = raw.lower()
+    if not raw or is_soonstudio_runware_video_model(raw, provider):
+        return False
+    if lower.startswith(SOONSTUDIO_FAL_AUTHOR_PREFIXES):
+        return True
+    if raw.count("/") >= 2 and not lower.startswith(("openrouter/", "seedream-")):
+        return True
+    return False
+
+
+def is_soonstudio_openrouter_video_model(model: str, provider: Optional[dict] = None) -> bool:
+    override = soonstudio_model_route_override(provider, model)
+    if override == "soonstudio-openrouter":
+        return True
+    if override:
+        return False
+    raw = str(model or "").strip()
+    return "/" in raw and not is_soonstudio_runware_video_model(raw, provider) and not is_soonstudio_fal_model(raw, provider)
+
+
+def resolve_soonstudio_video_route(provider: Optional[dict], model: str) -> str:
+    override = soonstudio_model_route_override(provider, model)
+    route_override_map = {
+        "soonstudio-runware": "runware",
+        "soonstudio-fal": "fal",
+        "soonstudio-openrouter": "openrouter",
+        "soonstudio-kling": "kling",
+        "soonstudio-vidu": "vidu",
+        "soonstudio-minimax-v2": "minimax_v2",
+        "soonstudio-minimax-v1": "minimax_v1",
+        "soonstudio-seedance": "seedance",
+        "soonstudio-qwen": "qwen",
+        "soonstudio-higgsfield": "higgsfield",
+        "soonstudio-v2": "v2_generic",
+    }
+    if override in route_override_map:
+        return route_override_map[override]
+    if is_soonstudio_runware_provider(provider) or is_soonstudio_runware_video_model(model, provider):
+        return "runware"
+    if is_soonstudio_fal_model(model, provider):
+        return "fal"
+    if is_soonstudio_openrouter_video_model(model, provider):
+        return "openrouter"
+    lower = str(model or "").strip().lower()
+    if lower.startswith("higgsfield"):
+        return "higgsfield"
+    if re.search(r"(^|[^a-z])kling([^a-z]|$)", lower) and lower != "kling-4.0":
+        return "kling"
+    if re.match(r"^vidu", lower) or re.search(r"viduq\d", lower):
+        return "vidu"
+    if re.search(r"minimax|hailuo|i2v-01|t2v-01|s2v-01", lower) and not re.search(r"speech|tts|voice|t2a|minimax-m\d", lower):
+        if re.match(r"^minimax-h\d", lower):
+            return "minimax_v2"
+        return "minimax_v1"
+    if re.search(r"doubao-seedance|seedance", lower) and not re.search(r"seedream|seed-audio|seed-tts|seededit", lower):
+        return "seedance"
+    if (re.match(r"^(?:wanx?|wan)\d", lower) or re.search(r"wanx2|wan2\.\d|-t2v|-i2v|-kf2v|-r2v|-s2v", lower)) and not re.search(r"wan\d.*image", lower):
+        return "qwen"
+    return "v2_generic"
+
+
+def soonstudio_channel_headers(
+    provider: Optional[dict],
+    model: str = "",
+    *,
+    json_body: bool = True,
+    studio_task_id: str = "",
+    extra_headers: Optional[Dict[str, str]] = None,
+    include_group: bool = True,
+    include_request_model: bool = True,
+) -> Dict[str, str]:
+    api_key = provider_env_key_value((provider or {}).get("id") or "")
+    if not api_key:
+        provider_name = (provider or {}).get("name") or (provider or {}).get("id") or "SoonStudio"
+        raise HTTPException(status_code=400, detail=f"未配置 {provider_name} 的 API Key，请在 API 平台管理中填写。")
+    headers: Dict[str, str] = {
+        "Accept": "application/json",
+        "Authorization": bearer_auth_value(api_key),
+    }
+    if include_group and provider and model:
+        group = str((provider.get("model_groups") or {}).get(model) or "").strip()
+        if group:
+            headers["x-studio-channel-group"] = group
+    if include_request_model and model:
+        headers["x-studio-request-model"] = str(model).strip()
+    if studio_task_id:
+        clean_tid = re.sub(r"[\x00-\x1f\x7f]+", "", str(studio_task_id)).strip()[:80]
+        if clean_tid:
+            headers["X-Studio-Task-Id"] = clean_tid
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
+    return headers
+
+
+def soonstudio_fal_headers(
+    provider: Optional[dict],
+    model: str = "",
+    *,
+    json_body: bool = True,
+    studio_task_id: str = "",
+) -> Dict[str, str]:
+    return soonstudio_channel_headers(
+        provider,
+        model,
+        json_body=json_body,
+        studio_task_id=studio_task_id,
+        include_group=True,
+        include_request_model=False,
+    )
+
+
+def _extract_fal_image_items(raw: Any) -> List[dict]:
+    items: List[dict] = []
+    seen = set()
+
+    def _add(it: Optional[dict]):
+        if not isinstance(it, dict) or not it.get("value"):
+            return
+        k = (it.get("type") or "url", it.get("value"))
+        if k not in seen:
+            seen.add(k)
+            items.append(it)
+
+    if isinstance(raw, dict):
+        imgs = raw.get("images")
+        if isinstance(imgs, list):
+            for entry in imgs:
+                if isinstance(entry, dict) and entry.get("url"):
+                    _add({"type": "url", "value": str(entry["url"]).strip()})
+                elif isinstance(entry, str) and entry.strip():
+                    _add(image_payload_from_string(entry.strip()))
+        single = raw.get("image")
+        if isinstance(single, dict) and single.get("url"):
+            _add({"type": "url", "value": str(single["url"]).strip()})
+        elif isinstance(single, str) and single.strip():
+            _add(image_payload_from_string(single.strip()))
+        if not items:
+            try:
+                for it in extract_images(raw):
+                    _add(it)
+            except HTTPException:
+                pass
+    return items
+
+
+async def generate_soonstudio_fal_image(
+    prompt: str,
+    size: str,
+    model: str,
+    reference_images=None,
+    provider=None,
+    aspect_ratio: str = "",
+    resolution: str = "",
+    output_format: str = "",
+):
+    provider = provider or {}
+    origin = soonstudio_origin(provider)
+    endpoint = normalize_soonstudio_fal_endpoint(model)
+    studio_task_id = new_soonstudio_task_id("fal-img")
+    submit_headers = soonstudio_fal_headers(provider, model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_fal_headers(provider, model, json_body=False)
+
+    body: Dict[str, Any] = {
+        "prompt": str(prompt or "").strip(),
+        "num_images": 1,
+    }
+    ar = str(aspect_ratio or "").strip()
+    if ar in {"1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "9:21"}:
+        body["aspect_ratio"] = ar
+    elif size and str(size).strip().lower() != "auto":
+        w, h = parse_size_pair(size)
+        if w > 0 and h > 0:
+            body["image_size"] = {"width": w, "height": h}
+    fmt = str(output_format or "").strip().lower()
+    if fmt in {"png", "jpeg", "jpg", "webp"}:
+        body["output_format"] = "jpeg" if fmt == "jpg" else fmt
+
+    img_urls = []
+    for ref in (reference_images or [])[:8]:
+        raw_u = str((ref or {}).get("url") or "").strip()
+        if not raw_u:
+            continue
+        enc = await soonstudio_video_media_url(raw_u, is_image=True)
+        if enc:
+            img_urls.append(enc)
+    if len(img_urls) == 1:
+        body["image_url"] = img_urls[0]
+    elif len(img_urls) > 1:
+        body["image_urls"] = img_urls
+
+    submit_url = f"{origin}/fal/{endpoint}"
+    timeout = httpx.Timeout(connect=20.0, read=600.0, write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client,
+            submit_url,
+            provider=provider,
+            timeout=timeout,
+            follow_redirects=True,
+            headers=submit_headers,
+            json=body,
+        )
+        if resp.status_code >= 400:
+            friendly = friendly_image_error_detail(resp.text, size, model, status_code=resp.status_code)
+            raise HTTPException(
+                status_code=resp.status_code,
+                detail=friendly or f"SoonStudio Fal 生图接口错误：{resp.text[:300]}",
+            )
+        raw = resp.json() if resp.text else {}
+        image_items = _extract_fal_image_items(raw)
+        request_id = str(raw.get("request_id") or extract_task_id(raw) or "").strip()
+        status_url = resolve_soonstudio_url(
+            origin,
+            raw.get("status_url"),
+            f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(request_id, safe='')}/status" if request_id else "",
+        )
+        response_url = resolve_soonstudio_url(
+            origin,
+            raw.get("response_url"),
+            f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(request_id, safe='')}" if request_id else "",
+        )
+        cancel_url = resolve_soonstudio_url(origin, raw.get("cancel_url"), "")
+        result = raw
+
+        if not image_items:
+            if not request_id and not status_url:
+                raise HTTPException(status_code=502, detail=f"SoonStudio Fal 生图未返回图片或队列任务 ID：{raw}")
+            await report_canvas_task_progress(
+                stage="polling",
+                upstream_task_id=request_id or status_url,
+                provider_id=provider.get("id", "soonstudio"),
+                model=model,
+                poll_url=status_url,
+                response_url=response_url,
+                cancel_url=cancel_url,
+                upstream_route="fal",
+                studio_task_id=studio_task_id,
+            )
+            deadline = time.monotonic() + max(600.0, float(IMAGE_TASK_TIMEOUT))
+            started = time.monotonic()
+            consecutive_poll_errors = 0
+            is_live_client = _is_live_scoped_http_client(client)
+            completed = False
+            while time.monotonic() < deadline:
+                await asyncio.sleep(1.5 if (time.monotonic() - started) < 35.0 else 3.0)
+                try:
+                    poll_resp = await _poll_with_live_client_and_fallback(
+                        client,
+                        "GET",
+                        status_url,
+                        provider=provider,
+                        attempts=3,
+                        retry_delay=0.8,
+                        hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                        timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                        headers=poll_headers,
+                    )
+                    if poll_resp.status_code >= 400:
+                        friendly = friendly_image_error_detail(poll_resp.text, size, model, status_code=poll_resp.status_code)
+                        err = HTTPException(status_code=poll_resp.status_code, detail=friendly or f"SoonStudio Fal 状态查询失败：{poll_resp.text[:300]}")
+                        setattr(err, "upstream_task_id", request_id)
+                        raise err
+                    consecutive_poll_errors = 0
+                except HTTPException:
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    setattr(exc, "upstream_task_id", request_id)
+                    raise
+                except httpx.HTTPError as exc:
+                    if isinstance(exc, _POLL_TRANSIENT_HTTPX_ERRORS) and is_live_client and consecutive_poll_errors < IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS:
+                        consecutive_poll_errors += 1
+                        await asyncio.sleep(min(2.0 * consecutive_poll_errors, max(0.0, deadline - time.monotonic())))
+                        continue
+                    setattr(exc, "upstream_task_id", request_id)
+                    raise
+                st_raw = poll_resp.json() if poll_resp.text else {}
+                st = str(st_raw.get("status") or "").strip().upper()
+                if st in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
+                    err = HTTPException(status_code=502, detail=f"SoonStudio Fal 生图失败：{st_raw.get('error') or st_raw.get('detail') or st_raw}")
+                    setattr(err, "upstream_task_id", request_id)
+                    raise err
+                candidate_items = _extract_fal_image_items(st_raw)
+                if candidate_items:
+                    image_items = candidate_items
+                    result = st_raw
+                    completed = True
+                    break
+                if st == "COMPLETED":
+                    resp_url_eff = resolve_soonstudio_url(origin, st_raw.get("response_url"), response_url)
+                    if resp_url_eff:
+                        res_resp = await _poll_with_live_client_and_fallback(
+                            client,
+                            "GET",
+                            resp_url_eff,
+                            provider=provider,
+                            attempts=3,
+                            retry_delay=0.8,
+                            hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
+                            timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
+                            headers=poll_headers,
+                        )
+                        if res_resp.status_code >= 400:
+                            friendly = friendly_image_error_detail(res_resp.text, size, model, status_code=res_resp.status_code)
+                            err = HTTPException(status_code=res_resp.status_code, detail=friendly or f"SoonStudio Fal 获取结果失败：{res_resp.text[:300]}")
+                            setattr(err, "upstream_task_id", request_id)
+                            raise err
+                        result = res_resp.json() if res_resp.text else {}
+                        image_items = _extract_fal_image_items(result)
+                    completed = True
+                    break
+            if not completed or not image_items:
+                err = HTTPException(status_code=504, detail=f"SoonStudio Fal 生图超时或未返回图片，request_id={request_id}")
+                setattr(err, "upstream_task_id", request_id)
+                raise err
+
+    local_urls = []
+    for idx, item in enumerate(image_items):
+        if isinstance(item, dict) and item.get("type") == "url":
+            val = str(item.get("value") or "").strip()
+            if val and not val.startswith(("/output/", "/assets/")):
+                item["value"] = resolve_soonstudio_url(origin, val, val)
+        saved = await save_ai_image_to_output(item, prefix=f"soon_fal_{idx + 1}_" if len(image_items) > 1 else "soon_fal_")
+        if saved:
+            local_urls.append(saved)
+    if not local_urls:
+        raise HTTPException(status_code=502, detail="SoonStudio Fal 生图未返回有效图片地址")
+    return {"type": "url", "value": local_urls[0]}, result
 
 async def soonstudio_video_media_url(value: str, is_image: bool = False) -> str:
     raw = str(value or "").strip()
@@ -22543,10 +24116,12 @@ async def generate_soonstudio_runware_image(
     if not api_key:
         provider_name = provider.get("name") or provider.get("id") or "SoonStudio"
         raise HTTPException(status_code=400, detail=f"未配置 {provider_name} 的 API Key，请在 API 平台管理中填写。")
+    studio_task_id = new_soonstudio_task_id("rw-img")
     headers = {
         "Authorization": bearer_auth_value(api_key),
         "x-studio-channel-group": "runware",
         "x-studio-request-model": "runware/*",
+        "X-Studio-Task-Id": studio_task_id,
         "Content-Type": "application/json",
     }
     task_uuid = str(uuid.uuid4())
@@ -22574,7 +24149,7 @@ async def generate_soonstudio_runware_image(
             json=[task_body],
         )
         if resp.status_code >= 400:
-            friendly = friendly_image_error_detail(resp.text, size, model)
+            friendly = friendly_image_error_detail(resp.text, size, model, status_code=resp.status_code)
             raise HTTPException(
                 status_code=resp.status_code,
                 detail=friendly or f"SoonStudio Runware 生图接口错误：{resp.text[:300]}",
@@ -22593,16 +24168,19 @@ async def generate_soonstudio_runware_image(
             status_url = str(first.get("status_url") or raw.get("status_url") or "").strip()
         result = raw
         if not image_items:
+            poll_url = resolve_soonstudio_url(
+                origin,
+                status_url,
+                f"{origin}/runware/requests/{urllib.parse.quote(task_uuid, safe='')}",
+            )
             await report_canvas_task_progress(
                 stage="polling",
                 upstream_task_id=task_uuid,
                 provider_id=provider.get("id", "soonstudio"),
                 model=model,
-            )
-            poll_url = resolve_soonstudio_url(
-                origin,
-                status_url,
-                f"{origin}/runware/requests/{urllib.parse.quote(task_uuid, safe='')}",
+                poll_url=poll_url,
+                upstream_route="runware",
+                studio_task_id=studio_task_id,
             )
             poll_headers = {
                 "Authorization": bearer_auth_value(api_key),
@@ -22627,7 +24205,7 @@ async def generate_soonstudio_runware_image(
                         headers=poll_headers,
                     )
                     if poll_resp.status_code >= 400:
-                        friendly = friendly_image_error_detail(poll_resp.text, size, model)
+                        friendly = friendly_image_error_detail(poll_resp.text, size, model, status_code=poll_resp.status_code)
                         err = HTTPException(
                             status_code=poll_resp.status_code,
                             detail=friendly or f"SoonStudio Runware 生图查询失败：{poll_resp.text[:300]}",
@@ -22950,10 +24528,12 @@ def _retry_runware_task_without_resolution(
 async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
     origin = soonstudio_origin(provider)
     api_key = provider_env_key_value(provider["id"])
+    studio_task_id = new_soonstudio_task_id("rw-vid")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "x-studio-channel-group": "runware",
         "x-studio-request-model": "runware/*",
+        "X-Studio-Task-Id": studio_task_id,
         "Content-Type": "application/json",
     }
     task_uuid = str(uuid.uuid4())
@@ -23013,16 +24593,19 @@ async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provide
         }
         result = raw
         if not urls:
+            poll_url = resolve_soonstudio_url(
+                origin,
+                status_url,
+                f"{origin}/runware/requests/{urllib.parse.quote(task_uuid, safe='')}",
+            )
             await report_canvas_task_progress(
                 stage="polling",
                 upstream_task_id=task_uuid,
                 provider_id=provider.get("id", "soonstudio"),
                 model=requested_model,
-            )
-            poll_url = resolve_soonstudio_url(
-                origin,
-                status_url,
-                f"{origin}/runware/requests/{urllib.parse.quote(task_uuid, safe='')}",
+                poll_url=poll_url,
+                upstream_route="runware",
+                studio_task_id=studio_task_id,
             )
             deadline = time.monotonic() + max(1200.0, float(VIDEO_POLL_TIMEOUT))
             started = time.monotonic()
@@ -23217,10 +24800,12 @@ async def build_soonstudio_openrouter_video_payload(payload: CanvasVideoRequest,
 async def generate_soonstudio_openrouter_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
     origin = soonstudio_origin(provider)
     api_key = provider_env_key_value(provider["id"])
+    studio_task_id = new_soonstudio_task_id("or-vid")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "x-studio-channel-group": "openrouter",
         "x-studio-request-model": requested_model,
+        "X-Studio-Task-Id": studio_task_id,
         "Content-Type": "application/json",
     }
     poll_headers = {
@@ -23277,6 +24862,9 @@ async def generate_soonstudio_openrouter_video(payload: CanvasVideoRequest, prov
                     upstream_task_id=job_id,
                     provider_id=provider.get("id", "soonstudio"),
                     model=requested_model,
+                    poll_url=poll_url,
+                    upstream_route="openrouter",
+                    studio_task_id=studio_task_id,
                 )
                 deadline = time.monotonic() + max(1200.0, float(VIDEO_POLL_TIMEOUT))
                 started = time.monotonic()
@@ -23378,7 +24966,7 @@ async def generate_soonstudio_openrouter_video(payload: CanvasVideoRequest, prov
             raise _mark_video_exception(dl_exc, upstream_task_id=job_id, recoverable=True)
     return {"videos": local_urls, "task_id": job_id, "raw": result}
 
-def friendly_video_error_detail(text, model="", provider=None):
+def friendly_video_error_detail(text, model="", provider=None, status_code=0):
     raw_text = str(text or "")
     lower_text = raw_text.lower()
     rw_friendly = friendly_runware_error_detail(raw_text, model=model)
@@ -23390,7 +24978,9 @@ def friendly_video_error_detail(text, model="", provider=None):
         return f"视频接口错误：{rw_err}"
     err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
     msg = str(err_obj.get("message") or payload.get("message") or payload.get("msg") or "").strip()
-    if "insufficient_user_quota" in lower_text:
+    if _is_insufficient_balance_error(raw_text, status_code=status_code):
+        if int(status_code or 0) == 402:
+            return "SoonStudio / 上游账户余额不足（HTTP 402），请先充值或检查 API Key 额度后再试。"
         return "上游账户余额不足，无法支付本次视频生成费用；请检查余额或换用其他模型。"
     if "unauthorized" in lower_text or "401" in lower_text:
         return "API Key 无效或已过期，请到「API 设置」检查 Key。"
@@ -23400,13 +24990,1087 @@ def friendly_video_error_detail(text, model="", provider=None):
         return f"上游平台找不到模型「{model}」可用通道，请检查模型或账户权限。"
     return msg
 
+def _soonstudio_valid_ratio(value: Any, allowed: Tuple[str, ...], fallback: str = "") -> str:
+    ar = str(value or "").strip()
+    if ar in allowed:
+        return ar
+    return fallback
+
+
+async def _soonstudio_collect_video_media(payload: CanvasVideoRequest) -> Tuple[List[Tuple[str, str]], List[str], List[str]]:
+    if any(str(u or "").strip().startswith(("/assets/", "/output/")) for u in list(payload.videos or []) + list(payload.audios or [])):
+        await report_canvas_task_progress(
+            stage="uploading",
+            provider_id=payload.provider_id or "soonstudio",
+            model=payload.model or "",
+        )
+    images: List[Tuple[str, str]] = []
+    for ref in (payload.images or [])[:10]:
+        raw_url = str(getattr(ref, "url", "") or "").strip()
+        if not raw_url:
+            continue
+        encoded = await soonstudio_video_media_url(raw_url, is_image=True)
+        if encoded:
+            role = str(getattr(ref, "role", "") or "").strip().lower()
+            images.append((encoded, role))
+    videos: List[str] = []
+    for v_url in (payload.videos or [])[:5]:
+        pub = await soonstudio_video_media_url(v_url, is_image=False)
+        if pub:
+            videos.append(pub)
+    audios: List[str] = []
+    for a_url in (payload.audios or [])[:5]:
+        pub = await soonstudio_video_media_url(a_url, is_image=False)
+        if pub:
+            audios.append(pub)
+    return images, videos, audios
+
+
+async def _soonstudio_download_video_urls(
+    urls: List[str],
+    *,
+    origin: str,
+    prefix: str,
+    task_id: str,
+    poll_headers: Dict[str, str],
+    provider_id: str,
+    model: str,
+) -> List[str]:
+    await report_canvas_task_progress(
+        stage="downloading",
+        upstream_task_id=task_id,
+        provider_id=provider_id,
+        model=model,
+    )
+    origin_host = (urllib.parse.urlsplit(origin).hostname or "").lower()
+    local_urls = []
+    for url in urls:
+        resolved_url = url if str(url or "").startswith(("/output/", "/assets/")) else resolve_soonstudio_url(origin, url, url)
+        url_host = (urllib.parse.urlsplit(str(resolved_url or "")).hostname or "").lower()
+        dl_headers = poll_headers if (origin_host and url_host == origin_host) else None
+        try:
+            local_urls.append(await save_remote_video_to_output(resolved_url, prefix=prefix, extra_headers=dl_headers, raise_on_error=True))
+        except Exception as dl_exc:
+            raise _mark_video_exception(dl_exc, upstream_task_id=task_id, recoverable=True)
+    return local_urls
+
+
+async def _soonstudio_poll_json_loop(
+    client,
+    *,
+    method: str = "GET",
+    url: str,
+    provider: dict,
+    headers: Dict[str, str],
+    json_body: Optional[dict] = None,
+    task_id: str,
+    check_done,
+    timeout_sec: float = 0.0,
+    timeout_label: str = "SoonStudio 视频生成超时",
+) -> Tuple[List[str], dict]:
+    deadline = time.monotonic() + max(1200.0, float(timeout_sec or VIDEO_POLL_TIMEOUT))
+    started = time.monotonic()
+    consecutive_poll_errors = 0
+    is_live_client = _is_live_scoped_http_client(client)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2.5 if (time.monotonic() - started) < 40.0 else 4.0)
+        try:
+            req_kwargs = {
+                "provider": provider,
+                "attempts": 3,
+                "retry_delay": 0.8,
+                "hard_timeout": VIDEO_TASK_POLL_HARD_TIMEOUT,
+                "timeout": VIDEO_TASK_POLL_REQUEST_TIMEOUT,
+                "headers": headers,
+            }
+            if json_body is not None:
+                req_kwargs["json"] = json_body
+            poll_resp = await _poll_with_live_client_and_fallback(client, method, url, **req_kwargs)
+            poll_resp.raise_for_status()
+            consecutive_poll_errors = 0
+        except httpx.HTTPStatusError as exc:
+            raise _mark_video_exception(
+                exc,
+                upstream_task_id=task_id,
+                recoverable=(exc.response.status_code >= 500 or exc.response.status_code == 429),
+            )
+        except httpx.HTTPError as exc:
+            if isinstance(exc, _POLL_TRANSIENT_HTTPX_ERRORS) and is_live_client and consecutive_poll_errors < VIDEO_TASK_POLL_MAX_CONSECUTIVE_ERRORS:
+                consecutive_poll_errors += 1
+                await asyncio.sleep(min(2.0 * consecutive_poll_errors, max(0.0, deadline - time.monotonic())))
+                continue
+            raise _mark_video_exception(
+                exc,
+                upstream_task_id=task_id,
+                recoverable=isinstance(exc, _POLL_TRANSIENT_HTTPX_ERRORS),
+            )
+        last = poll_resp.json() if poll_resp.text else {}
+        outcome = check_done(last)
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+        status_flag, found_urls, err_msg = outcome
+        if status_flag == "failed":
+            raise _mark_video_exception(
+                HTTPException(status_code=502, detail=err_msg or f"SoonStudio 视频失败：{last}"),
+                upstream_task_id=task_id,
+                recoverable=False,
+            )
+        if status_flag == "succeeded" and found_urls:
+            return found_urls, last
+    raise _mark_video_exception(
+        HTTPException(status_code=504, detail=f"{timeout_label}，task_id={task_id}"),
+        upstream_task_id=task_id,
+        recoverable=True,
+    )
+
+
+def _soonstudio_ordered_frame_urls(images: List[Tuple[str, str]]) -> Tuple[str, str]:
+    first_url = ""
+    last_url = ""
+    others = []
+    for u, role in images:
+        if role == "first_frame" and not first_url:
+            first_url = u
+        elif role == "last_frame" and not last_url:
+            last_url = u
+        else:
+            others.append(u)
+    if not first_url and others:
+        first_url = others.pop(0)
+    if not last_url and others:
+        last_url = others.pop(0)
+    return first_url, last_url
+
+
+async def generate_soonstudio_fal_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    endpoint = normalize_soonstudio_fal_endpoint(requested_model)
+    studio_task_id = new_soonstudio_task_id("fal-vid")
+    submit_headers = soonstudio_fal_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_fal_headers(provider, requested_model, json_body=False)
+    images, videos, audios = await _soonstudio_collect_video_media(payload)
+
+    body: Dict[str, Any] = {"prompt": str(payload.prompt or "").strip()}
+    ar = _soonstudio_valid_ratio(payload.aspect_ratio, ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "9:21"))
+    if ar:
+        body["aspect_ratio"] = ar
+    dur_val = safe_video_duration_int(payload.duration, 0)
+    if dur_val > 0 and str(payload.duration or "").strip().lower() != "auto":
+        body["duration"] = dur_val
+    req_res = str(payload.resolution or "").strip()
+    if req_res:
+        body["resolution"] = req_res
+    if payload.generate_audio:
+        body["generate_audio"] = True
+    if payload.seed is not None:
+        body["seed"] = int(payload.seed)
+    first_img, last_img = _soonstudio_ordered_frame_urls(images)
+    if first_img:
+        body["image_url"] = first_img
+    if last_img:
+        body["tail_image_url"] = last_img
+    if len(images) > 2:
+        body["image_urls"] = [u for u, _ in images]
+    if videos:
+        body["video_url"] = videos[0]
+    if audios:
+        body["audio_url"] = audios[0]
+
+    submit_url = f"{origin}/fal/{endpoint}"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        request_id = str(raw.get("request_id") or extract_task_id(raw) or "").strip()
+        status_url = resolve_soonstudio_url(
+            origin,
+            raw.get("status_url"),
+            f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(request_id, safe='')}/status" if request_id else "",
+        )
+        response_url = resolve_soonstudio_url(
+            origin,
+            raw.get("response_url"),
+            f"{origin}/fal/{endpoint}/requests/{urllib.parse.quote(request_id, safe='')}" if request_id else "",
+        )
+        cancel_url = resolve_soonstudio_url(origin, raw.get("cancel_url"), "")
+        urls = _extract_soonstudio_video_urls(raw, origin)
+        result = raw
+        if not urls:
+            if not request_id and not status_url:
+                raise HTTPException(status_code=502, detail=f"SoonStudio Fal 视频未返回任务 ID：{raw}")
+            await report_canvas_task_progress(
+                stage="polling",
+                upstream_task_id=request_id or status_url,
+                provider_id=provider.get("id", "soonstudio"),
+                model=requested_model,
+                poll_url=status_url,
+                response_url=response_url,
+                cancel_url=cancel_url,
+                upstream_route="fal",
+                studio_task_id=studio_task_id,
+            )
+
+            async def _check_fal(st_raw):
+                st = str(st_raw.get("status") or "").strip().upper()
+                if st in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
+                    return "failed", [], f"SoonStudio Fal 视频失败：{st_raw.get('error') or st_raw.get('detail') or st_raw}"
+                direct = _extract_soonstudio_video_urls(st_raw, origin)
+                if direct:
+                    return "succeeded", direct, ""
+                if st == "COMPLETED":
+                    resp_eff = resolve_soonstudio_url(origin, st_raw.get("response_url"), response_url)
+                    if resp_eff:
+                        res_resp = await _poll_with_live_client_and_fallback(
+                            client,
+                            "GET",
+                            resp_eff,
+                            provider=provider,
+                            attempts=3,
+                            retry_delay=0.8,
+                            hard_timeout=VIDEO_TASK_POLL_HARD_TIMEOUT,
+                            timeout=VIDEO_TASK_POLL_REQUEST_TIMEOUT,
+                            headers=poll_headers,
+                        )
+                        res_resp.raise_for_status()
+                        res_json = res_resp.json() if res_resp.text else {}
+                        found = _extract_soonstudio_video_urls(res_json, origin)
+                        if found:
+                            return "succeeded", found, ""
+                        return "failed", [], f"SoonStudio Fal 视频已完成但未返回视频地址：{res_json}"
+                return "running", [], ""
+
+            urls, result = await _soonstudio_poll_json_loop(
+                client,
+                url=status_url,
+                provider=provider,
+                headers=poll_headers,
+                task_id=request_id or status_url,
+                check_done=_check_fal,
+                timeout_label="SoonStudio Fal 视频生成超时",
+            )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_fal_",
+        task_id=request_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": request_id, "raw": result}
+
+
+def _soonstudio_kling_check(last: Any, origin: str) -> Tuple[str, List[str], str]:
+    data = last.get("data") if isinstance(last, dict) and isinstance(last.get("data"), dict) else (last if isinstance(last, dict) else {})
+    st = str(data.get("task_status") or (last.get("status") if isinstance(last, dict) else "") or "").strip().lower()
+    if st in {"failed", "failure", "error", "cancelled", "canceled"}:
+        return "failed", [], f"SoonStudio 可灵视频失败：{data.get('task_status_msg') or data.get('message') or st}"
+    urls = _extract_soonstudio_video_urls(last, origin)
+    if urls or st in {"succeed", "succeeded", "completed", "success"}:
+        if urls:
+            return "succeeded", urls, ""
+        return "failed", [], f"SoonStudio 可灵视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_kling_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("kling-vid")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, _, _ = await _soonstudio_collect_video_media(payload)
+    kind = "image2video" if images else "text2video"
+    req_res = str(payload.resolution or "").strip().lower()
+    mode = "pro" if (req_res in {"1080p", "pro", "2k", "4k"} or re.search(r"\bpro\b|master", requested_model, re.I)) else "std"
+    dur_int = safe_video_duration_int(payload.duration, 5)
+    dur_str = "10" if dur_int >= 8 else "5"
+    prompt_text = str(payload.prompt or "").strip()[:2500]
+    body: Dict[str, Any] = {
+        "model_name": requested_model,
+        "mode": mode,
+        "duration": dur_str,
+    }
+    if prompt_text:
+        body["prompt"] = prompt_text
+    if kind == "image2video":
+        first_img, last_img = _soonstudio_ordered_frame_urls(images)
+        body["image"] = first_img
+        if last_img:
+            body["image_tail"] = last_img
+    else:
+        body["negative_prompt"] = ""
+        body["cfg_scale"] = 0.5
+        body["aspect_ratio"] = _soonstudio_valid_ratio(payload.aspect_ratio, ("16:9", "9:16", "1:1"), "16:9")
+
+    submit_url = f"{origin}/kling/v1/videos/{kind}"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        data_obj = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else {}
+        task_id = str(data_obj.get("task_id") or extract_task_id(raw) or "").strip()
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio 可灵视频未返回 task_id：{raw}")
+        poll_url = f"{origin}/kling/v1/videos/{kind}/{urllib.parse.quote(task_id, safe='')}"
+        await report_canvas_task_progress(
+            stage="polling",
+            upstream_task_id=task_id,
+            provider_id=provider.get("id", "soonstudio"),
+            model=requested_model,
+            poll_url=poll_url,
+            upstream_route="kling",
+            studio_task_id=studio_task_id,
+            extra_meta={"kling_kind": kind},
+        )
+        urls, result = await _soonstudio_poll_json_loop(
+            client,
+            url=poll_url,
+            provider=provider,
+            headers=poll_headers,
+            task_id=task_id,
+            check_done=lambda last: _soonstudio_kling_check(last, origin),
+            timeout_label="SoonStudio 可灵视频生成超时",
+        )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_kling_",
+        task_id=task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
+def _soonstudio_vidu_check(last: Any, origin: str) -> Tuple[str, List[str], str]:
+    obj = last if isinstance(last, dict) else {}
+    st = str(obj.get("state") or obj.get("status") or "").strip().lower()
+    if st in {"failed", "failure", "error", "cancelled", "canceled"}:
+        return "failed", [], f"SoonStudio Vidu 视频失败：{obj.get('err_code') or obj.get('message') or st}"
+    urls = _extract_soonstudio_video_urls(obj, origin)
+    if not urls and isinstance(obj.get("creations"), list):
+        for item in obj["creations"]:
+            if isinstance(item, dict) and item.get("url"):
+                urls.append(str(item["url"]).strip())
+    if urls:
+        return "succeeded", urls, ""
+    if st in {"success", "succeeded", "completed"}:
+        return "failed", [], f"SoonStudio Vidu 视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_vidu_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("vidu-vid")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, _, _ = await _soonstudio_collect_video_media(payload)
+    dur_int = safe_video_duration_int(payload.duration, 5)
+    dur = 8 if dur_int >= 7 else (4 if dur_int <= 4 else 5)
+    req_res = str(payload.resolution or "").strip().lower()
+    resolution = req_res if req_res in {"360p", "720p", "1080p"} else "720p"
+    body: Dict[str, Any] = {
+        "model": requested_model,
+        "prompt": str(payload.prompt or "").strip(),
+        "duration": dur,
+        "resolution": resolution,
+        "movement_amplitude": "auto",
+    }
+    if payload.seed is not None:
+        body["seed"] = int(payload.seed)
+    if images:
+        body["images"] = [u for u, _ in images]
+        submit_url = f"{origin}/vidu/v2/img2video"
+    else:
+        ar = _soonstudio_valid_ratio(payload.aspect_ratio, ("16:9", "9:16", "1:1"))
+        if ar:
+            body["aspect_ratio"] = ar
+        submit_url = f"{origin}/vidu/v2/text2video"
+
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        task_id = str(raw.get("task_id") or raw.get("id") or extract_task_id(raw) or "").strip() if isinstance(raw, dict) else ""
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio Vidu 视频未返回 task_id：{raw}")
+        poll_url = f"{origin}/vidu/v2/tasks/{urllib.parse.quote(task_id, safe='')}/creations"
+        await report_canvas_task_progress(
+            stage="polling",
+            upstream_task_id=task_id,
+            provider_id=provider.get("id", "soonstudio"),
+            model=requested_model,
+            poll_url=poll_url,
+            upstream_route="vidu",
+            studio_task_id=studio_task_id,
+        )
+        urls, result = await _soonstudio_poll_json_loop(
+            client,
+            url=poll_url,
+            provider=provider,
+            headers=poll_headers,
+            task_id=task_id,
+            check_done=lambda last: _soonstudio_vidu_check(last, origin),
+            timeout_label="SoonStudio Vidu 视频生成超时",
+        )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_vidu_",
+        task_id=task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
+def _soonstudio_minimax_v2_check(last: Any, origin: str) -> Tuple[str, List[str], str]:
+    obj = last if isinstance(last, dict) else {}
+    task_obj = obj.get("task") if isinstance(obj.get("task"), dict) else {}
+    st = str(task_obj.get("status") or obj.get("status") or "").strip().lower()
+    if st in {"fail", "failed", "failure", "error", "cancelled", "canceled", "expired"}:
+        err = task_obj.get("error") or obj.get("error") or obj.get("message") or st
+        return "failed", [], f"SoonStudio MiniMax V2 视频失败：{err}"
+    urls = _extract_soonstudio_video_urls(obj, origin)
+    if not urls and task_obj:
+        urls = _extract_soonstudio_video_urls(task_obj, origin)
+    if urls:
+        return "succeeded", urls, ""
+    if st in {"success", "succeeded", "completed"}:
+        return "failed", [], f"SoonStudio MiniMax V2 视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_minimax_v2_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("mm2-vid")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, videos, audios = await _soonstudio_collect_video_media(payload)
+
+    content: List[Dict[str, Any]] = []
+    prompt_text = str(payload.prompt or "").strip()
+    if prompt_text:
+        content.append({"type": "text", "text": prompt_text})
+    has_explicit_roles = any(r in {"first_frame", "last_frame"} for _, r in images)
+    use_frame_roles = has_explicit_roles or (bool(images) and len(images) <= 2 and not videos and not audios and not payload.multimodal)
+    if use_frame_roles:
+        first_img, last_img = _soonstudio_ordered_frame_urls(images)
+        if first_img:
+            content.append({"type": "image_url", "image_url": {"url": first_img}, "role": "first_frame"})
+        if last_img:
+            content.append({"type": "image_url", "image_url": {"url": last_img}, "role": "last_frame"})
+    else:
+        for img_url, _ in images:
+            content.append({"type": "image_url", "image_url": {"url": img_url}, "role": "reference_image"})
+    for v_url in videos:
+        content.append({"type": "video_url", "video_url": {"url": v_url}})
+    for a_url in audios:
+        content.append({"type": "audio_url", "audio_url": {"url": a_url}})
+
+    req_res = str(payload.resolution or "").strip().lower()
+    res_val = "2K" if req_res == "2k" else ("768P" if req_res == "768p" else ("1080P" if req_res == "1080p" else "1080P"))
+    dur = max(5, min(15, safe_video_duration_int(payload.duration, 5)))
+    ar = str(payload.aspect_ratio or "").strip()
+    if (images or videos) and ar.lower() in {"", "adaptive", "keep_ratio"}:
+        ratio = "adaptive"
+    elif ar in {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"}:
+        ratio = ar
+    else:
+        ratio = "adaptive" if (images or videos) else "16:9"
+
+    body = {
+        "model": requested_model,
+        "content": content,
+        "resolution": res_val,
+        "duration": dur,
+        "ratio": ratio,
+    }
+    submit_url = f"{origin}/minimax/v2/video_generation"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        task_id = str((raw.get("task_id") or raw.get("id") or extract_task_id(raw) or "") if isinstance(raw, dict) else "").strip()
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio MiniMax V2 视频未返回 task_id：{raw}")
+        poll_url = f"{origin}/minimax/v2/query/video_generation/{urllib.parse.quote(task_id, safe='')}"
+        await report_canvas_task_progress(
+            stage="polling",
+            upstream_task_id=task_id,
+            provider_id=provider.get("id", "soonstudio"),
+            model=requested_model,
+            poll_url=poll_url,
+            upstream_route="minimax_v2",
+            studio_task_id=studio_task_id,
+        )
+        urls, result = await _soonstudio_poll_json_loop(
+            client,
+            url=poll_url,
+            provider=provider,
+            headers=poll_headers,
+            task_id=task_id,
+            check_done=lambda last: _soonstudio_minimax_v2_check(last, origin),
+            timeout_label="SoonStudio MiniMax V2 视频生成超时",
+        )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_mm2_",
+        task_id=task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
+async def _soonstudio_minimax_v1_check(client, last: Any, origin: str, provider: dict, poll_headers: Dict[str, str]) -> Tuple[str, List[str], str]:
+    obj = last if isinstance(last, dict) else {}
+    st = str(obj.get("status") or "").strip().lower()
+    if st in {"fail", "failed", "failure", "error", "cancelled", "canceled"}:
+        base_resp = obj.get("base_resp") if isinstance(obj.get("base_resp"), dict) else {}
+        return "failed", [], f"SoonStudio MiniMax 视频失败：{base_resp.get('status_msg') or obj.get('message') or st}"
+    urls = _extract_soonstudio_video_urls(obj, origin)
+    if urls:
+        return "succeeded", urls, ""
+    if st in {"success", "succeeded", "completed"}:
+        file_id = str(obj.get("file_id") or "").strip()
+        if file_id:
+            ret_url = f"{origin}/minimax/v1/files/retrieve?{urllib.parse.urlencode({'file_id': file_id})}"
+            ret_resp = await _poll_with_live_client_and_fallback(
+                client,
+                "GET",
+                ret_url,
+                provider=provider,
+                attempts=3,
+                retry_delay=0.8,
+                hard_timeout=VIDEO_TASK_POLL_HARD_TIMEOUT,
+                timeout=VIDEO_TASK_POLL_REQUEST_TIMEOUT,
+                headers=poll_headers,
+            )
+            ret_resp.raise_for_status()
+            ret_json = ret_resp.json() if ret_resp.text else {}
+            dl_urls = _extract_soonstudio_video_urls(ret_json, origin)
+            if dl_urls:
+                return "succeeded", dl_urls, ""
+        return "failed", [], f"SoonStudio MiniMax 视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_minimax_v1_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("mm1-vid")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, _, _ = await _soonstudio_collect_video_media(payload)
+    dur_int = safe_video_duration_int(payload.duration, 6)
+    req_res = str(payload.resolution or "").strip().lower()
+    body: Dict[str, Any] = {
+        "model": requested_model,
+        "prompt": str(payload.prompt or "").strip(),
+        "duration": 10 if dur_int >= 8 else 6,
+        "resolution": "1080P" if req_res == "1080p" else "768P",
+    }
+    if payload.enhance_prompt:
+        body["prompt_optimizer"] = True
+    first_img, last_img = _soonstudio_ordered_frame_urls(images)
+    if first_img:
+        body["first_frame_image"] = first_img
+    if last_img:
+        body["last_frame_image"] = last_img
+
+    submit_url = f"{origin}/minimax/v1/video_generation"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        task_id = str((raw.get("task_id") or extract_task_id(raw) or "") if isinstance(raw, dict) else "").strip()
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio MiniMax 视频未返回 task_id：{raw}")
+        poll_url = f"{origin}/minimax/v1/query/video_generation?{urllib.parse.urlencode({'task_id': task_id})}"
+        await report_canvas_task_progress(
+            stage="polling",
+            upstream_task_id=task_id,
+            provider_id=provider.get("id", "soonstudio"),
+            model=requested_model,
+            poll_url=poll_url,
+            upstream_route="minimax_v1",
+            studio_task_id=studio_task_id,
+        )
+        urls, result = await _soonstudio_poll_json_loop(
+            client,
+            url=poll_url,
+            provider=provider,
+            headers=poll_headers,
+            task_id=task_id,
+            check_done=lambda last: _soonstudio_minimax_v1_check(client, last, origin, provider, poll_headers),
+            timeout_label="SoonStudio MiniMax 视频生成超时",
+        )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_mm1_",
+        task_id=task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
+def _soonstudio_seedance_check(last: Any, origin: str) -> Tuple[str, List[str], str]:
+    obj = last if isinstance(last, dict) else {}
+    st = str(obj.get("status") or "").strip().lower()
+    if st in {"failed", "failure", "error", "cancelled", "canceled", "expired"}:
+        err = obj.get("error") or obj.get("message") or st
+        return "failed", [], f"SoonStudio Seedance 视频失败：{err}"
+    urls = _extract_soonstudio_video_urls(obj, origin)
+    if urls:
+        return "succeeded", urls, ""
+    if st in {"succeeded", "success", "completed"}:
+        return "failed", [], f"SoonStudio Seedance 视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_seedance_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("sd-vid")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, videos, audios = await _soonstudio_collect_video_media(payload)
+
+    content: List[Dict[str, Any]] = []
+    prompt_text = str(payload.prompt or "").strip()
+    if prompt_text:
+        content.append({"type": "text", "text": prompt_text})
+    has_explicit_roles = any(r in {"first_frame", "last_frame"} for _, r in images)
+    is_pure_i2v = bool(images) and len(images) <= 2 and not videos and not audios and not payload.multimodal
+    if has_explicit_roles or is_pure_i2v:
+        first_img, last_img = _soonstudio_ordered_frame_urls(images)
+        if first_img:
+            item = {"type": "image_url", "image_url": {"url": first_img}}
+            if has_explicit_roles or last_img:
+                item["role"] = "first_frame"
+            content.append(item)
+        if last_img:
+            content.append({"type": "image_url", "image_url": {"url": last_img}, "role": "last_frame"})
+    else:
+        for img_url, _ in images:
+            content.append({"type": "image_url", "image_url": {"url": img_url}, "role": "reference_image"})
+    for v_url in videos:
+        content.append({"type": "video_url", "video_url": {"url": v_url}})
+    for a_url in audios:
+        content.append({"type": "audio_url", "audio_url": {"url": a_url}})
+
+    lower_m = requested_model.lower()
+    is_flash = "flash" in lower_m
+    is_25 = "2.5" in lower_m or "2-5" in lower_m
+    req_res = str(payload.resolution or "").strip().lower()
+    if is_flash:
+        res_val = req_res if req_res in {"480p", "720p"} else "720p"
+    else:
+        res_val = req_res if req_res in {"480p", "720p", "1080p"} else "720p"
+
+    dur_raw = str(payload.duration if payload.duration is not None else "").strip().lower()
+    if dur_raw in {"auto", "-1"} or payload.duration == -1:
+        dur = -1
+    else:
+        max_dur = 30 if is_25 else 15
+        dur = max(4, min(max_dur, safe_video_duration_int(payload.duration, 5)))
+
+    if is_pure_i2v:
+        ratio = "adaptive"
+    else:
+        ar = str(payload.aspect_ratio or "").strip()
+        ratio = ar if ar in {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"} else "16:9"
+
+    body: Dict[str, Any] = {
+        "model": requested_model,
+        "content": content,
+        "ratio": ratio,
+        "resolution": res_val,
+        "duration": dur,
+    }
+    if payload.generate_audio:
+        body["generate_audio"] = True
+    if payload.watermark:
+        body["watermark"] = True
+    if payload.seed is not None:
+        body["seed"] = int(payload.seed)
+
+    submit_url = f"{origin}/seedance/v3/contents/generations/tasks"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        task_id = str((raw.get("id") or raw.get("task_id") or extract_task_id(raw) or "") if isinstance(raw, dict) else "").strip()
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio Seedance 视频未返回 task_id：{raw}")
+        poll_url = f"{origin}/seedance/v3/contents/generations/tasks/{urllib.parse.quote(task_id, safe='')}"
+        await report_canvas_task_progress(
+            stage="polling",
+            upstream_task_id=task_id,
+            provider_id=provider.get("id", "soonstudio"),
+            model=requested_model,
+            poll_url=poll_url,
+            upstream_route="seedance",
+            studio_task_id=studio_task_id,
+        )
+        urls, result = await _soonstudio_poll_json_loop(
+            client,
+            url=poll_url,
+            provider=provider,
+            headers=poll_headers,
+            task_id=task_id,
+            check_done=lambda last: _soonstudio_seedance_check(last, origin),
+            timeout_label="SoonStudio Seedance 视频生成超时",
+        )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_sd_",
+        task_id=task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
+def _soonstudio_qwen_t2v_size(aspect_ratio: str, resolution: str) -> str:
+    ar = str(aspect_ratio or "").strip()
+    res = str(resolution or "").strip().lower()
+    if res == "1080p":
+        return {"16:9": "1920*1080", "9:16": "1080*1920", "1:1": "1440*1440", "4:3": "1632*1248", "3:4": "1248*1632"}.get(ar, "1920*1080")
+    if res == "720p":
+        return {"16:9": "1280*720", "9:16": "720*1280", "1:1": "960*960", "4:3": "1088*832", "3:4": "832*1088"}.get(ar, "1280*720")
+    return {"16:9": "832*480", "9:16": "480*832", "1:1": "640*640", "4:3": "720*544", "3:4": "544*720"}.get(ar, "832*480")
+
+
+def _soonstudio_qwen_check(last: Any, origin: str) -> Tuple[str, List[str], str]:
+    obj = last if isinstance(last, dict) else {}
+    out = obj.get("output") if isinstance(obj.get("output"), dict) else {}
+    st = str(out.get("task_status") or obj.get("status") or "").strip().upper()
+    if st in {"FAILED", "CANCELED", "CANCELLED", "ERROR"}:
+        return "failed", [], f"SoonStudio 万相视频失败：{out.get('message') or obj.get('message') or st}"
+    urls = _extract_soonstudio_video_urls(obj, origin)
+    if urls:
+        return "succeeded", urls, ""
+    if st in {"SUCCEEDED", "SUCCESS", "COMPLETED"}:
+        return "failed", [], f"SoonStudio 万相视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_qwen_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("qwen-vid")
+    submit_headers = soonstudio_channel_headers(
+        provider,
+        requested_model,
+        json_body=True,
+        studio_task_id=studio_task_id,
+        extra_headers={"X-DashScope-Async": "enable"},
+    )
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, _, _ = await _soonstudio_collect_video_media(payload)
+
+    is_kf2v = bool(re.search(r"kf2v", requested_model, re.I))
+    is_i2v = bool(images) or bool(re.search(r"i2v|kf2v", requested_model, re.I))
+    input_obj: Dict[str, Any] = {"prompt": str(payload.prompt or "").strip()}
+    if images:
+        first_img, last_img = _soonstudio_ordered_frame_urls(images)
+        if is_kf2v and first_img and last_img:
+            input_obj["first_frame_url"] = first_img
+            input_obj["last_frame_url"] = last_img
+        elif first_img:
+            input_obj["img_url"] = first_img
+
+    dur_int = safe_video_duration_int(payload.duration, 5)
+    req_res = str(payload.resolution or "").strip().lower()
+    params_obj: Dict[str, Any] = {
+        "prompt_extend": True if payload.enhance_prompt else True,
+        "duration": 10 if dur_int >= 8 else 5,
+    }
+    if payload.generate_audio:
+        params_obj["audio"] = True
+    if is_i2v:
+        res_upper = "1080P" if req_res == "1080p" else ("480P" if req_res == "480p" else "720P")
+        params_obj["resolution"] = res_upper
+    else:
+        params_obj["size"] = _soonstudio_qwen_t2v_size(payload.aspect_ratio, req_res or "720p")
+
+    body = {"model": requested_model, "input": input_obj, "parameters": params_obj}
+    submit_url = f"{origin}/qwen/api/v1/services/aigc/video-generation/video-synthesis"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        out = raw.get("output") if isinstance(raw, dict) and isinstance(raw.get("output"), dict) else {}
+        task_id = str(out.get("task_id") or extract_task_id(raw) or "").strip()
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio 万相视频未返回 task_id：{raw}")
+        poll_url = f"{origin}/qwen/api/v1/tasks/{urllib.parse.quote(task_id, safe='')}"
+        await report_canvas_task_progress(
+            stage="polling",
+            upstream_task_id=task_id,
+            provider_id=provider.get("id", "soonstudio"),
+            model=requested_model,
+            poll_url=poll_url,
+            upstream_route="qwen",
+            studio_task_id=studio_task_id,
+        )
+        urls, result = await _soonstudio_poll_json_loop(
+            client,
+            url=poll_url,
+            provider=provider,
+            headers=poll_headers,
+            task_id=task_id,
+            check_done=lambda last: _soonstudio_qwen_check(last, origin),
+            timeout_label="SoonStudio 万相视频生成超时",
+        )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_wan_",
+        task_id=task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
+def _soonstudio_higgsfield_check(last: Any, origin: str) -> Tuple[str, List[str], str]:
+    obj = last if isinstance(last, dict) else {}
+    st = str(obj.get("status") or "").strip().lower()
+    if st in {"failed", "failure", "error", "cancelled", "canceled"}:
+        return "failed", [], f"SoonStudio Higgsfield 视频失败：{obj.get('error') or obj.get('message') or st}"
+    urls = _extract_soonstudio_video_urls(obj, origin)
+    if urls:
+        return "succeeded", urls, ""
+    if st in {"completed", "succeeded", "success"}:
+        return "failed", [], f"SoonStudio Higgsfield 视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_higgsfield_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("hf-vid")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=True)
+    images, _, _ = await _soonstudio_collect_video_media(payload)
+    body: Dict[str, Any] = {
+        "model": requested_model,
+        "prompt": str(payload.prompt or "").strip(),
+        "enhance_prompt": bool(payload.enhance_prompt),
+    }
+    if images:
+        body["image"] = [u for u, _ in images[:2]]
+    submit_url = f"{origin}/higgsfield/generate"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        task_id = str((raw.get("id") or raw.get("task_id") or extract_task_id(raw) or "") if isinstance(raw, dict) else "").strip()
+        if not task_id:
+            raise HTTPException(status_code=502, detail=f"SoonStudio Higgsfield 未返回 task_id：{raw}")
+        poll_url = f"{origin}/higgsfield/feed/{urllib.parse.quote(task_id, safe='')}"
+        await report_canvas_task_progress(
+            stage="polling",
+            upstream_task_id=task_id,
+            provider_id=provider.get("id", "soonstudio"),
+            model=requested_model,
+            poll_url=poll_url,
+            upstream_route="higgsfield",
+            studio_task_id=studio_task_id,
+        )
+        urls, result = await _soonstudio_poll_json_loop(
+            client,
+            method="POST",
+            url=poll_url,
+            provider=provider,
+            headers=poll_headers,
+            json_body={"task_id": task_id},
+            task_id=task_id,
+            check_done=lambda last: _soonstudio_higgsfield_check(last, origin),
+            timeout_label="SoonStudio Higgsfield 视频生成超时",
+        )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_hf_",
+        task_id=task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
+def _soonstudio_v2_check(last: Any, origin: str) -> Tuple[str, List[str], str]:
+    obj = last if isinstance(last, dict) else {}
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+    st = str(data.get("status") or data.get("task_status") or obj.get("status") or obj.get("task_status") or "").strip().upper()
+    if st in VIDEO_TASK_FAILURE_STATUSES:
+        err_obj = data.get("error") if isinstance(data.get("error"), dict) else (obj.get("error") if isinstance(obj.get("error"), dict) else {})
+        msg = data.get("fail_reason") or data.get("message") or err_obj.get("message") or obj.get("fail_reason") or obj.get("message") or st
+        return "failed", [], f"SoonStudio 视频失败：{msg}"
+    urls = _extract_soonstudio_video_urls(obj, origin)
+    if urls:
+        return "succeeded", urls, ""
+    if st in VIDEO_TASK_SUCCESS_STATUSES:
+        return "failed", [], f"SoonStudio 视频已完成但未返回视频地址：{last}"
+    return "running", [], ""
+
+
+async def generate_soonstudio_v2_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("ss-v2")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, videos, audios = await _soonstudio_collect_video_media(payload)
+
+    body: Dict[str, Any] = {
+        "model": requested_model,
+        "prompt": str(payload.prompt or "").strip(),
+    }
+    ar = _soonstudio_valid_ratio(payload.aspect_ratio, ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "9:21", "adaptive"))
+    if ar:
+        body["aspect_ratio"] = ar
+    dur_val = safe_video_duration_int(payload.duration, 0)
+    if dur_val > 0 and str(payload.duration or "").strip().lower() != "auto":
+        body["duration"] = dur_val
+    req_res = str(payload.resolution or "").strip()
+    if req_res:
+        body["resolution"] = req_res
+    if payload.generate_audio:
+        body["generate_audio"] = True
+    if payload.enhance_prompt:
+        body["enhance_prompt"] = True
+    if payload.watermark:
+        body["watermark"] = True
+    if payload.seed is not None:
+        body["seed"] = int(payload.seed)
+    img_urls = [u for u, _ in images]
+    if len(img_urls) == 1:
+        body["image"] = img_urls[0]
+    elif len(img_urls) > 1:
+        body["images"] = img_urls
+    if videos:
+        body["video"] = videos[0]
+    if audios:
+        body["audio"] = audios[0]
+
+    submit_url = f"{origin}/v2/videos/generations"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        urls = _extract_soonstudio_video_urls(raw, origin)
+        data_obj = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else {}
+        task_id = str(
+            (raw.get("task_id") or raw.get("id") or data_obj.get("task_id") or extract_task_id(raw) or "")
+            if isinstance(raw, dict) else ""
+        ).strip()
+        result = raw
+        if not urls:
+            if not task_id:
+                raise HTTPException(status_code=502, detail=f"SoonStudio /v2/videos/generations 未返回任务 ID 或视频地址：{raw}")
+            poll_url = extract_image_poll_url(raw, provider) or f"{origin}/v2/videos/generations/{urllib.parse.quote(task_id, safe='')}"
+            poll_url = _append_query_param_if_missing(poll_url, "language", "zh")
+            await report_canvas_task_progress(
+                stage="polling",
+                upstream_task_id=task_id,
+                provider_id=provider.get("id", "soonstudio"),
+                model=requested_model,
+                poll_url=poll_url,
+                upstream_route="v2_generic",
+                studio_task_id=studio_task_id,
+            )
+            urls, result = await _soonstudio_poll_json_loop(
+                client,
+                url=poll_url,
+                provider=provider,
+                headers=poll_headers,
+                task_id=task_id,
+                check_done=lambda last: _soonstudio_v2_check(last, origin),
+                timeout_label="SoonStudio 视频生成超时",
+            )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_v2_",
+        task_id=task_id or studio_task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
 async def generate_soonstudio_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
     model_val = str(requested_model or "").strip()
-    if is_soonstudio_runware_video_model(model_val):
+    route = resolve_soonstudio_video_route(provider, model_val)
+    if route == "runware":
         return await generate_soonstudio_runware_video(payload, provider, model_val)
-    if is_soonstudio_openrouter_video_model(model_val):
+    if route == "fal":
+        return await generate_soonstudio_fal_video(payload, provider, model_val)
+    if route == "openrouter":
         return await generate_soonstudio_openrouter_video(payload, provider, model_val)
-    raise HTTPException(status_code=400, detail=f"SoonStudio 暂不支持视频模型：{model_val}")
+    if route == "kling":
+        return await generate_soonstudio_kling_video(payload, provider, model_val)
+    if route == "vidu":
+        return await generate_soonstudio_vidu_video(payload, provider, model_val)
+    if route == "minimax_v2":
+        return await generate_soonstudio_minimax_v2_video(payload, provider, model_val)
+    if route == "minimax_v1":
+        return await generate_soonstudio_minimax_v1_video(payload, provider, model_val)
+    if route == "seedance":
+        return await generate_soonstudio_seedance_video(payload, provider, model_val)
+    if route == "qwen":
+        return await generate_soonstudio_qwen_video(payload, provider, model_val)
+    if route == "higgsfield":
+        return await generate_soonstudio_higgsfield_video(payload, provider, model_val)
+    return await generate_soonstudio_v2_video(payload, provider, model_val)
 
 @app.post("/api/canvas-video")
 async def canvas_video(payload: CanvasVideoRequest):
@@ -23456,7 +26120,7 @@ async def canvas_video(payload: CanvasVideoRequest):
             return await generate_soonstudio_video(payload, provider, requested_model)
         except httpx.HTTPStatusError as exc:
             text = exc.response.text
-            friendly = friendly_video_error_detail(text, requested_model, provider)
+            friendly = friendly_video_error_detail(text, requested_model, provider, status_code=exc.response.status_code)
             new_exc = HTTPException(status_code=exc.response.status_code, detail=friendly or f"SoonStudio 视频接口错误：{text}")
             raise _copy_video_exc_meta(exc, new_exc) from exc
         except httpx.HTTPError as exc:
@@ -23471,7 +26135,7 @@ async def canvas_video(payload: CanvasVideoRequest):
                 return await generate_tudou_video(tudou_client, payload, provider, base_url, requested_model)
         except httpx.HTTPStatusError as exc:
             text = exc.response.text
-            friendly = friendly_video_error_detail(text, requested_model, provider)
+            friendly = friendly_video_error_detail(text, requested_model, provider, status_code=exc.response.status_code)
             raise HTTPException(status_code=exc.response.status_code, detail=friendly or f"土豆视频接口错误：{text}") from exc
         except httpx.HTTPError as exc:
             log_net_error(f"视频(土豆) 网络/TLS错误 model={requested_model}", exc)
@@ -23988,13 +26652,24 @@ async def canvas_llm(payload: CanvasLLMRequest):
     upstream_messages = await _prepare_canvas_llm_upstream_messages(payload, model)
     raw = None
     try:
+        if is_soonstudio_responses_chat_model(_llm_provider, model):
+            text, _reasoning, raw_usage, _raw = await post_soonstudio_responses_chat(
+                chat_base,
+                chat_hdrs,
+                _llm_provider,
+                model,
+                upstream_messages,
+                timeout=CANVAS_LLM_TIMEOUT,
+            )
+            return {"text": text.strip() or "接口返回了空回复。", "model": model, "raw_usage": raw_usage}
+        req_headers = _with_soonstudio_chat_headers(chat_hdrs, _llm_provider)
         async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(_llm_provider)) as client:
             req_body = {"model": model, "messages": upstream_messages}
             if _is_apimart:
                 req_body["stream"] = False   # APIMart 默认流式，强制关闭
             response = await client.post(
                 f"{chat_base}/chat/completions",
-                headers=chat_hdrs,
+                headers=req_headers,
                 json=req_body,
             )
             response.raise_for_status()
@@ -24003,7 +26678,7 @@ async def canvas_llm(payload: CanvasLLMRequest):
             raw = response.json()
     except httpx.HTTPStatusError as exc:
         body = exc.response.text or ""
-        friendly = friendly_chat_error_detail(body, model, _llm_provider)
+        friendly = friendly_chat_error_detail(body, model, _llm_provider, status_code=exc.response.status_code)
         raise HTTPException(status_code=exc.response.status_code, detail=friendly or f"上游接口错误：{body}") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"请求上游接口失败：{exc}") from exc
@@ -24044,53 +26719,67 @@ async def canvas_llm_stream(payload: CanvasLLMRequest):
             upstream_messages = await _prepare_canvas_llm_upstream_messages(payload, model)
             req_body = {"model": model, "messages": upstream_messages, "stream": not _is_apimart}
             parts: List[str] = []
-            async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(_llm_provider)) as client:
-                if _is_apimart:
-                    response = await client.post(f"{chat_base}/chat/completions", headers=chat_hdrs, json=req_body)
-                    if response.status_code >= 400:
-                        body = response.text or ""
-                        friendly = friendly_chat_error_detail(body, model, _llm_provider)
-                        raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
-                    raw = response.json()
-                    text = text_from_chat_response(raw).strip()
-                    if text:
-                        parts.append(text)
-                        yield sse_event({"type": "delta", "delta": text})
-                else:
-                    async with client.stream("POST", f"{chat_base}/chat/completions", headers=chat_hdrs, json=req_body) as response:
+            if is_soonstudio_responses_chat_model(_llm_provider, model):
+                async for evt in iter_soonstudio_responses_stream(
+                    chat_base,
+                    chat_hdrs,
+                    _llm_provider,
+                    model,
+                    upstream_messages,
+                    timeout=CANVAS_LLM_TIMEOUT,
+                ):
+                    if evt.get("type") == "delta" and evt.get("delta"):
+                        parts.append(evt["delta"])
+                        yield sse_event({"type": "delta", "delta": evt["delta"]})
+            else:
+                req_headers = _with_soonstudio_chat_headers(chat_hdrs, _llm_provider)
+                async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(_llm_provider)) as client:
+                    if _is_apimart:
+                        response = await client.post(f"{chat_base}/chat/completions", headers=req_headers, json=req_body)
                         if response.status_code >= 400:
-                            body = (await response.aread()).decode("utf-8", errors="replace")
-                            friendly = friendly_chat_error_detail(body, model, _llm_provider)
+                            body = response.text or ""
+                            friendly = friendly_chat_error_detail(body, model, _llm_provider, status_code=response.status_code)
                             raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
-                        if "text/event-stream" not in response.headers.get("content-type", "").lower():
-                            raw = json.loads(await response.aread())
-                            text = text_from_chat_response(raw).strip()
-                            if text:
-                                parts.append(text)
-                                yield sse_event({"type": "delta", "delta": text})
-                        else:
-                            async for line in response.aiter_lines():
-                                if not line.startswith("data:"):
-                                    continue
-                                data = line[5:].strip()
-                                if not data or data == "[DONE]":
-                                    if data == "[DONE]":
-                                        break
-                                    continue
-                                try:
-                                    raw = json.loads(data)
-                                except json.JSONDecodeError:
-                                    continue
-                                error = chat_response_error(raw)
-                                if error:
-                                    raise HTTPException(status_code=502, detail=error)
-                                chunk = unwrap_apimart_response(raw)
-                                if not isinstance(chunk, dict):
-                                    continue
-                                delta = text_delta_from_chat_chunk(chunk)
-                                if delta:
-                                    parts.append(delta)
-                                    yield sse_event({"type": "delta", "delta": delta})
+                        raw = response.json()
+                        text = text_from_chat_response(raw).strip()
+                        if text:
+                            parts.append(text)
+                            yield sse_event({"type": "delta", "delta": text})
+                    else:
+                        async with client.stream("POST", f"{chat_base}/chat/completions", headers=req_headers, json=req_body) as response:
+                            if response.status_code >= 400:
+                                body = (await response.aread()).decode("utf-8", errors="replace")
+                                friendly = friendly_chat_error_detail(body, model, _llm_provider, status_code=response.status_code)
+                                raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
+                            if "text/event-stream" not in response.headers.get("content-type", "").lower():
+                                raw = json.loads(await response.aread())
+                                text = text_from_chat_response(raw).strip()
+                                if text:
+                                    parts.append(text)
+                                    yield sse_event({"type": "delta", "delta": text})
+                            else:
+                                async for line in response.aiter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    data = line[5:].strip()
+                                    if not data or data == "[DONE]":
+                                        if data == "[DONE]":
+                                            break
+                                        continue
+                                    try:
+                                        raw = json.loads(data)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    error = chat_response_error(raw)
+                                    if error:
+                                        raise HTTPException(status_code=502, detail=error)
+                                    chunk = unwrap_apimart_response(raw)
+                                    if not isinstance(chunk, dict):
+                                        continue
+                                    delta = text_delta_from_chat_chunk(chunk)
+                                    if delta:
+                                        parts.append(delta)
+                                        yield sse_event({"type": "delta", "delta": delta})
             final_text = "".join(parts).strip() or "接口返回了空回复。"
             yield sse_event({"type": "done", "text": final_text, "model": model})
         except HTTPException as exc:
@@ -25377,137 +28066,213 @@ async def iter_smart_canvas_agent_reply(payload: SmartCanvasAgentRequest):
 
     yield {"type": "status", "stage": "thinking", "message": "Agent 正在结合系统提示词分析节点…"}
     try:
-        async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(provider_cfg)) as client:
-            if _is_apimart:
-                response = await client.post(f"{chat_base}/chat/completions", headers=chat_hdrs, json=req_body)
-                if response.status_code >= 400:
-                    body = response.text or ""
-                    friendly = friendly_chat_error_detail(body, model, provider_cfg)
-                    raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
-                raw = response.json()
-                error = chat_response_error(raw)
-                if error:
-                    raise HTTPException(status_code=502, detail=error)
-                reasoning = reasoning_from_chat_response(raw)
-                if reasoning:
-                    reasoning_parts.append(reasoning)
-                    yield {"type": "reasoning", "delta": reasoning}
-                text = text_from_chat_response(raw)
-                if text:
-                    full_parts.append(text)
-                    emit, entered_plan = tag_filter.push(text)
-                    if emit:
-                        yield {"type": "delta", "delta": emit}
-                    if not entered_plan:
-                        tail = tag_filter.flush()
-                        if tail:
-                            yield {"type": "delta", "delta": tail}
-            else:
-                attempts = [True, False] if use_native_tools else [False]
-                for attempt_idx, try_tools in enumerate(attempts):
-                    attempt_body = dict(req_body)
-                    if try_tools:
-                        attempt_body["tools"] = SMART_CANVAS_AGENT_TOOLS
-                        attempt_body["tool_choice"] = "auto"
-                    should_retry_without_tools = False
-                    async with client.stream("POST", f"{chat_base}/chat/completions", headers=chat_hdrs, json=attempt_body) as response:
-                        if response.status_code >= 400:
-                            body = (await response.aread()).decode("utf-8", errors="replace")
-                            if try_tools and response.status_code in {400, 404, 422, 501} and attempt_idx + 1 < len(attempts):
-                                LOG.info("smart_canvas_agent_native_tools_fallback status=%s model=%s", response.status_code, model)
-                                should_retry_without_tools = True
-                            else:
-                                friendly = friendly_chat_error_detail(body, model, provider_cfg)
-                                raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
-                        elif "text/event-stream" not in response.headers.get("content-type", "").lower():
-                            raw = json.loads(await response.aread())
-                            error = chat_response_error(raw)
-                            if error:
-                                raise HTTPException(status_code=502, detail=error)
-                            reasoning = reasoning_from_chat_response(raw)
-                            if reasoning:
-                                reasoning_parts.append(reasoning)
-                                yield {"type": "reasoning", "delta": reasoning}
-                            for tc in ((raw.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []):
-                                fn = tc.get("function") or {}
-                                if fn.get("name") == "plan_canvas_operations":
-                                    tool_calls_acc[0] = {"name": fn["name"], "arguments": str(fn.get("arguments") or "")}
-                            text = text_from_chat_response(raw)
-                            if text:
-                                full_parts.append(text)
-                                emit, entered_plan = tag_filter.push(text)
-                                if emit:
-                                    yield {"type": "delta", "delta": emit}
-                                if not entered_plan:
-                                    tail = tag_filter.flush()
-                                    if tail:
-                                        yield {"type": "delta", "delta": tail}
-                        else:
-                            async for line in response.aiter_lines():
-                                if not line.startswith("data:"):
-                                    continue
-                                data = line[5:].strip()
-                                if data == "[DONE]":
-                                    break
-                                if not data:
-                                    continue
-                                try:
-                                    raw = json.loads(data)
-                                except json.JSONDecodeError:
-                                    continue
-                                error = chat_response_error(raw)
-                                if error:
-                                    raise HTTPException(status_code=502, detail=error)
-                                chunk = unwrap_apimart_response(raw)
-                                if not isinstance(chunk, dict):
-                                    continue
-                                reasoning = reasoning_from_chat_response(chunk, streaming=True)
-                                if reasoning:
-                                    reasoning_parts.append(reasoning)
-                                    yield {"type": "reasoning", "delta": reasoning}
-                                choices = chunk.get("choices") or []
-                                if choices and isinstance(choices[0], dict):
-                                    delta_obj = choices[0].get("delta") or {}
-                                    for tc in (delta_obj.get("tool_calls") or []):
-                                        if not isinstance(tc, dict):
-                                            continue
-                                        idx = int(tc.get("index") or 0)
-                                        acc = tool_calls_acc.setdefault(idx, {"name": "", "arguments": ""})
-                                        fn = tc.get("function") or {}
-                                        if fn.get("name"):
-                                            acc["name"] = str(fn["name"])
-                                        if fn.get("arguments"):
-                                            acc["arguments"] += str(fn["arguments"])
-                                            if not announced_planning:
-                                                announced_planning = True
-                                                yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与执行方案…"}
-                                delta = text_delta_from_chat_chunk(chunk)
-                                if delta:
-                                    full_parts.append(delta)
-                                    emit, entered_plan = tag_filter.push(delta)
-                                    if emit:
-                                        yield {"type": "delta", "delta": emit}
-                                    if entered_plan and not announced_planning:
-                                        announced_planning = True
-                                        yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与生图节点配置…"}
+        if is_soonstudio_responses_chat_model(provider_cfg, model):
+            reasoning_opts = chat_reasoning_options(payload, model)
+            attempts = [True, False] if use_native_tools else [False]
+            for attempt_idx, try_tools in enumerate(attempts):
+                should_retry_without_tools = False
+                try:
+                    async for evt in iter_soonstudio_responses_stream(
+                        chat_base,
+                        chat_hdrs,
+                        provider_cfg,
+                        model,
+                        upstream_messages,
+                        timeout=CANVAS_LLM_TIMEOUT,
+                        reasoning_opts=reasoning_opts,
+                        tools=SMART_CANVAS_AGENT_TOOLS if try_tools else None,
+                        tool_choice="auto" if try_tools else None,
+                    ):
+                        etype = evt.get("type")
+                        if etype == "reasoning" and evt.get("delta"):
+                            reasoning_parts.append(evt["delta"])
+                            yield {"type": "reasoning", "delta": evt["delta"]}
+                        elif etype == "tool_call_delta":
+                            idx = int(evt.get("index") or 0)
+                            acc = tool_calls_acc.setdefault(idx, {"name": "", "arguments": ""})
+                            if evt.get("name"):
+                                acc["name"] = str(evt["name"])
+                            if evt.get("delta"):
+                                acc["arguments"] += str(evt["delta"])
+                                if not announced_planning:
+                                    announced_planning = True
+                                    yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与执行方案…"}
+                        elif etype == "tool_call":
+                            idx = int(evt.get("index") or 0)
+                            acc = tool_calls_acc.setdefault(idx, {"name": "", "arguments": ""})
+                            if evt.get("name"):
+                                acc["name"] = str(evt["name"])
+                            if evt.get("arguments") and not acc["arguments"]:
+                                acc["arguments"] = str(evt["arguments"])
+                            if acc["arguments"] and not announced_planning:
+                                announced_planning = True
+                                yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与执行方案…"}
+                        elif etype == "delta" and evt.get("delta"):
+                            full_parts.append(evt["delta"])
+                            emit, entered_plan = tag_filter.push(evt["delta"])
+                            if emit:
+                                yield {"type": "delta", "delta": emit}
+                            if entered_plan and not announced_planning:
+                                announced_planning = True
+                                yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与生图节点配置…"}
+                        elif etype == "done":
                             tail = tag_filter.flush()
                             if tail:
                                 yield {"type": "delta", "delta": tail}
-                    if not should_retry_without_tools and try_tools and attempt_idx + 1 < len(attempts):
-                        has_valid_tool_call = any(
-                            tc.get("name") == "plan_canvas_operations" and str(tc.get("arguments") or "").strip()
-                            for tc in tool_calls_acc.values()
-                        )
-                        if not "".join(full_parts).strip() and not has_valid_tool_call:
-                            LOG.info("smart_canvas_agent_native_tools_empty_fallback model=%s provider=%s", model, payload.provider)
-                            full_parts.clear()
-                            reasoning_parts.clear()
-                            tool_calls_acc.clear()
-                            tag_filter = _AgentTagStreamFilter()
-                            announced_planning = False
-                            should_retry_without_tools = True
-                    if not should_retry_without_tools:
-                        break
+                except HTTPException as exc:
+                    if try_tools and exc.status_code in {400, 404, 422, 501} and attempt_idx + 1 < len(attempts):
+                        LOG.info("smart_canvas_agent_responses_tools_fallback status=%s model=%s", exc.status_code, model)
+                        should_retry_without_tools = True
+                    else:
+                        raise
+                if not should_retry_without_tools and try_tools and attempt_idx + 1 < len(attempts):
+                    has_valid_tool_call = any(
+                        tc.get("name") == "plan_canvas_operations" and str(tc.get("arguments") or "").strip()
+                        for tc in tool_calls_acc.values()
+                    )
+                    if not "".join(full_parts).strip() and not has_valid_tool_call:
+                        LOG.info("smart_canvas_agent_responses_tools_empty_fallback model=%s provider=%s", model, payload.provider)
+                        full_parts.clear()
+                        reasoning_parts.clear()
+                        tool_calls_acc.clear()
+                        tag_filter = _AgentTagStreamFilter()
+                        announced_planning = False
+                        should_retry_without_tools = True
+                if not should_retry_without_tools:
+                    break
+        else:
+            req_headers = _with_soonstudio_chat_headers(chat_hdrs, provider_cfg)
+            async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(provider_cfg)) as client:
+                if _is_apimart:
+                    response = await client.post(f"{chat_base}/chat/completions", headers=req_headers, json=req_body)
+                    if response.status_code >= 400:
+                        body = response.text or ""
+                        friendly = friendly_chat_error_detail(body, model, provider_cfg, status_code=response.status_code)
+                        raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
+                    raw = response.json()
+                    error = chat_response_error(raw)
+                    if error:
+                        raise HTTPException(status_code=502, detail=error)
+                    reasoning = reasoning_from_chat_response(raw)
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                        yield {"type": "reasoning", "delta": reasoning}
+                    text = text_from_chat_response(raw)
+                    if text:
+                        full_parts.append(text)
+                        emit, entered_plan = tag_filter.push(text)
+                        if emit:
+                            yield {"type": "delta", "delta": emit}
+                        if not entered_plan:
+                            tail = tag_filter.flush()
+                            if tail:
+                                yield {"type": "delta", "delta": tail}
+                else:
+                    attempts = [True, False] if use_native_tools else [False]
+                    for attempt_idx, try_tools in enumerate(attempts):
+                        attempt_body = dict(req_body)
+                        if try_tools:
+                            attempt_body["tools"] = SMART_CANVAS_AGENT_TOOLS
+                            attempt_body["tool_choice"] = "auto"
+                        should_retry_without_tools = False
+                        async with client.stream("POST", f"{chat_base}/chat/completions", headers=req_headers, json=attempt_body) as response:
+                            if response.status_code >= 400:
+                                body = (await response.aread()).decode("utf-8", errors="replace")
+                                if try_tools and response.status_code in {400, 404, 422, 501} and attempt_idx + 1 < len(attempts):
+                                    LOG.info("smart_canvas_agent_native_tools_fallback status=%s model=%s", response.status_code, model)
+                                    should_retry_without_tools = True
+                                else:
+                                    friendly = friendly_chat_error_detail(body, model, provider_cfg, status_code=response.status_code)
+                                    raise HTTPException(status_code=response.status_code, detail=friendly or f"上游接口错误：{body[:1000]}")
+                            elif "text/event-stream" not in response.headers.get("content-type", "").lower():
+                                raw = json.loads(await response.aread())
+                                error = chat_response_error(raw)
+                                if error:
+                                    raise HTTPException(status_code=502, detail=error)
+                                reasoning = reasoning_from_chat_response(raw)
+                                if reasoning:
+                                    reasoning_parts.append(reasoning)
+                                    yield {"type": "reasoning", "delta": reasoning}
+                                for tc in ((raw.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []):
+                                    fn = tc.get("function") or {}
+                                    if fn.get("name") == "plan_canvas_operations":
+                                        tool_calls_acc[0] = {"name": fn["name"], "arguments": str(fn.get("arguments") or "")}
+                                text = text_from_chat_response(raw)
+                                if text:
+                                    full_parts.append(text)
+                                    emit, entered_plan = tag_filter.push(text)
+                                    if emit:
+                                        yield {"type": "delta", "delta": emit}
+                                    if not entered_plan:
+                                        tail = tag_filter.flush()
+                                        if tail:
+                                            yield {"type": "delta", "delta": tail}
+                            else:
+                                async for line in response.aiter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    data = line[5:].strip()
+                                    if data == "[DONE]":
+                                        break
+                                    if not data:
+                                        continue
+                                    try:
+                                        raw = json.loads(data)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    error = chat_response_error(raw)
+                                    if error:
+                                        raise HTTPException(status_code=502, detail=error)
+                                    chunk = unwrap_apimart_response(raw)
+                                    if not isinstance(chunk, dict):
+                                        continue
+                                    reasoning = reasoning_from_chat_response(chunk, streaming=True)
+                                    if reasoning:
+                                        reasoning_parts.append(reasoning)
+                                        yield {"type": "reasoning", "delta": reasoning}
+                                    choices = chunk.get("choices") or []
+                                    if choices and isinstance(choices[0], dict):
+                                        delta_obj = choices[0].get("delta") or {}
+                                        for tc in (delta_obj.get("tool_calls") or []):
+                                            if not isinstance(tc, dict):
+                                                continue
+                                            idx = int(tc.get("index") or 0)
+                                            acc = tool_calls_acc.setdefault(idx, {"name": "", "arguments": ""})
+                                            fn = tc.get("function") or {}
+                                            if fn.get("name"):
+                                                acc["name"] = str(fn["name"])
+                                            if fn.get("arguments"):
+                                                acc["arguments"] += str(fn["arguments"])
+                                                if not announced_planning:
+                                                    announced_planning = True
+                                                    yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与执行方案…"}
+                                    delta = text_delta_from_chat_chunk(chunk)
+                                    if delta:
+                                        full_parts.append(delta)
+                                        emit, entered_plan = tag_filter.push(delta)
+                                        if emit:
+                                            yield {"type": "delta", "delta": emit}
+                                        if entered_plan and not announced_planning:
+                                            announced_planning = True
+                                            yield {"type": "status", "stage": "planning", "message": "正在生成画布连线与生图节点配置…"}
+                                tail = tag_filter.flush()
+                                if tail:
+                                    yield {"type": "delta", "delta": tail}
+                        if not should_retry_without_tools and try_tools and attempt_idx + 1 < len(attempts):
+                            has_valid_tool_call = any(
+                                tc.get("name") == "plan_canvas_operations" and str(tc.get("arguments") or "").strip()
+                                for tc in tool_calls_acc.values()
+                            )
+                            if not "".join(full_parts).strip() and not has_valid_tool_call:
+                                LOG.info("smart_canvas_agent_native_tools_empty_fallback model=%s provider=%s", model, payload.provider)
+                                full_parts.clear()
+                                reasoning_parts.clear()
+                                tool_calls_acc.clear()
+                                tag_filter = _AgentTagStreamFilter()
+                                announced_planning = False
+                                should_retry_without_tools = True
+                        if not should_retry_without_tools:
+                            break
     except httpx.HTTPError as exc:
         log_net_error("智能画布 Agent 网络/TLS错误", exc)
         raise HTTPException(status_code=502, detail=f"请求上游接口失败：{exc}") from exc
@@ -25605,13 +28370,24 @@ async def critique_smart_canvas_generation(payload: SmartCanvasCritiqueRequest):
         "stream": False,
     }
     try:
-        async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(provider_cfg)) as client:
-            resp = await client.post(f"{chat_base}/chat/completions", headers=chat_hdrs, json=req_body)
-            if resp.status_code >= 400:
-                friendly = friendly_chat_error_detail(resp.text or "", model, provider_cfg)
-                raise HTTPException(status_code=resp.status_code, detail=friendly or f"质检请求失败：{resp.text[:600]}")
-            raw = resp.json()
-            text = text_from_chat_response(raw) or ""
+        if is_soonstudio_responses_chat_model(provider_cfg, model):
+            text, _reasoning, _usage, _raw = await post_soonstudio_responses_chat(
+                chat_base,
+                chat_hdrs,
+                provider_cfg,
+                model,
+                req_body["messages"],
+                timeout=CANVAS_LLM_TIMEOUT,
+            )
+        else:
+            req_headers = _with_soonstudio_chat_headers(chat_hdrs, provider_cfg)
+            async with shared_async_http_client(timeout=CANVAS_LLM_TIMEOUT, trust_env=provider_trust_env(provider_cfg)) as client:
+                resp = await client.post(f"{chat_base}/chat/completions", headers=req_headers, json=req_body)
+                if resp.status_code >= 400:
+                    friendly = friendly_chat_error_detail(resp.text or "", model, provider_cfg, status_code=resp.status_code)
+                    raise HTTPException(status_code=resp.status_code, detail=friendly or f"质检请求失败：{resp.text[:600]}")
+                raw = resp.json()
+                text = text_from_chat_response(raw) or ""
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"质检网络请求失败：{exc}") from exc
 
@@ -26132,20 +28908,31 @@ async def caption_image_with_provider(abs_path, prompt, provider_id, model, ms_m
     }]
     raw = None
     try:
+        if is_soonstudio_responses_chat_model(llm_provider, resolved_model):
+            text, _reasoning, _usage, _raw = await post_soonstudio_responses_chat(
+                chat_base,
+                chat_hdrs,
+                llm_provider,
+                resolved_model,
+                messages,
+                timeout=AI_REQUEST_TIMEOUT,
+            )
+            return text.strip() or "接口返回了空回复。", resolved_model
+        req_headers = _with_soonstudio_chat_headers(chat_hdrs, llm_provider)
         async with httpx.AsyncClient(timeout=AI_REQUEST_TIMEOUT) as client:
             req_body = {"model": resolved_model, "messages": messages}
             if is_apimart:
                 req_body["stream"] = False
             response = await client.post(
                 f"{chat_base}/chat/completions",
-                headers=chat_hdrs,
+                headers=req_headers,
                 json=req_body,
             )
             response.raise_for_status()
             raw = response.json()
     except httpx.HTTPStatusError as exc:
         body = exc.response.text or ""
-        friendly = friendly_chat_error_detail(body, resolved_model, llm_provider)
+        friendly = friendly_chat_error_detail(body, resolved_model, llm_provider, status_code=exc.response.status_code)
         raise HTTPException(status_code=exc.response.status_code, detail=friendly or f"上游接口错误：{body}") from exc
     except httpx.HTTPError as exc:
         log_net_error(f"对话 网络/TLS错误 provider={llm_provider} model={resolved_model}", exc)
@@ -27447,9 +30234,9 @@ async def run_chat_task(
         if isinstance(exc, httpx.HTTPStatusError):
             text = exc.response.text or ""
             if payload.mode == "image":
-                detail = friendly_image_error_detail(text, payload.size, payload.image_model or payload.model) or f"上游生图接口错误：{text[:300]}"
+                detail = friendly_image_error_detail(text, payload.size, payload.image_model or payload.model, status_code=exc.response.status_code) or f"上游生图接口错误：{text[:300]}"
             else:
-                detail = friendly_chat_error_detail(text, payload.model) or f"上游接口错误：{text[:300]}"
+                detail = friendly_chat_error_detail(text, payload.model, status_code=exc.response.status_code) or f"上游接口错误：{text[:300]}"
         elif isinstance(exc, httpx.HTTPError):
             log_net_error(f"后台对话任务 网络/TLS错误 mode={payload.mode}", exc)
             detail = f"请求上游接口失败：{exc}"
@@ -27654,7 +30441,7 @@ async def chat(payload: ChatRequest, request: Request, x_user_id: str = Header(d
             local_url = await save_ai_image_to_output(image_data, prefix="chat_")
         except httpx.HTTPStatusError as exc:
             text = exc.response.text or ""
-            detail = friendly_image_error_detail(text, image_size, model) or f"上游生图接口错误：{text[:300]}"
+            detail = friendly_image_error_detail(text, image_size, model, status_code=exc.response.status_code) or f"上游生图接口错误：{text[:300]}"
             raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
         except httpx.HTTPError as exc:
             log_net_error(f"对话生图 网络/TLS错误 model={model}", exc)
@@ -27719,41 +30506,66 @@ async def chat(payload: ChatRequest, request: Request, x_user_id: str = Header(d
         history_msgs = await asyncio.to_thread(build_chat_history_messages, history, 4, 1280)
         upstream_messages = [{"role": "system", "content": chat_system_prompt(payload)}, *history_msgs]
         try:
-            async with shared_async_http_client(timeout=AI_REQUEST_TIMEOUT, trust_env=provider_trust_env(_conv_provider)) as client:
-                conv_req_body = {"model": model, "messages": upstream_messages, **chat_reasoning_options(payload, model)}
-                if _conv_is_apimart:
-                    conv_req_body["stream"] = False
-                response = await client.post(
-                    f"{chat_base}/chat/completions",
-                    headers=chat_hdrs,
-                    json=conv_req_body,
+            if is_soonstudio_responses_chat_model(_conv_provider, model):
+                text, reasoning, raw_usage, _raw = await post_soonstudio_responses_chat(
+                    chat_base,
+                    chat_hdrs,
+                    _conv_provider,
+                    model,
+                    upstream_messages,
+                    timeout=AI_REQUEST_TIMEOUT,
+                    reasoning_opts=chat_reasoning_options(payload, model),
                 )
-                response.raise_for_status()
-                raw = response.json()
+                text = text.strip()
+                if not text:
+                    raise HTTPException(status_code=502, detail="接口返回了空回复。")
+                assistant_message = {
+                    "id": uuid.uuid4().hex,
+                    "role": "assistant",
+                    "content": text,
+                    "created_at": now_ms(),
+                    "model": model,
+                    "raw_usage": raw_usage,
+                }
+                if reasoning:
+                    assistant_message["reasoning"] = reasoning
+            else:
+                req_headers = _with_soonstudio_chat_headers(chat_hdrs, _conv_provider)
+                async with shared_async_http_client(timeout=AI_REQUEST_TIMEOUT, trust_env=provider_trust_env(_conv_provider)) as client:
+                    conv_req_body = {"model": model, "messages": upstream_messages, **chat_reasoning_options(payload, model)}
+                    if _conv_is_apimart:
+                        conv_req_body["stream"] = False
+                    response = await client.post(
+                        f"{chat_base}/chat/completions",
+                        headers=req_headers,
+                        json=conv_req_body,
+                    )
+                    response.raise_for_status()
+                    raw = response.json()
+                error = chat_response_error(raw)
+                if error:
+                    raise HTTPException(status_code=502, detail=error)
+                raw_data = unwrap_apimart_response(raw) if isinstance(raw, dict) else raw
+                text = text_from_chat_response(raw).strip() if isinstance(raw_data, dict) else ""
+                if not text:
+                    raise HTTPException(status_code=502, detail="接口返回了空回复。")
+                assistant_message = {
+                    "id": uuid.uuid4().hex,
+                    "role": "assistant",
+                    "content": text,
+                    "created_at": now_ms(),
+                    "model": model,
+                    "raw_usage": raw_data.get("usage") if isinstance(raw_data, dict) else None,
+                }
+                reasoning = reasoning_from_chat_response(raw)
+                if reasoning:
+                    assistant_message["reasoning"] = reasoning
         except httpx.HTTPStatusError as exc:
             body = exc.response.text or ""
-            friendly = friendly_chat_error_detail(body, model, _conv_provider)
+            friendly = friendly_chat_error_detail(body, model, _conv_provider, status_code=exc.response.status_code)
             raise HTTPException(status_code=exc.response.status_code, detail=friendly or f"上游接口错误：{body}") from exc
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"请求上游接口失败：{exc}") from exc
-        error = chat_response_error(raw)
-        if error:
-            raise HTTPException(status_code=502, detail=error)
-        raw_data = unwrap_apimart_response(raw) if isinstance(raw, dict) else raw
-        text = text_from_chat_response(raw).strip() if isinstance(raw_data, dict) else ""
-        if not text:
-            raise HTTPException(status_code=502, detail="接口返回了空回复。")
-        assistant_message = {
-            "id": uuid.uuid4().hex,
-            "role": "assistant",
-            "content": text,
-            "created_at": now_ms(),
-            "model": model,
-            "raw_usage": raw_data.get("usage") if isinstance(raw_data, dict) else None,
-        }
-        reasoning = reasoning_from_chat_response(raw)
-        if reasoning:
-            assistant_message["reasoning"] = reasoning
 
     conversation["messages"].append(assistant_message)
     conversation["updated_at"] = now_ms()
