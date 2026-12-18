@@ -21,7 +21,7 @@
     <script src="/static/js/touch-mouse.js?v=2026.12.18.1.1794902574"></script>
     <script src="/static/js/i18n.js?v=2026.12.18.1.1797340602"></script>
     <link rel="stylesheet" href="/static/css/tokens.css?v=2026.12.18.1.1797599865">
-    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.12.18.1.1797606828">
+    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.12.18.1.1797609789">
     <link rel="stylesheet" href="/static/css/llm-skills.css?v=2026.12.18.1.1794902531">
     <link rel="stylesheet" href="/static/css/smart-canvas-agent.css?v=2026.12.18.1.1797599982">
     <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.18.1.1797606828">
@@ -119,8 +119,8 @@
             <button class="smart-left-dock-btn" type="button" data-dock-action="fit" title="适应全部节点视图" aria-label="适应全部节点视图">
                 <i data-lucide="scan"></i><span class="smart-left-dock-label">全览</span>
             </button>
-            <button id="smartDragModeToggleBtn" class="smart-left-dock-btn" type="button" data-dock-action="drag-mode" title="当前：空白处拖动框选（按住空格/中键平移），点击切换为拖动画布" aria-label="切换框选或平移模式" aria-pressed="false">
-                <i data-lucide="mouse-pointer-2"></i><span class="smart-left-dock-label">框选</span>
+            <button id="smartDragModeToggleBtn" class="smart-left-dock-btn active" type="button" data-dock-action="drag-mode" title="当前：默认拖动画布平移（点击选中节点后再拖动才移动节点；按住 Ctrl/Cmd 或 R 框选），点击切回框选模式" aria-label="切换框选或平移模式" aria-pressed="true">
+                <i data-lucide="hand"></i><span class="smart-left-dock-label">平移</span>
             </button>
         </div>
         <div id="smartLeftDockMenu" class="smart-left-dock-menu" role="menu" aria-hidden="true">
@@ -567,7 +567,7 @@
         </div>
     </div>
     <script src="/static/js/smart-canvas-engine.js?v=2026.12.18.1.1797595696"></script>
-    <script src="/static/js/smart-canvas.js?v=2026.12.18.1.1797607315"></script>
+    <script src="/static/js/smart-canvas.js?v=2026.12.18.1.1797610355"></script>
     <div id="abCompareModal" class="image-edit-modal" style="z-index:2600" aria-hidden="true">
         <div class="image-edit-panel" style="width:min(1100px,94vw);height:min(84vh,820px)">
             <div class="image-edit-top">

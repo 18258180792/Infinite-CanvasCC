@@ -296,3 +296,306 @@ test('RunningHub workflow id validation blocks "#" and UNDO_LIMIT + MiniMax undo
     assert.ok(smartCanvasCss.includes('.image-node:not(.smart-group-member-node)') || smartCanvasCss.includes('.node-port {'));
     assert.ok(smartCanvasCss.includes('opacity:.28'));
 });
+
+function makeMockElement({ classes = [], id = '', dataset = {}, attrs = {}, parent = null, metrics = {} } = {}) {
+    const classSet = new Set(classes);
+    const el = {
+        id,
+        dataset: { ...dataset },
+        parentElement: parent,
+        scrollTop: Number(metrics.scrollTop || 0),
+        scrollLeft: Number(metrics.scrollLeft || 0),
+        scrollHeight: Number(metrics.scrollHeight || 0),
+        clientHeight: Number(metrics.clientHeight || 0),
+        scrollWidth: Number(metrics.scrollWidth || 0),
+        clientWidth: Number(metrics.clientWidth || 0),
+        classList: {
+            contains: cls => classSet.has(cls),
+            add: cls => classSet.add(cls),
+            remove: cls => classSet.delete(cls),
+            toggle: (cls, force) => {
+                const next = typeof force === 'boolean' ? force : !classSet.has(cls);
+                if (next) classSet.add(cls);
+                else classSet.delete(cls);
+                return next;
+            },
+        },
+        matches(selector) {
+            return selector.split(',').some(raw => {
+                const s = raw.trim();
+                if (!s) return false;
+                if (s === '[data-thumb-scroll]') return 'thumbScroll' in el.dataset;
+                if (s === '[contenteditable="true"]') return attrs.contenteditable === 'true' || attrs.contentEditable === 'true';
+                if (s === 'textarea:not(.prompt-node-text)') return attrs.tagName === 'textarea' && !classSet.has('prompt-node-text');
+                if (s === '.prompt-node-llm textarea') return attrs.tagName === 'textarea' && Boolean(el.parentElement?.closest?.('.prompt-node-llm'));
+                if (/^[a-z]+$/i.test(s)) return (attrs.tagName || '').toLowerCase() === s.toLowerCase();
+                if (s.startsWith('#')) return el.id === s.slice(1);
+                if (s.startsWith('.')) return classSet.has(s.slice(1));
+                return false;
+            });
+        },
+        closest(selector) {
+            let cur = el;
+            while (cur) {
+                if (cur.matches(selector)) return cur;
+                cur = cur.parentElement || null;
+            }
+            return null;
+        },
+    };
+    return el;
+}
+
+test('default drag mode restores pan via v2 storage key and aligns HTML/CSS/shortcuts', () => {
+    const legacyOnlyStore = {
+        getItem: key => (key === 'smart_canvas_drag_mode' ? 'select' : null),
+    };
+    const explicitSelectStore = {
+        getItem: key => (key === 'smart_canvas_drag_mode_v2' ? 'select' : null),
+    };
+    const emptyStore = { getItem: () => null };
+
+    const ctx = vm.createContext({});
+    vm.runInContext(
+        extractDecl(smartCanvasJs, 'const SMART_DRAG_MODE_KEY =') + '\n' +
+        extractDecl(smartCanvasJs, 'function resolveInitialSmartDragMode('),
+        ctx
+    );
+
+    assert.equal(vm.runInContext('SMART_DRAG_MODE_KEY', ctx), 'smart_canvas_drag_mode_v2');
+    assert.equal(ctx.resolveInitialSmartDragMode(emptyStore), 'pan');
+    assert.equal(ctx.resolveInitialSmartDragMode(legacyOnlyStore), 'pan');
+    assert.equal(ctx.resolveInitialSmartDragMode(explicitSelectStore), 'select');
+
+    assert.match(smartCanvasHtml, /id="smartDragModeToggleBtn"[^>]*class="smart-left-dock-btn active"[^>]*aria-pressed="true"/);
+    assert.ok(smartCanvasHtml.includes('<span class="smart-left-dock-label">平移</span>'));
+    assert.ok(smartCanvasCss.includes('.shell[data-drag-mode="pan"] .image-node:not(.selected)'));
+    assert.ok(smartCanvasJs.includes('默认拖动画布（空白 / 未选中节点 / 双指）'));
+});
+
+test('resolveSmartCanvasPanMousedown pans on unselected nodes/thumbs and composer blank area, moves only selected nodes, and suppresses click after pan', () => {
+    const ctx = vm.createContext({
+        isEditableTarget: () => false,
+        isNodeSelected: () => false,
+    });
+    vm.runInContext(
+        extractDecl(smartCanvasJs, 'const SMART_CANVAS_PAN_OVERLAY_SELECTOR =') + '\n' +
+        extractDecl(smartCanvasJs, 'function resolveSmartCanvasPanMousedown('),
+        ctx
+    );
+
+    const unselectedGroup = makeMockElement({ classes: ['image-node', 'smart-group-node'], dataset: { id: 'g1' } });
+    const groupList = makeMockElement({ classes: ['smart-group-list'], parent: unselectedGroup });
+    const unselectedThumb = makeMockElement({ classes: ['thumb-item'], parent: groupList });
+    const unselectedThumbImg = makeMockElement({ attrs: { tagName: 'img' }, parent: unselectedThumb });
+    const unselectedDeleteBtn = makeMockElement({ classes: ['mini-x', 'image-delete'], attrs: { tagName: 'button' }, parent: unselectedGroup });
+
+    const selectedIds = new Set(['g1']);
+    const isNodeSelected = id => selectedIds.has(id);
+
+    // Unselected node / group / thumb pans canvas on single left-drag
+    assert.deepEqual(
+        { ...ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: unselectedThumbImg }, { dragMode: 'pan', isNodeSelected: () => false }) },
+        { fromNode: true, fromComposer: false }
+    );
+    assert.deepEqual(
+        { ...ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: groupList }, { dragMode: 'pan', isNodeSelected: () => false }) },
+        { fromNode: true, fromComposer: false }
+    );
+    // Double-clicking a thumb on an unselected node allows preview instead of panning
+    assert.equal(
+        ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 2, target: unselectedThumbImg }, { dragMode: 'pan', isNodeSelected: () => false }),
+        null
+    );
+    // Node control buttons inside unselected node are never hijacked for pan
+    assert.equal(
+        ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: unselectedDeleteBtn }, { dragMode: 'pan', isNodeSelected: () => false }),
+        null
+    );
+
+    // Selected node / group does NOT pan on plain left-drag (so beginNodeDrag moves it)
+    assert.equal(
+        ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: groupList }, { dragMode: 'pan', isNodeSelected }),
+        null
+    );
+    // Space + left-drag still force-pans even over selected node
+    assert.deepEqual(
+        { ...ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: groupList }, { dragMode: 'pan', isSpaceKeyDown: true, isNodeSelected }) },
+        { fromNode: true, fromComposer: false }
+    );
+
+    // #composer blank area pans canvas, while interactive controls stay usable
+    const composer = makeMockElement({ id: 'composer', classes: ['composer'] });
+    const composerCard = makeMockElement({ classes: ['composer-card'], parent: composer });
+    const composerHead = makeMockElement({ classes: ['composer-head'], parent: composerCard });
+    const promptInput = makeMockElement({ id: 'promptInput', classes: ['prompt-input'], attrs: { contenteditable: 'true' }, parent: composerCard });
+    const runBtn = makeMockElement({ id: 'runBtn', classes: ['run-btn'], attrs: { tagName: 'button' }, parent: composerCard });
+    const runBtnLabel = makeMockElement({ classes: ['run-btn-label'], attrs: { tagName: 'span' }, parent: runBtn });
+    const smartCtrl = makeMockElement({ classes: ['smart-control'], parent: composerCard });
+    const promptResize = makeMockElement({ id: 'promptResize', classes: ['prompt-resize'], parent: composerCard });
+    const composerResize = makeMockElement({ id: 'composerResize', classes: ['composer-resize'], parent: composerCard });
+    const ctxBadge = makeMockElement({ classes: ['composer-context-badge'], parent: composerHead });
+
+    assert.deepEqual(
+        { ...ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: composerCard }, { dragMode: 'pan', isNodeSelected }) },
+        { fromNode: false, fromComposer: true }
+    );
+    assert.deepEqual(
+        { ...ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: composerHead }, { dragMode: 'pan', isNodeSelected }) },
+        { fromNode: false, fromComposer: true }
+    );
+    for (const interactive of [promptInput, runBtnLabel, smartCtrl, promptResize, composerResize, ctxBadge]) {
+        assert.equal(
+            ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: interactive }, { dragMode: 'pan', isNodeSelected }),
+            null
+        );
+    }
+
+    // Real overlays never trigger pan
+    const assetPanel = makeMockElement({ id: 'assetPanel', classes: ['asset-panel'] });
+    assert.equal(
+        ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: assetPanel }, { dragMode: 'pan' }),
+        null
+    );
+
+    // window.onmouseup suppresses both node & image clicks after panning, and suppresses shell click from composer
+    const mouseupStart = smartCanvasJs.indexOf('window.onmouseup = e => {');
+    const mouseupEnd = smartCanvasJs.indexOf('\nfunction classifyCanvasWheelEvent(', mouseupStart);
+    assert.ok(mouseupStart !== -1 && mouseupEnd > mouseupStart);
+    const mouseupCtx = vm.createContext({
+        window: {},
+        document: { body: { classList: { remove: () => {} } } },
+        shell: { classList: { remove: () => {} } },
+        connectionEraseState: null,
+        portDragState: null,
+        dragState: null,
+        promptResizeState: null,
+        selectionState: null,
+        previewCompareDrag: false,
+        panoramaState: { drag: null },
+        previewPanDrag: null,
+        imageEditPanDrag: null,
+        cropDrag: null,
+        resizeState: null,
+        llmInstructionResizeState: null,
+        promptSplitResizeState: null,
+        thumbDragState: null,
+        smartMinimapDrag: false,
+        panState: { fromNode: true, fromComposer: false },
+        didPan: true,
+        suppressNodeClickUntil: 0,
+        suppressImageClickUntil: 0,
+        suppressShellClickUntil: 0,
+        scheduleViewportVirtualization: () => {},
+        scheduleViewportOnlySave: () => {},
+        setTimeout: fn => fn(),
+    });
+    vm.runInContext(smartCanvasJs.slice(mouseupStart, mouseupEnd), mouseupCtx);
+    mouseupCtx.window.onmouseup({ clientX: 100, clientY: 100 });
+    assert.ok(mouseupCtx.suppressNodeClickUntil > Date.now() - 50, 'moved pan must set suppressNodeClickUntil');
+    assert.ok(mouseupCtx.suppressImageClickUntil > Date.now() - 50, 'moved pan must set suppressImageClickUntil');
+    assert.ok(mouseupCtx.suppressShellClickUntil > Date.now() - 50, 'moved pan must set suppressShellClickUntil');
+
+    // Click without drag inside composer must suppress shell click so selection is kept
+    mouseupCtx.panState = { fromNode: false, fromComposer: true };
+    mouseupCtx.didPan = false;
+    mouseupCtx.suppressNodeClickUntil = 0;
+    mouseupCtx.suppressImageClickUntil = 0;
+    mouseupCtx.suppressShellClickUntil = 0;
+    mouseupCtx.window.onmouseup({ clientX: 100, clientY: 100 });
+    assert.equal(mouseupCtx.suppressNodeClickUntil, 0);
+    assert.equal(mouseupCtx.suppressImageClickUntil, 0);
+    assert.ok(mouseupCtx.suppressShellClickUntil > Date.now() - 50, 'composer click without pan must keep selection');
+});
+
+test('canElementConsumeCanvasWheel enables trackpad pan and pinch zoom over groups and composer while preserving inner scroll when scrollable', () => {
+    const ctx = vm.createContext({});
+    vm.runInContext(
+        extractDecl(smartCanvasJs, 'const SMART_CANVAS_WHEEL_BLOCK_SELECTOR =') + '\n' +
+        extractDecl(smartCanvasJs, 'function canScrollContainerInWheelDirection(') + '\n' +
+        extractDecl(smartCanvasJs, 'function canElementConsumeCanvasWheel('),
+        ctx
+    );
+
+    const composer = makeMockElement({ id: 'composer', classes: ['composer'] });
+    const composerHead = makeMockElement({ classes: ['composer-head'], parent: composer });
+    const groupNode = makeMockElement({ classes: ['image-node', 'smart-group-node'] });
+    const groupList = makeMockElement({ classes: ['smart-group-list'], parent: groupNode });
+    const thumbItem = makeMockElement({ classes: ['thumb-item'], parent: groupList });
+
+    // Hovering composer blank area or smart-group pans canvas
+    assert.equal(ctx.canElementConsumeCanvasWheel(composerHead, { deltaX: 15, deltaY: 20 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(groupList, { deltaX: -12, deltaY: 30 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(thumbItem, { deltaX: 0, deltaY: 24 }), false);
+
+    // Non-overflowing #promptInput lets canvas pan
+    const compactPrompt = makeMockElement({
+        id: 'promptInput',
+        classes: ['prompt-input'],
+        parent: composer,
+        metrics: { clientHeight: 80, scrollHeight: 80, scrollTop: 0 },
+    });
+    assert.equal(ctx.canElementConsumeCanvasWheel(compactPrompt, { deltaX: 0, deltaY: 20 }), false);
+
+    // Overflowing #promptInput scrolls internally until boundary, then yields to canvas pan
+    const overflowingPrompt = makeMockElement({
+        id: 'promptInput',
+        classes: ['prompt-input'],
+        parent: composer,
+        metrics: { clientHeight: 80, scrollHeight: 240, scrollTop: 0 },
+    });
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: 24 }), true);
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: -24 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 30, deltaY: 0 }), false);
+    overflowingPrompt.scrollTop = 160;
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: 24 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: -24 }), true);
+
+    // Overflowing thumb grid behaves identically
+    const thumbGrid = makeMockElement({
+        classes: ['thumb-grid'],
+        dataset: { thumbScroll: '1' },
+        parent: groupNode,
+        metrics: { clientHeight: 200, scrollHeight: 420, scrollTop: 0 },
+    });
+    const gridItem = makeMockElement({ classes: ['thumb-item'], parent: thumbGrid });
+    assert.equal(ctx.canElementConsumeCanvasWheel(gridItem, { deltaX: 0, deltaY: 18 }), true);
+    assert.equal(ctx.canElementConsumeCanvasWheel(gridItem, { deltaX: 0, deltaY: -18 }), false);
+
+    // Thumb grid with overflow-x: hidden must ignore subpixel scrollWidth > clientWidth
+    const hiddenXCtx = vm.createContext({
+        getComputedStyle: () => ({ overflowX: 'hidden', overflowY: 'auto' }),
+    });
+    vm.runInContext(
+        extractDecl(smartCanvasJs, 'const SMART_CANVAS_WHEEL_BLOCK_SELECTOR =') + '\n' +
+        extractDecl(smartCanvasJs, 'function canScrollContainerInWheelDirection(') + '\n' +
+        extractDecl(smartCanvasJs, 'function canElementConsumeCanvasWheel('),
+        hiddenXCtx
+    );
+    const nonScrollingThumbGrid = makeMockElement({
+        classes: ['thumb-grid'],
+        dataset: { thumbScroll: '1' },
+        parent: groupNode,
+        metrics: { clientHeight: 160, scrollHeight: 160, clientWidth: 326, scrollWidth: 328, scrollTop: 0, scrollLeft: 0 },
+    });
+    const nonScrollingGridItem = makeMockElement({ classes: ['thumb-item'], parent: nonScrollingThumbGrid });
+    assert.equal(hiddenXCtx.canElementConsumeCanvasWheel(nonScrollingGridItem, { deltaX: 25, deltaY: 35 }), false);
+    assert.equal(hiddenXCtx.canElementConsumeCanvasWheel(nonScrollingGridItem, { deltaX: 25, deltaY: 0 }), false);
+
+    // Pinch zoom (ctrlKey / metaKey) NEVER gets swallowed by composer, groups, or scrollable nodes
+    for (const target of [overflowingPrompt, composerHead, groupList, gridItem]) {
+        assert.equal(ctx.canElementConsumeCanvasWheel(target, { ctrlKey: true, deltaX: 0, deltaY: -30 }), false);
+        assert.equal(ctx.canElementConsumeCanvasWheel(target, { metaKey: true, deltaX: 0, deltaY: 30 }), false);
+    }
+
+    // Blocking modals/popovers/sidebars still intercept wheel (both pan & pinch)
+    for (const selClass of ['asset-panel', 'shortcut-modal', 'smart-popover', 'mention-picker', 'sa-panel', 'sa-outline-panel']) {
+        const panel = makeMockElement({ classes: [selClass] });
+        assert.equal(ctx.canElementConsumeCanvasWheel(panel, { deltaX: 0, deltaY: 24 }), true);
+        assert.equal(ctx.canElementConsumeCanvasWheel(panel, { ctrlKey: true, deltaX: 0, deltaY: -24 }), true);
+    }
+
+    // Verify inner wheel listeners only stopPropagation when container can scroll
+    assert.ok(smartCanvasJs.includes('if(canScrollContainerInWheelDirection(scroller, e)) e.stopPropagation();'));
+    assert.ok(smartCanvasJs.includes('if(canScrollContainerInWheelDirection(el, e)){'));
+});

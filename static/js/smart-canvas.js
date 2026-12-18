@@ -117,15 +117,17 @@ let panState = null;
 let didPan = false;
 // 画布平移修饰键：按住空格后拖动鼠标左键，可从节点或画布空白处平移。
 let isSpaceKeyDown = false;
-const SMART_DRAG_MODE_KEY = 'smart_canvas_drag_mode';
-let canvasDragMode = (() => {
+const SMART_DRAG_MODE_KEY = 'smart_canvas_drag_mode_v2';
+function resolveInitialSmartDragMode(storage){
     try {
-        const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(SMART_DRAG_MODE_KEY) : '';
-        return saved === 'pan' ? 'pan' : 'select';
+        const store = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null);
+        const saved = store ? store.getItem(SMART_DRAG_MODE_KEY) : '';
+        return saved === 'select' ? 'select' : 'pan';
     } catch {
-        return 'select';
+        return 'pan';
     }
-})();
+}
+let canvasDragMode = resolveInitialSmartDragMode();
 const SMART_SINGLE_KEY_SHORTCUTS_KEY = 'smart_canvas_single_key_shortcuts';
 let singleKeyShortcutsEnabled = (() => {
     try {
@@ -10013,12 +10015,12 @@ const SMART_SHORTCUT_COLUMNS = [
         title:'画布移动与选择',
         icon:'hand',
         items:[
-            { desc:'空格 / 中键 / 双指平移画布', combos:[['space', 'mouse-left'], ['mouse-middle']] },
-            { desc:'空白处拖动框选（可选平移）', combos:[['mouse-left', '空白']] },
+            { desc:'默认拖动画布（空白 / 未选中节点 / 双指）', combos:[['mouse-left'], ['mouse-middle']] },
+            { desc:'框选多个节点（空白处按住拖动）', combos:[['mod', 'mouse-left'], ['R', 'mouse-left']] },
+            { desc:'强制平移画布（任意位置）', combos:[['space', 'mouse-left']] },
             { desc:'加选 / 取消选中节点', combos:[['shift', 'mouse-left']] },
-            { desc:'拖动节点时自动连线/入组', combos:[['mod', 'mouse-left']] },
-            { desc:'快捷创建菜单', combos:[['mouse-dbl']] },
-            { desc:'右键快捷菜单', combos:[['mouse-right']] }
+            { desc:'拖动已选中节点时自动连线/入组', combos:[['mod', 'mouse-left']] },
+            { desc:'快捷创建菜单 / 右键菜单', combos:[['mouse-dbl'], ['mouse-right']] }
         ]
     },
     {
@@ -13108,7 +13110,9 @@ function bindMinimaxNodeControls(el, node){
         updateComposer();
     };
     el.querySelectorAll('.minimax-library-list').forEach(scroller => {
-        scroller.addEventListener('wheel', e => e.stopPropagation(), {passive:true});
+        scroller.addEventListener('wheel', e => {
+            if(canScrollContainerInWheelDirection(scroller, e)) e.stopPropagation();
+        }, {passive:true});
     });
     el.addEventListener('dragover', e => {
         const zone = smartMinimaxDropZoneFromEvent(el, e);
@@ -13759,8 +13763,10 @@ function bindScrollableText(el){
     el.addEventListener('click', stop);
     el.addEventListener('dblclick', stop);
     el.addEventListener('wheel', e => {
-        e.stopPropagation();
-        if(textSelectionGuard?.el === el) textSelectionGuard.wheelUntil = Date.now() + 180;
+        if(canScrollContainerInWheelDirection(el, e)){
+            e.stopPropagation();
+            if(textSelectionGuard?.el === el) textSelectionGuard.wheelUntil = Date.now() + 180;
+        }
     }, {passive:true});
 }
 function updatePortDragVisual(){
@@ -13996,8 +14002,8 @@ function bindSingleNodeEvents(el){
         });
         el.querySelectorAll('[data-thumb-scroll]').forEach(scroller => {
             scroller.addEventListener('wheel', e => {
-                e.stopPropagation();
-            }, {passive:false});
+                if(canScrollContainerInWheelDirection(scroller, e)) e.stopPropagation();
+            }, {passive:true});
         });
         el.querySelectorAll('.image-delete').forEach(btn => {
             btn.addEventListener('click', e => {
@@ -14179,15 +14185,15 @@ function bindSingleNodeEvents(el){
                     return;
                 }
                 clearImageClickTimer();
-                imageClickTimer = setTimeout(() => {
-                    imageClickTimer = null;
                 hideRunTimerForNode(owner);
                 selectedId = id;
                 selectedIds = [];
                 // Composer 绑定节点本身；这里记录图层焦点，用于交叠时置顶和工具栏目标。
                 selectedImage = {nodeId:target.targetNodeId, index:target.imageIndex};
-                    if(smartCascadeAnyRunning()) smartCascadeSilentSelection = false;
-                    syncSelectionUi();
+                if(smartCascadeAnyRunning()) smartCascadeSilentSelection = false;
+                syncSelectionUi();
+                imageClickTimer = setTimeout(() => {
+                    imageClickTimer = null;
                     scheduleComposerUpdate(180);
                 }, 220);
             });
@@ -14229,7 +14235,9 @@ function bindSingleNodeEvents(el){
             });
         });
         const beginNodeDrag = e => {
-            if(e.button !== 0 || e.target.closest('.mini-x, .image-corner-actions, .image-history-popover, .smart-node-floating-menu, .node-resize-handle, .thumb-item, .node-port, .prompt-node-control, select, input, textarea, button')) return;
+            if(e.button !== 0 || e.target.closest('.mini-x, .image-corner-actions, .image-history-popover, .smart-node-floating-menu, .node-resize-handle, .node-port, .prompt-node-control, select, input, textarea, button, video, audio')) return;
+            const thumbEl = e.target.closest('.thumb-item');
+            if(thumbEl && !(thumbEl.dataset.refNodeId && thumbEl.dataset.refNodeId !== id)) return;
             if(e.target.closest('.prompt-node-pill, textarea:not(.prompt-node-text)')) return;
             e.preventDefault(); e.stopPropagation();
             window.getSelection?.()?.removeAllRanges?.();
@@ -23255,8 +23263,9 @@ function triggerSmartQuickUpload(){
     fileInput?.click();
     return true;
 }
-const SMART_CANVAS_PAN_OVERLAY_SELECTOR = '.composer,.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop';
-const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.mini-x,.image-corner-actions,.image-history-popover,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.thumb-item,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,.image-name-badge,.image-delete,.smart-group-member-grab';
+const SMART_CANVAS_PAN_OVERLAY_SELECTOR = '.smart-back,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.image-edit-modal,.create-menu,.node-context-menu,.port-drop-menu,.smart-left-dock,.smart-left-dock-menu,.smart-minimap,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop,.smart-align-toolbar,.sa-panel,.sa-outline-panel,.sa-orb-wrap';
+const SMART_CANVAS_COMPOSER_INTERACTIVE_SELECTOR = 'button,input,textarea,select,option,a,[contenteditable="true"],.prompt-input,.smart-control,.smart-popover,.input-thumb,.input-thumb-add,.prompt-resize,.composer-resize,.composer-icon-btn,.composer-template-btn,.mention-picker,.prompt-preset-panel,.prompt-template-panel,.composer-context-badge,.input-prompt-preview-text';
+const SMART_CANVAS_NODE_CONTROL_SELECTOR = '.mini-x,.image-corner-actions,.image-history-popover,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,[contenteditable="true"],.image-name-badge,.image-delete,.smart-group-member-grab';
 const SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR = '.mini-x,.smart-node-floating-menu,.smart-toolbar-popover,.smart-toolbar-dropdown,.sa-node-rename-input,.node-resize-handle,.node-port,.prompt-node-control,.prompt-node-pill,select,input,textarea,button,audio,video,[contenteditable="true"],.image-name-badge,.image-delete,.smart-group-member-grab';
 function beginSmartCanvasPan(e, options={}){
     if(!shell || !e || (e.button !== 0 && e.button !== 1)) return false;
@@ -23272,21 +23281,22 @@ function beginSmartCanvasPan(e, options={}){
         startY:e.clientY,
         ox:viewport.x,
         oy:viewport.y,
-        fromNode:Boolean(options.fromNode)
+        fromNode:Boolean(options.fromNode),
+        fromComposer:Boolean(options.fromComposer)
     };
     shell.classList.add('panning');
     return true;
 }
 function syncSmartDragModeUi(){
-    const mode = canvasDragMode === 'pan' ? 'pan' : 'select';
+    const mode = canvasDragMode === 'select' ? 'select' : 'pan';
     if(shell) shell.dataset.dragMode = mode;
     if(smartDragModeToggleBtn){
         const isPan = mode === 'pan';
         smartDragModeToggleBtn.classList.toggle('active', isPan);
         smartDragModeToggleBtn.setAttribute('aria-pressed', isPan ? 'true' : 'false');
         smartDragModeToggleBtn.title = isPan
-            ? '当前：空白处拖动画布平移（按住 Ctrl/Cmd 或 R 框选），点击切回框选模式'
-            : '当前：空白处拖动框选（按住空格/中键平移），点击切换为拖动画布';
+            ? '当前：默认拖动画布平移（点击选中节点后再拖动才移动节点；按住 Ctrl/Cmd 或 R 框选），点击切回框选模式'
+            : '当前：空白处拖动框选（按住空格/中键平移），点击切换为默认拖动画布';
         smartDragModeToggleBtn.innerHTML = `<i data-lucide="${isPan ? 'hand' : 'mouse-pointer-2'}"></i><span class="smart-left-dock-label">${isPan ? '平移' : '框选'}</span>`;
         try { refreshIcons(); } catch {}
     }
@@ -23295,23 +23305,55 @@ function toggleSmartDragMode(){
     canvasDragMode = canvasDragMode === 'pan' ? 'select' : 'pan';
     try { localStorage.setItem(SMART_DRAG_MODE_KEY, canvasDragMode); } catch {}
     syncSmartDragModeUi();
-    toast(canvasDragMode === 'pan' ? '已切换：空白处拖动平移（Cmd/R 框选）' : '已切换：空白处拖动框选（空格/中键/双指平移）');
+    toast(canvasDragMode === 'pan' ? '已切换：默认拖动画布平移（先选中节点再拖动移动，Cmd/R 框选）' : '已切换：空白处拖动框选（空格/中键/双指平移）');
 }
-// 画布平移：空格+左键或中键可在任意位置强制平移；仅在 'pan' 模式下允许未选中节点直接平移。
-shell.addEventListener('mousedown', e => {
-    if(zoomPreviewState || (e.button !== 0 && e.button !== 1)) return;
-    if(e.target.closest?.(SMART_CANVAS_PAN_OVERLAY_SELECTOR)) return;
-    const nodeEl = e.target.closest?.('.image-node');
-    const fromNode = Boolean(nodeEl);
+function resolveSmartCanvasPanMousedown(e, state={}){
+    if(!e || (e.button !== 0 && e.button !== 1)) return null;
+    if(state.zoomPreviewState) return null;
+    const rawTarget = e.target;
+    const target = rawTarget && typeof rawTarget.closest === 'function' ? rawTarget : rawTarget?.parentElement;
+    if(!target || typeof target.closest !== 'function') return null;
+    if(target.closest(SMART_CANVAS_PAN_OVERLAY_SELECTOR)) return null;
+
+    const dragMode = state.dragMode === 'select' ? 'select' : 'pan';
+    const isSpace = Boolean(state.isSpaceKeyDown);
+    const editableFn = typeof state.isEditableTarget === 'function' ? state.isEditableTarget : isEditableTarget;
+    const selectedFn = typeof state.isNodeSelected === 'function' ? state.isNodeSelected : isNodeSelected;
+
     const middleButton = e.button === 1;
-    const spacePan = e.button === 0 && isSpaceKeyDown && !isEditableTarget(e.target);
+    const spacePan = e.button === 0 && isSpace && !editableFn(target);
     const forcePan = middleButton || spacePan;
+    const noModifierLeft = e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+
+    const composerEl = target.closest('.composer');
+    if(composerEl){
+        if(target.closest(SMART_CANVAS_COMPOSER_INTERACTIVE_SELECTOR)) return null;
+        const composerPan = dragMode === 'pan' && noModifierLeft;
+        if(!forcePan && !composerPan) return null;
+        return { fromNode:false, fromComposer:true };
+    }
+
+    const nodeEl = target.closest('.image-node');
+    const fromNode = Boolean(nodeEl);
     const nodeId = nodeEl?.dataset?.id || '';
-    const unselectedNodePan = canvasDragMode === 'pan' && e.button === 0 && fromNode && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !isNodeSelected(nodeId);
-    if(!forcePan && !unselectedNodePan) return;
-    if(forcePan && e.target.closest?.(SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR)) return;
-    if(!forcePan && e.target.closest?.(SMART_CANVAS_NODE_CONTROL_SELECTOR)) return;
-    if(beginSmartCanvasPan(e, {fromNode})) e.stopImmediatePropagation();
+    const isDoubleClickThumb = Number(e.detail || 0) >= 2 && Boolean(target.closest('.thumb-item,.image-wrap'));
+    const unselectedNodePan = dragMode === 'pan' && noModifierLeft && fromNode && !selectedFn(nodeId) && !isDoubleClickThumb;
+    if(!forcePan && !unselectedNodePan) return null;
+    if(forcePan && target.closest(SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR)) return null;
+    if(!forcePan && target.closest(SMART_CANVAS_NODE_CONTROL_SELECTOR)) return null;
+    return { fromNode, fromComposer:false };
+}
+// 画布平移：空格+左键或中键可在任意位置强制平移；在 'pan' 模式下允许未选中节点及对话框空白区直接平移。
+shell.addEventListener('mousedown', e => {
+    const panAction = resolveSmartCanvasPanMousedown(e, {
+        zoomPreviewState,
+        dragMode: canvasDragMode,
+        isSpaceKeyDown,
+        isEditableTarget,
+        isNodeSelected
+    });
+    if(!panAction) return;
+    if(beginSmartCanvasPan(e, panAction)) e.stopImmediatePropagation();
 }, true);
 shell.addEventListener('mousedown', e => {
     if(!zoomPreviewState) return;
@@ -23829,9 +23871,17 @@ window.onmouseup = e => {
     }
     if(panState) {
         const moved = didPan;
+        const fromComposer = Boolean(panState.fromComposer);
         panState = null;
         shell.classList.remove('panning');
-        if(moved) suppressNodeClickUntil = Date.now() + 180;
+        if(moved){
+            const suppressUntil = Date.now() + 180;
+            suppressNodeClickUntil = suppressUntil;
+            suppressImageClickUntil = suppressUntil;
+            suppressShellClickUntil = suppressUntil;
+        } else if(fromComposer){
+            suppressShellClickUntil = Date.now() + 180;
+        }
         scheduleViewportVirtualization();
         scheduleViewportOnlySave();
         setTimeout(() => { didPan = false; }, 0);
@@ -23938,7 +23988,11 @@ window.onmouseup = e => {
         }
         if(stateChanged) commitPendingUndo();
         else discardPendingUndo();
-        if(stateChanged || dragState.thumbDetached) suppressNodeClickUntil = Date.now() + 180;
+        if(stateChanged || dragState.thumbDetached){
+            const suppressUntil = Date.now() + 180;
+            suppressNodeClickUntil = suppressUntil;
+            suppressImageClickUntil = suppressUntil;
+        }
         clearDropHighlight();
         clearSnapGuides();
         loopInsertPreview = null;
@@ -23947,6 +24001,58 @@ window.onmouseup = e => {
         scheduleConnectionLayerRefresh();
     }
 };
+const SMART_CANVAS_WHEEL_BLOCK_SELECTOR = '.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.smart-left-dock-menu,.port-drop-menu,.image-history-popover,.smart-popover,.smart-toolbar-popover,.mention-picker,.prompt-preset-panel,.prompt-template-panel,.asset-dialog-backdrop,.sa-panel,.sa-outline-panel';
+const SMART_CANVAS_WHEEL_SCROLLABLE_SELECTOR = '#promptInput,.input-prompt-preview-text,.prompt-node-text,.prompt-node-segments,.prompt-node-llm textarea,.prompt-node-llm,.loop-smart-text,[data-thumb-scroll],.minimax-library-list,.minimax-ref-track';
+function canScrollContainerInWheelDirection(el, e){
+    if(!el || !e || e.ctrlKey || e.metaKey) return false;
+    const rawDx = Number(e.deltaX || 0);
+    const rawDy = Number(e.deltaY || 0);
+    const useShiftX = Boolean(e.shiftKey && Math.abs(rawDx) < 0.01 && Math.abs(rawDy) > 0);
+    const dx = useShiftX ? rawDy : rawDx;
+    const dy = useShiftX ? 0 : rawDy;
+    if(Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return false;
+
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    const allowY = !cs || !cs.overflowY || /(auto|scroll|overlay)/.test(cs.overflowY);
+    const allowX = !cs || !cs.overflowX || /(auto|scroll|overlay)/.test(cs.overflowX);
+
+    const clientH = Number(el.clientHeight || 0);
+    const scrollH = Number(el.scrollHeight || 0);
+    const scrollTop = Number(el.scrollTop || 0);
+    const canScrollY = allowY && clientH > 0 && scrollH > clientH + 1;
+    const canYInDir = canScrollY && (
+        (dy > 0 && (scrollTop + clientH) < (scrollH - 1)) ||
+        (dy < 0 && scrollTop > 1)
+    );
+
+    const clientW = Number(el.clientWidth || 0);
+    const scrollW = Number(el.scrollWidth || 0);
+    const scrollLeft = Number(el.scrollLeft || 0);
+    const canScrollX = allowX && clientW > 0 && scrollW > clientW + 1;
+    const canXInDir = canScrollX && (
+        (dx > 0 && (scrollLeft + clientW) < (scrollW - 1)) ||
+        (dx < 0 && scrollLeft > 1)
+    );
+
+    if(Math.abs(dx) > Math.abs(dy)){
+        if(canXInDir) return true;
+        return Math.abs(dy) >= Math.abs(dx) * 0.5 && canYInDir;
+    }
+    if(canYInDir) return true;
+    return Math.abs(dx) >= Math.abs(dy) * 0.5 && canXInDir;
+}
+function canElementConsumeCanvasWheel(target, e){
+    const el = target && typeof target.closest === 'function' ? target : target?.parentElement;
+    if(!el || typeof el.closest !== 'function') return false;
+    if(el.closest(SMART_CANVAS_WHEEL_BLOCK_SELECTOR)) return true;
+    if(e?.ctrlKey || e?.metaKey) return false;
+    let scroller = el.closest(SMART_CANVAS_WHEEL_SCROLLABLE_SELECTOR);
+    while(scroller){
+        if(canScrollContainerInWheelDirection(scroller, e)) return true;
+        scroller = scroller.parentElement?.closest?.(SMART_CANVAS_WHEEL_SCROLLABLE_SELECTOR) || null;
+    }
+    return false;
+}
 function classifyCanvasWheelEvent(e, state={}){
     const now = Number(state.now || Date.now());
     const lastPanAt = Number(state.lastTrackpadPanAt || 0);
@@ -23976,7 +24082,7 @@ function classifyCanvasWheelEvent(e, state={}){
     return {action:'pan', dx, dy, isTrackpad:true};
 }
 shell.addEventListener('wheel', e => {
-    if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.prompt-node-segments,.prompt-node-text,.prompt-node-llm,.smart-group-list,.minimax-library-list,.minimax-ref-track,.smart-left-dock-menu,.port-drop-menu,.image-history-popover,[data-thumb-scroll]')) return;
+    if(canElementConsumeCanvasWheel(e.target, e)) return;
     closePortDropMenu();
     e.preventDefault();
     const now = Date.now();
@@ -24990,6 +25096,7 @@ smartLeftDockMenu?.addEventListener('click', event => {
         else if(action === 'paste-inbox') pasteAssetsFromInbox(point);
     }
 });
+// 冒泡阶段阻止非平移类点击误冒泡到 shell，但 shell 捕获阶段已先接管 .composer 空白区拖动画布平移。
 composer.addEventListener('pointerdown', event => event.stopPropagation());
 composer.addEventListener('mousedown', event => event.stopPropagation());
 composer.addEventListener('click', event => {
