@@ -113,6 +113,21 @@
         return Math.round(Math.max(AGENT_LAYOUT_DEFAULTS.dockWidthMin, Math.min(AGENT_LAYOUT_DEFAULTS.dockWidthMax, n)));
     }
 
+    function clampAgentOrbPosition(pos, orbSize, viewportW = (typeof window !== 'undefined' ? window.innerWidth : 1280), viewportH = (typeof window !== 'undefined' ? window.innerHeight : 800), margin = 16) {
+        if (!pos || !Number.isFinite(Number(pos.left)) || !Number.isFinite(Number(pos.top))) return null;
+        const vw = Math.max(240, Number(viewportW) || 1280);
+        const vh = Math.max(240, Number(viewportH) || 800);
+        const pad = Math.max(8, Number(margin) || 16);
+        const w = Math.max(48, Number(orbSize?.width) || 190);
+        const h = Math.max(36, Number(orbSize?.height) || 48);
+        const maxLeft = Math.max(pad, vw - w - pad);
+        const maxTop = Math.max(pad, vh - h - pad);
+        return {
+            left: Math.round(Math.max(pad, Math.min(maxLeft, Number(pos.left)))),
+            top: Math.round(Math.max(pad, Math.min(maxTop, Number(pos.top))))
+        };
+    }
+
     function normalizeAgentFloatRect(rawRect, viewportW = (typeof window !== 'undefined' ? window.innerWidth : 1280), viewportH = (typeof window !== 'undefined' ? window.innerHeight : 800)) {
         const vw = Math.max(360, Number(viewportW) || 1280);
         const vh = Math.max(480, Number(viewportH) || 800);
@@ -2420,15 +2435,26 @@
         refreshAllAgentUI();
     }
 
+    function clampOrbPositionToViewport() {
+        if (!els.orbWrap || !state.orbPos || !Number.isFinite(Number(state.orbPos.left)) || !Number.isFinite(Number(state.orbPos.top))) return;
+        const rect = els.orbWrap.getBoundingClientRect();
+        const width = els.orbWrap.offsetWidth || rect.width || 190;
+        const height = els.orbWrap.offsetHeight || rect.height || 48;
+        const clamped = clampAgentOrbPosition(state.orbPos, { width, height }, window.innerWidth, window.innerHeight, 16);
+        if (!clamped) return;
+        state.orbPos = clamped;
+        els.orbWrap.style.left = `${clamped.left}px`;
+        els.orbWrap.style.top = `${clamped.top}px`;
+        els.orbWrap.style.right = 'auto';
+        els.orbWrap.style.bottom = 'auto';
+    }
+
     function applySavedPositions() {
-        if (state.orbPos && Number.isFinite(state.orbPos.left) && Number.isFinite(state.orbPos.top)) {
-            const left = Math.max(12, Math.min(window.innerWidth - 68, state.orbPos.left));
-            const top = Math.max(12, Math.min(window.innerHeight - 68, state.orbPos.top));
-            els.orbWrap.style.left = `${left}px`;
-            els.orbWrap.style.top = `${top}px`;
-            els.orbWrap.style.right = 'auto';
-            els.orbWrap.style.bottom = 'auto';
+        clampOrbPositionToViewport();
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(clampOrbPositionToViewport);
         }
+        document.fonts?.ready?.then?.(clampOrbPositionToViewport);
         syncPanelLayoutUi(false);
     }
 
@@ -2495,6 +2521,7 @@
     function syncPanelOpenState() {
         els.panel.classList.toggle('open', state.open);
         els.orbWrap.classList.toggle('is-hidden', state.open);
+        if (!state.open) clampOrbPositionToViewport();
         els.clickRefToggleBtn?.classList.toggle('active', state.clickToRef);
         syncPanelLayoutUi(false);
         if (state.open) {
@@ -2693,10 +2720,13 @@
                 const dy = ev.clientY - startY;
                 if (!moved && Math.hypot(dx, dy) > 5) moved = true;
                 if (moved) {
-                    const maxLeft = Math.max(10, window.innerWidth - rect.width - 10);
-                    const maxTop = Math.max(10, window.innerHeight - Math.min(rect.height, 120) - 10);
-                    targetEl.style.left = `${Math.round(Math.max(10, Math.min(maxLeft, rect.left + dx)))}px`;
-                    targetEl.style.top = `${Math.round(Math.max(10, Math.min(maxTop, rect.top + dy)))}px`;
+                    const pad = 16;
+                    const w = targetEl.offsetWidth || rect.width;
+                    const h = targetEl.offsetHeight || rect.height;
+                    const maxLeft = Math.max(pad, window.innerWidth - w - pad);
+                    const maxTop = Math.max(pad, window.innerHeight - Math.min(h, 120) - pad);
+                    targetEl.style.left = `${Math.round(Math.max(pad, Math.min(maxLeft, rect.left + dx)))}px`;
+                    targetEl.style.top = `${Math.round(Math.max(pad, Math.min(maxTop, rect.top + dy)))}px`;
                     targetEl.style.right = 'auto';
                     targetEl.style.bottom = 'auto';
                 }
@@ -3278,6 +3308,7 @@
         });
 
         window.addEventListener('resize', () => {
+            clampOrbPositionToViewport();
             syncPanelLayoutUi(false);
             AGENT_POPOVERS.forEach(cfg => {
                 const popEl = els[cfg.pop];

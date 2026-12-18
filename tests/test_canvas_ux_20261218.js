@@ -17,35 +17,112 @@ function extractDecl(src, kindAndName) {
     return nextMatch < 0 ? rest : rest.slice(0, nextMatch + 1);
 }
 
-test('composer sits under #shell outside #world and positions in 1:1 screen coords at 45% zoom', () => {
+test('composer sits under #shell outside #world, uses compact defaults, and scales smoothly by node screen width', () => {
     const worldStart = smartCanvasHtml.indexOf('<div id="world" class="world">');
     const worldEnd = smartCanvasHtml.indexOf('<div id="composer" class="composer">');
     assert.ok(worldStart !== -1 && worldEnd > worldStart);
     const worldSlice = smartCanvasHtml.slice(worldStart, worldEnd);
     assert.ok(worldSlice.includes('</div>'), '#world must close before #composer begins');
     assert.ok(!smartCanvasJs.includes("world.appendChild(composerEl)"), 'render() must not move composer back inside #world');
+    assert.ok(smartCanvasCss.includes('transform-origin:top center'), 'smart-canvas.css must set transform-origin:top center on .composer');
+    assert.ok(smartCanvasCss.includes('scale(var(--composer-scale, 1))'), 'smart-canvas.css must scale .composer via --composer-scale');
 
-    const composerStyle = {};
+    const composerStyle = {
+        setProperty(k, v) { this[k] = v; },
+        getPropertyValue(k) { return this[k] || ''; },
+    };
+    const composerClasses = new Set();
+    const composerEl = {
+        style: composerStyle,
+        dataset: {},
+        offsetHeight: 196,
+        classList: {
+            toggle(name, force) {
+                if (force) composerClasses.add(name);
+                else composerClasses.delete(name);
+                return force;
+            },
+        },
+    };
     const ctx = vm.createContext({
         shell: { clientWidth: 1280, clientHeight: 800, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800 }) },
         document: { getElementById: id => id === 'smartLeftDock' ? { getBoundingClientRect: () => ({ left: 16, right: 60, width: 44 }) } : null },
-        composer: { style: composerStyle, offsetHeight: 240 },
-        viewport: { x: 100, y: 80, scale: 0.45 },
+        composer: composerEl,
+        viewport: { x: 100, y: 80, scale: 0.35 },
         nodeRect: n => ({ x: n.x, y: n.y, width: n.w, height: n.h }),
         safeScale: s => Number(s) || 1,
-        composerCardWidth: () => 572,
+        currentStudioUiScale: () => 1,
+        settings: { promptH: 124 },
     });
     vm.runInContext(
+        extractDecl(smartCanvasJs, 'const COMPOSER_W_DEFAULT =') + '\n' +
+        extractDecl(smartCanvasJs, 'function clampNumber(') + '\n' +
+        extractDecl(smartCanvasJs, 'function composerCardWidth(') + '\n' +
+        extractDecl(smartCanvasJs, 'function promptBaseHeight(') + '\n' +
+        extractDecl(smartCanvasJs, 'function computeComposerVisualScale(') + '\n' +
         extractDecl(smartCanvasJs, 'function smartLeftDockSafeLeftInset(') + '\n' +
         extractDecl(smartCanvasJs, 'function positionComposerForNode('),
         ctx
     );
-    ctx.positionComposerForNode({ id: 'n1', x: 200, y: 200, w: 300, h: 200 });
-    assert.equal(composerStyle.width, '572px');
+
+    assert.equal(ctx.composerCardWidth(), 460);
+    assert.equal(ctx.promptBaseHeight(), 68, 'legacy 124 promptH without promptHUserSet should use compact 68px');
+    ctx.settings = { promptH: 225, promptHUserSet: true, composerW: 620 };
+    assert.equal(ctx.promptBaseHeight(), 225, 'user-resized promptH must be preserved');
+    assert.equal(ctx.composerCardWidth(), 620, 'user-resized composerW must be preserved');
+    ctx.settings = {};
+    assert.equal(vm.runInContext('COMPOSER_W_DEFAULT', ctx), 460);
+    assert.equal(vm.runInContext('PROMPT_H_DEFAULT', ctx), 68);
+
+    // Low zoom 35% on 440px node (screen width 154px) & 280px node (screen width 98px)
+    ctx.positionComposerForNode({ id: 'n1', x: 500, y: 300, w: 440, h: 440 });
+    assert.equal(composerStyle.width, '460px');
+    const s35 = Number(composerEl.dataset.composerScale);
+    assert.ok(s35 >= 0.68 && s35 <= 0.78, `35% scale out of range: ${s35}`);
+    const w35 = 460 * s35;
+    assert.ok(w35 >= 305 && w35 <= 360, `35% visual width unexpected: ${w35}`);
+    assert.ok(composerClasses.has('composer-scaled'), 'scaled composer should toggle composer-scaled class');
+
+    const small35 = ctx.computeComposerVisualScale(280 * 0.35, { uiScale: 1 });
+    assert.ok(small35 >= 0.68 && small35 <= 0.74, `35% small node scale out of range: ${small35}`);
+
+    // Mid zoom 55% on 440px node (screen width 242px)
+    ctx.viewport.scale = 0.55;
+    ctx.positionComposerForNode({ id: 'n1', x: 500, y: 300, w: 440, h: 440 });
+    const s55 = Number(composerEl.dataset.composerScale);
+    assert.ok(s55 > s35 && s55 >= 0.78 && s55 <= 0.88, `55% scale out of range: ${s55}`);
+
+    // High zoom 95% on 440px node (screen width 418px)
+    ctx.viewport.scale = 0.95;
+    ctx.positionComposerForNode({ id: 'n1', x: 300, y: 120, w: 440, h: 440 });
+    const s95 = Number(composerEl.dataset.composerScale);
+    assert.ok(s95 > s55 && s95 >= 0.94 && s95 <= 1.0, `95% scale out of range: ${s95}`);
+
+    // Very high zoom 150% caps at 1.0
+    const s150 = ctx.computeComposerVisualScale(440 * 1.5, { uiScale: 1 });
+    assert.equal(s150, 1.0);
+
+    // --studio-ui-scale damping
+    const sUi80 = ctx.computeComposerVisualScale(440 * 0.95, { uiScale: 0.8 });
+    assert.ok(sUi80 < s95, `uiScale 0.8 (${sUi80}) should be smaller than uiScale 1.0 (${s95})`);
+
+    // Left-dock safe inset, right-edge clamp, and bottom flip-to-top using visual rect
+    ctx.viewport = { x: 0, y: 0, scale: 0.45 };
+    ctx.positionComposerForNode({ id: 'n-left', x: -100, y: 1400, w: 300, h: 200 });
+    const sLeft = Number(composerEl.dataset.composerScale);
+    const visWLeft = 460 * sLeft;
     const leftVal = parseInt(composerStyle.left, 10);
     const topVal = parseInt(composerStyle.top, 10);
-    assert.ok(leftVal >= 84 && leftVal <= 1280 - 572 - 16, `unexpected left: ${leftVal}`);
-    assert.ok(topVal >= 68 && topVal <= 800 - 240 - 16, `unexpected top: ${topVal}`);
+    const visualLeft = leftVal + 460 / 2 - visWLeft / 2;
+    assert.ok(visualLeft >= 83, `visualLeft (${visualLeft}) must clear left dock`);
+    assert.ok(topVal < 1400 * 0.45, `bottom overflow should flip above node, got top=${topVal}`);
+
+    ctx.positionComposerForNode({ id: 'n-right', x: 2900, y: 200, w: 300, h: 200 });
+    const sRight = Number(composerEl.dataset.composerScale);
+    const visWRight = 460 * sRight;
+    const rightVal = parseInt(composerStyle.left, 10);
+    const visualRight = rightVal + 460 / 2 + visWRight / 2;
+    assert.ok(visualRight <= 1280 - 15, `visualRight (${visualRight}) must stay inside right viewport`);
 });
 
 test('classifyCanvasWheelEvent distinguishes trackpad pinch, two-finger pan, gesture latch, and mouse wheel', () => {

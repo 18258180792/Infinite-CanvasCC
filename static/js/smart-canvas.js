@@ -502,7 +502,7 @@ let settings = {
     editUpscale:false,
     editUpscaleRes:2048,
     jimengUpscaleRes:'2k',
-    promptH:124
+    promptH:68
 };
 const MS_GEN_MODELS = {
     zimage: { label:'ZImage', modelId:'Tongyi-MAI/Z-Image-Turbo', supportsImage:false, endpoint:'/generate' },
@@ -1401,6 +1401,11 @@ function rememberRecentSmartSettings(source=settings, node=null){
         clean.customSize = '';
     }
     delete clean.outpaintResolutionLocked;
+    delete clean.composerW;
+    delete clean.composerWUserSet;
+    delete clean.promptH;
+    delete clean.promptHUserSet;
+    delete clean.promptExpanded;
     const key = smartSettingsModeKey(clean);
     recentSmartSettingsByMode[key] = settingsForStorage(clean);
     recentSmartSettingsByMode.__lastKey = key;
@@ -4214,6 +4219,7 @@ function scheduleDynamicParamsRefresh(delay=120){
         dynamicParamsRefreshIdle = 0;
         if(seq !== dynamicParamsRefreshSeq) return;
         renderDynamicParams();
+        repositionOpenComposer();
     };
     if(window.requestIdleCallback){
         dynamicParamsRefreshIdle = window.requestIdleCallback(run, {timeout:Math.max(180, Number(delay) + 260)});
@@ -17504,12 +17510,16 @@ function loadPromptDraft(subject){
     }
 }
 // composer 文案区尺寸：宽度/高度按节点记在 runSettings（composerW / promptH / promptExpanded）。
-const COMPOSER_W_DEFAULT = 572;
-const COMPOSER_W_MIN = 440;
+const COMPOSER_W_DEFAULT = 460;
+const COMPOSER_W_MIN = 390;
 const COMPOSER_W_MAX = 960;
-const PROMPT_H_DEFAULT = 124;
-const PROMPT_H_MIN = 60;
+const PROMPT_H_DEFAULT = 68;
+const PROMPT_H_MIN = 48;
 const PROMPT_H_MAX = 900;
+const LEGACY_PROMPT_H_DEFAULT = 124;
+const PROMPT_AUTO_GROW_MAX = 156;
+const COMPOSER_SCALE_MIN = 0.68;
+const COMPOSER_SCALE_MAX = 1.0;
 function clampNumber(value, min, max, fallback){
     const n = Number(value);
     return Math.max(min, Math.min(max, Number.isFinite(n) && n > 0 ? n : fallback));
@@ -17518,12 +17528,52 @@ function composerCardWidth(){
     return Math.round(clampNumber(settings?.composerW, COMPOSER_W_MIN, COMPOSER_W_MAX, COMPOSER_W_DEFAULT));
 }
 function promptBaseHeight(){
+    if(settings?.promptHUserSet !== true && Number(settings?.promptH) === LEGACY_PROMPT_H_DEFAULT){
+        return PROMPT_H_DEFAULT;
+    }
     return Math.round(clampNumber(settings?.promptH, PROMPT_H_MIN, PROMPT_H_MAX, PROMPT_H_DEFAULT));
 }
-// 展开态上限：约占屏幕 62% 高度，按画布缩放换算回世界坐标，保证缩放后屏幕上看起来高度一致。
+function currentStudioUiScale(){
+    try {
+        const raw = typeof document !== 'undefined' && document.documentElement && typeof getComputedStyle === 'function'
+            ? Number(getComputedStyle(document.documentElement).getPropertyValue('--studio-ui-scale'))
+            : 1;
+        return Number.isFinite(raw) && raw > 0 ? Math.max(0.58, Math.min(1.4, raw)) : 1;
+    } catch(e){
+        return 1;
+    }
+}
+function currentComposerVisualScale(){
+    const ds = Number(composer?.dataset?.composerScale);
+    if(Number.isFinite(ds) && ds > 0) return ds;
+    const cssVar = Number(composer?.style?.getPropertyValue?.('--composer-scale') || composer?.style?.['--composer-scale']);
+    return Number.isFinite(cssVar) && cssVar > 0 ? cssVar : 1;
+}
+function computeComposerVisualScale(nodeScreenW, options = {}){
+    const refW = Math.max(240, Number(options.referenceW) || COMPOSER_W_DEFAULT);
+    const cardW = Math.max(240, Number(options.cardW) || refW);
+    const maxAvailW = Number(options.maxAvailW);
+    const uiScale = Number.isFinite(Number(options.uiScale)) && Number(options.uiScale) > 0
+        ? Number(options.uiScale)
+        : 1;
+    const screenW = Math.max(0, Number(nodeScreenW) || 0);
+    const ratio = screenW / refW;
+    const t = Math.max(0, Math.min(1, (ratio - 0.16) / (0.96 - 0.16)));
+    const eased = Math.pow(t, 0.85);
+    const nodeScale = COMPOSER_SCALE_MIN + (COMPOSER_SCALE_MAX - COMPOSER_SCALE_MIN) * eased;
+    const uiClamp = Math.max(0.75, Math.min(1.0, uiScale));
+    const uiBlend = 0.55 + 0.45 * uiClamp;
+    let visualScale = Math.max(COMPOSER_SCALE_MIN, Math.min(COMPOSER_SCALE_MAX, nodeScale * uiBlend));
+    if(Number.isFinite(maxAvailW) && maxAvailW > 0 && cardW * visualScale > maxAvailW){
+        visualScale = Math.max(0.54, Math.min(visualScale, maxAvailW / cardW));
+    }
+    return Math.round(visualScale * 1000) / 1000;
+}
+// 展开态上限：约占屏幕 56% 高度，按 composer 视觉缩放换算，保证缩放后屏幕上高度一致。
 function promptExpandedMaxHeight(){
     const screenH = shell?.clientHeight || window.innerHeight || 900;
-    return Math.round(Math.max(260, Math.min(680, screenH * 0.56)));
+    const cScale = Math.max(0.5, currentComposerVisualScale());
+    return Math.round(Math.max(240, Math.min(760, (screenH * 0.56) / cScale)));
 }
 function promptVisibleText(){
     return String(promptInput?.innerText || '').replace(/\u200b/g, '').trim();
@@ -17553,18 +17603,28 @@ function syncPromptExpandUi(){
 }
 function applyPromptHeight(){
     if(!promptInput) return;
+    const prevHeight = promptInput.style.getPropertyValue('--prompt-h');
     const base = promptBaseHeight();
     const maxExpanded = promptExpandedMaxHeight();
     promptInput.style.setProperty('--prompt-max', `${Math.max(PROMPT_H_MAX, maxExpanded)}px`);
+    let nextH = base;
     if(settings?.promptExpanded){
         // 先取内容自然高度，再夹在 [当前高度, 展开上限] 之间：文案少时不会无意义地拉高。
         promptInput.style.setProperty('--prompt-h', 'auto');
         const natural = Math.ceil(promptInput.scrollHeight + 2);
-        promptInput.style.setProperty('--prompt-h', `${Math.max(base, Math.min(maxExpanded, natural))}px`);
-    } else {
-        promptInput.style.setProperty('--prompt-h', `${base}px`);
+        nextH = Math.max(base, Math.min(maxExpanded, natural));
+    } else if(settings?.promptHUserSet !== true){
+        // 默认紧凑态：空白/短文案保持 68px，输入多行时平滑增高至 156px，再超出显示展开提示。
+        promptInput.style.setProperty('--prompt-h', 'auto');
+        const natural = Math.ceil(promptInput.scrollHeight + 2);
+        nextH = Math.max(base, Math.min(Math.max(base, PROMPT_AUTO_GROW_MAX), natural));
     }
+    const nextHeightCss = `${nextH}px`;
+    promptInput.style.setProperty('--prompt-h', nextHeightCss);
     syncPromptExpandUi();
+    if(prevHeight && prevHeight !== nextHeightCss && composer?.classList?.contains('open')){
+        repositionOpenComposer();
+    }
 }
 let promptHeightFrame = 0;
 function schedulePromptHeightSync(){
@@ -17596,20 +17656,39 @@ function positionComposerForNode(node){
     const sw = shell?.clientWidth || window.innerWidth || 1280;
     const sh = shell?.clientHeight || window.innerHeight || 800;
     const leftSafe = typeof smartLeftDockSafeLeftInset === 'function' ? smartLeftDockSafeLeftInset(shell?.getBoundingClientRect?.()) : 92;
-    const maxCardW = Math.max(300, sw - leftSafe - 16);
-    const cardW = Math.min(composerCardWidth(), maxCardW);
+    const availW = Math.max(260, sw - leftSafe - 16);
+    const cardW = Math.min(composerCardWidth(), Math.max(COMPOSER_W_MIN, availW));
+    const nodeScreenW = Math.max(0, (Number(rect?.width) || 0) * scale);
+    const cScale = computeComposerVisualScale(nodeScreenW, {
+        referenceW: COMPOSER_W_DEFAULT,
+        cardW,
+        maxAvailW: availW,
+        uiScale: typeof currentStudioUiScale === 'function' ? currentStudioUiScale() : 1
+    });
     composer.style.width = `${cardW}px`;
+    if(typeof composer.style.setProperty === 'function'){
+        composer.style.setProperty('--composer-scale', String(cScale));
+    } else {
+        composer.style['--composer-scale'] = String(cScale);
+    }
+    if(composer.dataset) composer.dataset.composerScale = String(cScale);
+    composer.classList?.toggle?.('composer-scaled', cScale < 0.995);
+    const visualW = cardW * cScale;
+    const rawH = Math.max(120, composer.offsetHeight || 192);
+    const visualH = Math.max(100, Math.min(sh - 84, rawH * cScale));
     const anchorScreenX = viewport.x + (rect.x + rect.width / 2) * scale;
     const anchorScreenTop = viewport.y + rect.y * scale;
     const anchorScreenBottom = viewport.y + (rect.y + rect.height) * scale;
-    const gap = 14;
-    const estH = Math.max(180, Math.min(sh - 96, composer.offsetHeight || 240));
-    const left = Math.max(leftSafe, Math.min(sw - cardW - 16, anchorScreenX - cardW / 2));
+    const gap = Math.round(Math.max(8, Math.min(14, 12 * cScale)));
+    const minCenterX = leftSafe + visualW / 2;
+    const maxCenterX = Math.max(minCenterX, sw - 16 - visualW / 2);
+    const centerX = Math.max(minCenterX, Math.min(maxCenterX, anchorScreenX));
+    const left = centerX - cardW / 2;
     let top = anchorScreenBottom + gap;
-    if(top + estH > sh - 16 && anchorScreenTop - gap - estH >= 68){
-        top = anchorScreenTop - gap - estH;
+    if(top + visualH > sh - 16 && anchorScreenTop - gap - visualH >= 68){
+        top = anchorScreenTop - gap - visualH;
     }
-    top = Math.max(68, Math.min(sh - estH - 16, top));
+    top = Math.max(68, Math.min(sh - visualH - 16, top));
     composer.style.left = `${Math.round(left)}px`;
     composer.style.top = `${Math.round(top)}px`;
 }
@@ -17748,12 +17827,11 @@ function updateComposer(){
     setPromptInputLocked(false);
     syncEngineSelectUi();
     syncComposerContextUi(node);
-    syncCascadeRunButton(node);
-    positionComposerForNode(node);
     applyPromptHeight();
     renderInputThumbsRow(node);
     renderInputPromptPreview(node);
     syncCascadeRunButton(node);
+    positionComposerForNode(node);
     scheduleDynamicParamsRefresh(140);
 }
 function renderInputPromptPreview(node){
@@ -19235,14 +19313,15 @@ function placeMentionPickerInComposerCard(){
 function positionMentionPickerAtCaret(){
     const row = promptInput.closest('.prompt-row');
     const rowRect = row.getBoundingClientRect();
+    const cScale = Math.max(0.5, currentComposerVisualScale());
     if(mentionAnchorEl){
         const anchorRect = mentionAnchorEl.getBoundingClientRect();
         const pickerWidth = mentionPicker.offsetWidth || 340;
         const base = mentionPicker.offsetParent || mentionPicker.parentElement || row;
         const baseRect = base.getBoundingClientRect();
-        const baseLogicalWidth = baseRect.width;
-        const rawLeft = (anchorRect.right - baseRect.left) - pickerWidth;
-        const rawTop = (anchorRect.bottom - baseRect.top) + 2;
+        const baseLogicalWidth = baseRect.width / cScale;
+        const rawLeft = ((anchorRect.right - baseRect.left) / cScale) - pickerWidth;
+        const rawTop = ((anchorRect.bottom - baseRect.top) / cScale) + 2;
         const left = Math.max(4, Math.min(rawLeft, Math.max(4, baseLogicalWidth - pickerWidth - 4)));
         mentionPicker.style.left = `${left}px`;
         mentionPicker.style.top = `${Math.max(2, rawTop)}px`;
@@ -19255,12 +19334,12 @@ function positionMentionPickerAtCaret(){
         caretRect = range.getClientRects()[0] || range.getBoundingClientRect();
     }
     const inputRect = promptInput.getBoundingClientRect();
-    // composer 已移出 #world 位于屏幕 1:1 坐标系，直接使用屏幕像素差。
-    const rowLogicalWidth = rowRect.width;
+    // composer 位于屏幕坐标系但可能应用了 --composer-scale，换算回卡片未缩放逻辑像素。
+    const rowLogicalWidth = rowRect.width / cScale;
     const pickerWidth = mentionPicker.offsetWidth || 340;
     const maxLeft = Math.max(4, rowLogicalWidth - pickerWidth - 4);
-    const rawLeft = ((caretRect?.left || inputRect.left) - rowRect.left) - 6;
-    const rawTop = ((caretRect?.bottom || inputRect.top + 24) - rowRect.top) + 2;
+    const rawLeft = (((caretRect?.left || inputRect.left) - rowRect.left) / cScale) - 6;
+    const rawTop = (((caretRect?.bottom || inputRect.top + 24) - rowRect.top) / cScale) + 2;
     const left = Math.max(4, Math.min(rawLeft, maxLeft));
     const top = Math.max(2, rawTop);
     mentionPicker.style.left = `${left}px`;
@@ -23464,12 +23543,15 @@ window.onmousemove = e => {
     }
     if(promptResizeState){
         e.preventDefault();
-        const dy = e.clientY - promptResizeState.startY;
+        const cScale = Math.max(0.5, promptResizeState.scale || 1);
+        const dy = (e.clientY - promptResizeState.startY) / cScale;
         const maxH = Math.max(PROMPT_H_MAX, promptExpandedMaxHeight());
         settings.promptH = Math.round(Math.max(PROMPT_H_MIN, Math.min(maxH, promptResizeState.startH + dy)));
+        settings.promptHUserSet = true;
         if(promptResizeState.resizeWidth){
-            const dx = e.clientX - promptResizeState.startX;
+            const dx = (e.clientX - promptResizeState.startX) / cScale;
             settings.composerW = Math.round(Math.max(COMPOSER_W_MIN, Math.min(COMPOSER_W_MAX, promptResizeState.startW + dx * 2)));
+            settings.composerWUserSet = true;
             const node = activeComposerNode();
             if(node) positionComposerForNode(node);
         }
@@ -24392,12 +24474,14 @@ const promptResize = document.getElementById('promptResize');
 function startPromptResize(e, resizeWidth=false){
     if(e.button !== 0) return;
     e.preventDefault(); e.stopPropagation();
-    const currentH = promptInput.getBoundingClientRect().height;
+    const scale = Math.max(0.5, currentComposerVisualScale());
+    const currentH = promptInput.offsetHeight || Math.round((promptInput.getBoundingClientRect().height || 0) / scale);
     promptResizeState = {
         startX: e.clientX,
         startY: e.clientY,
         startH: Math.round(currentH || promptBaseHeight()),
         startW: composerCardWidth(),
+        scale,
         resizeWidth
     };
 }
@@ -24410,12 +24494,14 @@ if(composerResize){
     composerResize.addEventListener('mousedown', e => startPromptResize(e, true));
     composerResize.addEventListener('dblclick', e => {
         e.preventDefault(); e.stopPropagation();
-        settings.composerW = COMPOSER_W_DEFAULT;
+        delete settings.composerW;
+        delete settings.composerWUserSet;
         settings.promptH = PROMPT_H_DEFAULT;
+        delete settings.promptHUserSet;
         settings.promptExpanded = false;
+        applyPromptHeight();
         const node = activeComposerNode();
         if(node) positionComposerForNode(node);
-        applyPromptHeight();
         persistActiveSmartSettings();
         scheduleSave();
     });
@@ -24430,7 +24516,17 @@ inputPromptPreview?.addEventListener('click', e => {
     persistActiveSmartSettings();
     scheduleSave();
 });
-window.addEventListener('resize', () => { if(composer?.classList?.contains('open')) schedulePromptHeightSync(); });
+window.addEventListener('resize', () => {
+    if(composer?.classList?.contains('open')){
+        schedulePromptHeightSync();
+        repositionOpenComposer();
+    }
+});
+window.addEventListener('studio-ui-scale-change', () => {
+    if(composer?.classList?.contains('open')){
+        repositionOpenComposer();
+    }
+});
 runBtn.onclick = runGeneration;
 cascadeRunBtn.onclick = () => {
     const node = selectedNode();

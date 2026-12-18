@@ -406,6 +406,13 @@ test('Smart Canvas Agent implements LibTV UI, floating/docked toggle, magnetic s
     assert.ok(fakeEl.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
     assert.ok(fakeEl.innerHTML.includes('<ul><li><strong>生成素材</strong>：角色与 <code>图片 1</code> 融合</li><li>编辑合成</li></ul>'));
     assert.ok(fakeEl.innerHTML.includes('<pre class="sa-code-block"><code>clean prompt\n</code></pre>'));
+
+    // 3. Orb clamping prevents stale right-edge coordinates from clipping widened 创作助手 pill
+    const clampedWide = sandbox.clampAgentOrbPosition({ left: 1212, top: 732 }, { width: 198, height: 46 }, 1280, 800, 16);
+    assert.deepEqual({ ...clampedWide }, { left: 1066, top: 732 });
+    const clampedNarrow = sandbox.clampAgentOrbPosition({ left: 1066, top: 732 }, { width: 198, height: 46 }, 960, 640, 16);
+    assert.deepEqual({ ...clampedNarrow }, { left: 746, top: 578 });
+    assert.ok(agentSrc.includes('clampOrbPositionToViewport();'), 'smart-canvas-agent.js must clamp orb position on load and resize');
 });
 
 test('preset capsules are hidden and gpt-chat uses refresh-safe tasks & skill popover presets', () => {

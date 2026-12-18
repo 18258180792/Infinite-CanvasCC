@@ -535,11 +535,11 @@ html.studio-theme-dark .node-port.is-active {
 
 /* Atelier Floating Node Composer Card (`#composer > .composer-card`) */
 .composer {
-    --ctrl-font: 12px !important;
-    --ctrl-icon: 13px !important;
-    --ctrl-height: 28px !important;
-    --ctrl-gap: 6px !important;
-    --ctrl-xpad: 8px !important;
+    --ctrl-font: 11.5px !important;
+    --ctrl-icon: 12.5px !important;
+    --ctrl-height: 30px !important;
+    --ctrl-gap: 4px !important;
+    --ctrl-xpad: 6px !important;
     --ctrl-pop-font: 11.5px !important;
     --ctrl-pop-icon: 12px !important;
     --ctrl-pop-height: 27px !important;
@@ -547,9 +547,9 @@ html.studio-theme-dark .node-port.is-active {
 }
 
 .composer-card {
-    padding: 12px 14px 10px !important;
-    border-radius: 16px !important;
-    gap: 8px !important;
+    padding: 8px 11px 8px !important;
+    border-radius: 14px !important;
+    gap: 5px !important;
     align-items: center !important;
 }
 
@@ -577,21 +577,21 @@ html.studio-theme-dark .composer-card:focus-within {
 
 /* Composer Top Header: Lightweight Engine Chip + Recessed Mode Switcher + Micro Utilities */
 .composer-card .composer-head {
-    min-height: 26px !important;
+    min-height: 30px !important;
     padding: 0 !important;
-    gap: 7px !important;
+    gap: 6px !important;
 }
 
 .composer-card .composer-head-left {
-    gap: 6px !important;
+    gap: 5px !important;
 }
 
 .composer-card .engine-select {
     appearance: none !important;
     -webkit-appearance: none !important;
-    height: 26px !important;
-    padding: 0 24px 0 10px !important;
-    border-radius: 8px !important;
+    height: 30px !important;
+    padding: 0 22px 0 9px !important;
+    border-radius: 7px !important;
     font-size: 11.5px !important;
     font-weight: 550 !important;
     letter-spacing: 0.01em !important;
@@ -602,9 +602,9 @@ html.studio-theme-dark .composer-card:focus-within {
 }
 
 .composer-card .engine-select-btn {
-    height: 26px !important;
-    padding: 0 9px 0 10px !important;
-    border-radius: 8px !important;
+    height: 30px !important;
+    padding: 0 8px 0 9px !important;
+    border-radius: 7px !important;
     font-size: 11.5px !important;
     font-weight: 550 !important;
     letter-spacing: 0.01em !important;
@@ -646,20 +646,20 @@ html.studio-theme-dark .composer-card .engine-dropdown.pinned .engine-select-btn
 
 .composer-card .kind-toggle,
 .composer-card .image-mode-toggle {
-    height: 26px !important;
+    height: 30px !important;
     padding: 2px !important;
-    border-radius: 8px !important;
+    border-radius: 7px !important;
     gap: 2px !important;
 }
 
 .composer-card .kind-toggle button,
 .composer-card .image-mode-toggle button {
-    height: 20px !important;
-    padding: 0 9px !important;
-    border-radius: 6px !important;
+    height: 24px !important;
+    padding: 0 8px !important;
+    border-radius: 5px !important;
     font-size: 11px !important;
     font-weight: 550 !important;
-    gap: 4.5px !important;
+    gap: 4px !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .kind-toggle,
@@ -704,21 +704,21 @@ html.studio-theme-dark .composer-card .image-mode-toggle button.active {
 }
 
 .composer-card .composer-icon-btn {
-    width: 26px !important;
-    height: 26px !important;
+    width: 30px !important;
+    height: 30px !important;
     border-radius: 7px !important;
 }
 
-/* Composer Reference Strip: Flush Top-Left Solid 32px Add Square + 38px Thumbs */
+/* Composer Reference Strip: Flush Top-Left Solid 30px Add Square + 34px Thumbs */
 .composer-card .input-thumbs-row {
     justify-content: flex-start !important;
-    gap: 6px !important;
+    gap: 5px !important;
     padding: 0 !important;
 }
 
 .composer-card .input-thumb-list {
-    gap: 6px !important;
-    padding: 2px 0 !important;
+    gap: 5px !important;
+    padding: 1px 0 !important;
 }
 
 .composer-card .input-thumb-list.empty {
@@ -727,13 +727,13 @@ html.studio-theme-dark .composer-card .image-mode-toggle button.active {
 
 .composer-card .input-thumb-actions {
     margin-left: 0 !important;
-    gap: 6px !important;
+    gap: 5px !important;
 }
 
 .composer-card .input-thumb {
-    width: 38px !important;
-    height: 38px !important;
-    border-radius: 8px !important;
+    width: 34px !important;
+    height: 34px !important;
+    border-radius: 7px !important;
     overflow: hidden !important;
 }
 
@@ -781,9 +781,9 @@ html.studio-theme-dark .composer-card .input-thumb.input-self {
 }
 
 .composer-card .input-thumb-add {
-    width: 32px !important;
-    height: 32px !important;
-    border-radius: 8px !important;
+    width: 30px !important;
+    height: 30px !important;
+    border-radius: 7px !important;
     border-style: solid !important;
 }
 
@@ -841,13 +841,13 @@ html.studio-theme-dark .composer-card .input-thumb-add.active {
 
 /* Composer Prompt Input: Borderless Integrated Atelier Writing Surface */
 .composer-card .prompt-input {
-    padding: 6px 38px 8px 2px !important;
+    padding: 4px 36px 4px 2px !important;
     border-radius: 0 !important;
     border: none !important;
     background: transparent !important;
     box-shadow: none !important;
-    font-size: 13.5px !important;
-    line-height: 1.65 !important;
+    font-size: 13px !important;
+    line-height: 1.52 !important;
 }
 
 .composer-card .prompt-input:hover,
@@ -876,7 +876,7 @@ html.studio-theme-dark .composer-card .prompt-input:empty::before {
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .prompt-more-hint {
-    height: 44px !important;
+    height: 32px !important;
     border-radius: 0 !important;
     background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.88) 58%, #ffffff 100%) !important;
     color: #52525b !important;
@@ -884,7 +884,7 @@ html:not(.theme-dark):not(.studio-theme-dark) .composer-card .prompt-more-hint {
 
 html.theme-dark .composer-card .prompt-more-hint,
 html.studio-theme-dark .composer-card .prompt-more-hint {
-    height: 44px !important;
+    height: 32px !important;
     border-radius: 0 !important;
     background: linear-gradient(180deg, rgba(26, 27, 30, 0) 0%, rgba(26, 27, 30, 0.88) 58%, #1a1b1e 100%) !important;
     color: #a1a1aa !important;
@@ -899,10 +899,10 @@ html.studio-theme-dark .composer-card .prompt-more-hint.visible:hover {
 
 .composer-card .composer-template-btn {
     right: 2px !important;
-    top: 4px !important;
-    width: 28px !important;
-    height: 28px !important;
-    border-radius: 8px !important;
+    top: 2px !important;
+    width: 30px !important;
+    height: 30px !important;
+    border-radius: 7px !important;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .composer-template-btn {
@@ -946,8 +946,8 @@ html.studio-theme-dark .composer-card .mention-image-token {
 /* Composer Bottom Parameter Ghost Strip, Neutral Popovers & White Circle Send CTA */
 .composer-card .param-row,
 .composer-card .dynamic-params {
-    gap: 3px !important;
-    row-gap: 5px !important;
+    gap: 2px !important;
+    row-gap: 4px !important;
 }
 
 .composer-card .dynamic-params > .smart-control + .smart-control {
@@ -972,20 +972,20 @@ html.studio-theme-dark .composer-card .dynamic-params > .smart-control + .smart-
 }
 
 .composer-card .smart-pill {
-    height: 27px !important;
-    padding: 0 5px !important;
-    border-radius: 8px !important;
-    font-size: 11.5px !important;
+    height: 30px !important;
+    padding: 0 4.5px !important;
+    border-radius: 7px !important;
+    font-size: 11px !important;
     font-weight: 500 !important;
-    gap: 3.5px !important;
-    max-width: 122px !important;
+    gap: 3px !important;
+    max-width: 112px !important;
     background: transparent !important;
     border-color: transparent !important;
     box-shadow: none !important;
 }
 
 .composer-card .model-control .smart-pill {
-    max-width: 108px !important;
+    max-width: 96px !important;
 }
 
 .composer-card .size-picker-pill {
@@ -1084,12 +1084,12 @@ html.studio-theme-dark .composer-card .size-ratio-card.active {
 
 .composer-card .run-btn:not(.cascade-run-btn) {
     width: auto;
-    min-width: 74px;
-    height: 32px;
-    padding: 0 12px;
+    min-width: 68px;
+    height: 30px;
+    padding: 0 11px;
     border-radius: var(--ds-radius-pill, 999px);
-    gap: 5px;
-    font-size: 12px;
+    gap: 4px;
+    font-size: 11.5px;
     font-weight: 650;
 }
 
@@ -1137,9 +1137,9 @@ html.studio-theme-dark .composer-card .run-btn:not(.cascade-run-btn):hover:not(:
 }
 
 .composer-card .cascade-run-btn {
-    height: 32px;
-    min-width: 72px;
-    padding: 0 9px;
+    height: 30px;
+    min-width: 66px;
+    padding: 0 8px;
     border-radius: var(--ds-radius-pill, 999px);
     font-size: 11px;
     font-weight: 550;
