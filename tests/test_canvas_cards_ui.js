@@ -453,3 +453,53 @@ test('cards expose resize handle when selected or hovered, respect natural aspec
     const audioRes = ctx.singleImageLayout({ kind: 'audio' }, { type: 'smart-image', w: 120, h: 90 }, 2);
     assert.ok(audioRes.width >= 300, `Audio width too narrow: ${audioRes.width}`);
 });
+
+test('multi-image cards and pending placeholders match single-image 440px per-item size and normalize legacy scales', () => {
+    const ctx = vm.createContext({
+        isAudioMediaItem: img => img?.kind === 'audio',
+        isFileMediaItem: img => img?.kind === 'file',
+        isTextMediaItem: img => img?.kind === 'text',
+        pendingBaseBoxSize: () => ({ w: 440, h: 440 }),
+    });
+    const scaleChunk = extractBlock('function nodeScale(', 'function createImageNodeAt(');
+    const singleChunk = extractBlock('function mediaLayoutSize(', 'function groupImageGridLayout(');
+    const layoutChunk = extractBlock('function imageLayout(', 'function smartLoopCount(');
+    const pendingChunk = extractBlock('function pendingBoxSize(', 'function mentionTokenHtml(');
+    vm.runInContext(scaleChunk + '\n' + singleChunk + '\n' + layoutChunk + '\n' + pendingChunk, ctx);
+
+    assert.equal(vm.runInContext('MEDIA_GROUP_DEFAULT_SCALE', ctx), 2);
+    assert.equal(vm.runInContext('MEDIA_GROUP_THUMB_BASE', ctx), 220);
+
+    const twoImgs = [
+        { url: '/a.png', natural_w: 2048, natural_h: 2048 },
+        { url: '/b.png', natural_w: 2048, natural_h: 2048 },
+    ];
+    const singleLayout = ctx.imageLayout([twoImgs[0]], 2, { type: 'smart-image', images: [twoImgs[0]], scale: 2 });
+    assert.equal(singleLayout.width, 440);
+    assert.equal(singleLayout.height, 440);
+
+    // Unset scale and legacy default scales (0.8, 1, 1.6) without userScaled normalize to scale=2 -> 440px/item
+    for (const legacyScale of [undefined, 0.8, 1, 1.6]) {
+        const node = { type: 'smart-image', images: twoImgs, w: 600, h: 348 };
+        if (legacyScale !== undefined) node.scale = legacyScale;
+        const resolvedScale = ctx.mediaNodeDefaultScale(node);
+        assert.equal(resolvedScale, 2, `legacy scale ${legacyScale} should normalize to 2`);
+        assert.equal(ctx.nodeScale(node), 2, `nodeScale for legacy scale ${legacyScale} should normalize to 2`);
+        const multi = ctx.imageLayout(twoImgs, resolvedScale, node);
+        assert.equal(multi.thumb, 440, `thumb size for legacy scale ${legacyScale} must match single-image 440px`);
+        assert.equal(multi.cols, 2);
+        assert.equal(multi.rows, 1);
+        assert.equal(multi.width, 928);
+        assert.equal(multi.height, 472);
+    }
+
+    // Explicitly user-resized multi-image node keeps its custom scale
+    const customNode = { type: 'smart-image', images: twoImgs, scale: 1, userScaled: true };
+    assert.equal(ctx.mediaNodeDefaultScale(customNode), 1);
+    assert.equal(ctx.nodeScale(customNode), 1);
+    const customLayout = ctx.imageLayout(twoImgs, 1, customNode);
+    assert.equal(customLayout.thumb, 220);
+
+    // Pending 2-image placeholder matches finished 2-image box dimensions (no jump on completion)
+    assert.deepEqual({ ...ctx.pendingBoxSize(2, {}) }, { w: 928, h: 472 });
+});

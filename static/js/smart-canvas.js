@@ -1772,7 +1772,9 @@ function safeScale(value){
 }
 function nodeScale(node){
     const v = Number(node?.scale);
-    if((node?.images || []).length > 1 && v === MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE) return MEDIA_GROUP_DEFAULT_SCALE;
+    if((node?.images || []).length > 1 && node?.userScaled !== true && (!Number.isFinite(v) || v <= 0 || MEDIA_GROUP_LEGACY_DEFAULT_SCALES.has(v))){
+        return MEDIA_GROUP_DEFAULT_SCALE;
+    }
     return Number.isFinite(v) && v > 0 ? v : 1;
 }
 const MEDIA_NODE_DEFAULT_SCALE = 2;
@@ -1782,10 +1784,11 @@ const SINGLE_MEDIA_BASE_MAX_HEIGHT = 440;
 const SINGLE_MEDIA_TALL_MAX_HEIGHT = 960;
 const SINGLE_MEDIA_MIN_HEIGHT = 96;
 const MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE = 1.6;
-const MEDIA_GROUP_DEFAULT_SCALE = 0.8;
+const MEDIA_GROUP_DEFAULT_SCALE = 2;
+const MEDIA_GROUP_LEGACY_DEFAULT_SCALES = new Set([0.8, 1, MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE]);
 const ZOOM_PREVIEW_NODE_DEFAULT_SCALE = 1;
 const ZOOM_PREVIEW_NODE_MAX_SCALE = 1.15;
-const MEDIA_GROUP_THUMB_BASE = 224;
+const MEDIA_GROUP_THUMB_BASE = 220;
 const MEDIA_GROUP_MAX_VISIBLE_ROWS = 3;
 // 智能分组卡片内的图片网格：超过这么多排就出现纵向滚动（区别于多图节点的 3 排）。
 const SMART_GROUP_MAX_VISIBLE_ROWS = 4;
@@ -1800,8 +1803,13 @@ const SMART_GROUP_MIN_HEIGHT = 130;
 // 组内成员（提示词/循环）的最大缩放。已移除“放大不超过原始”的限制：向外拉分组时成员随之放大。
 const SMART_GROUP_MAX_MEMBER_ZOOM = 4;
 function mediaNodeDefaultScale(node){
-    if((node?.images || []).length > 1 && !Number.isFinite(Number(node?.scale))) return MEDIA_GROUP_DEFAULT_SCALE;
-    return Number.isFinite(Number(node?.scale)) && Number(node.scale) > 0 ? Number(node.scale) : MEDIA_NODE_DEFAULT_SCALE;
+    const v = Number(node?.scale);
+    if((node?.images || []).length > 1){
+        if(!Number.isFinite(v) || v <= 0) return MEDIA_GROUP_DEFAULT_SCALE;
+        if(node?.userScaled !== true && MEDIA_GROUP_LEGACY_DEFAULT_SCALES.has(v)) return MEDIA_GROUP_DEFAULT_SCALE;
+        return v;
+    }
+    return Number.isFinite(v) && v > 0 ? v : MEDIA_NODE_DEFAULT_SCALE;
 }
 function createImageNodeAt(point, images=[], options={}){
     const layout = imageLayout(images || [], mediaNodeDefaultScale({type:'smart-image', images:images || []}), {type:'smart-image', images:images || []});
@@ -14270,7 +14278,8 @@ function bindSingleNodeEvents(el){
                     startX: e.clientX,
                     startY: e.clientY,
                     startW: rect.width,
-                    startH: rect.height
+                    startH: rect.height,
+                    startScale: mediaNodeDefaultScale(node)
                 };
                 if(isSmartGroupNode(node) && !smartGroupImageRefs(node).some(ref => ref.item?.url)){
                     state.startZoom = Number(node._memberZoom || 1) || 1;
@@ -18413,7 +18422,7 @@ function appendImagesToSmartNode(uploaded, targetId='', opts={}){
     node.images = [...(node.images || []), ...images.map(file => ({...file, kind:file.kind || mediaKindForItem(file)}))];
     if(node.images.length > 1){
         node.title = uploadTitleForItems(node.images, 'Group');
-        if(previousCount <= 1 && (!Number.isFinite(Number(node.scale)) || Number(node.scale) === MEDIA_NODE_DEFAULT_SCALE || Number(node.scale) === MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE)){
+        if(previousCount <= 1 && node.userScaled !== true && (!Number.isFinite(Number(node.scale)) || Number(node.scale) === MEDIA_NODE_DEFAULT_SCALE || MEDIA_GROUP_LEGACY_DEFAULT_SCALES.has(Number(node.scale)))){
             node.scale = MEDIA_GROUP_DEFAULT_SCALE;
         }
         delete node.w;
@@ -18552,24 +18561,18 @@ function pendingBaseBoxSize(options={}){
 }
 function pendingBoxSize(count, options={}){
     const base = pendingBaseBoxSize(options);
-    const aspect = base.w / Math.max(1, base.h);
     const c = Math.max(1, Number(count) || 1);
     if(c <= 1){
         return {w:Math.round(base.w), h:Math.round(base.h)};
     }
     const cols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(c))));
     const rows = Math.ceil(c / cols);
-    const cellMax = Math.max(96, Math.min(220, Math.max(base.w, base.h) * 0.42));
-    let cellW, cellH;
-    if(base.w >= base.h){
-        cellW = cellMax;
-        cellH = Math.max(40 * MEDIA_NODE_DEFAULT_SCALE, Math.round(cellMax / aspect));
-    } else {
-        cellH = cellMax;
-        cellW = Math.max(40 * MEDIA_NODE_DEFAULT_SCALE, Math.round(cellMax * aspect));
-    }
-    const w = cols * (cellW + 8) + 16;
-    const h = rows * (cellH + 8) + 16;
+    const visibleRows = Math.min(MEDIA_GROUP_MAX_VISIBLE_ROWS, rows);
+    const thumb = Math.round(MEDIA_GROUP_THUMB_BASE * MEDIA_GROUP_DEFAULT_SCALE);
+    const cell = thumb + 8;
+    const PAD = 32;
+    const w = Math.max(320, Math.round(226 * MEDIA_GROUP_DEFAULT_SCALE), cols * cell + PAD);
+    const h = visibleRows * cell - 8 + PAD;
     return {w, h};
 }
 function mentionTokenHtml(img){
@@ -22501,7 +22504,7 @@ function finalizeSmartPendingTask(node, taskId, images, kind='image'){
         if(!node.title || GENERIC_SMART_NODE_TITLES.has(String(node.title).trim())){
             node.title = node.images.length > 1 ? (kind === 'video' ? 'Videos' : kind === 'audio' ? 'Audios' : kind === 'text' ? 'Texts' : 'Group') : (kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : kind === 'text' ? 'Text' : 'Image');
         }
-        if(node.images.length > 1 && (!Number.isFinite(Number(node.scale)) || Number(node.scale) === MEDIA_NODE_DEFAULT_SCALE || Number(node.scale) === MEDIA_GROUP_PREVIOUS_DEFAULT_SCALE)) node.scale = MEDIA_GROUP_DEFAULT_SCALE;
+        if(node.images.length > 1 && node.userScaled !== true && (!Number.isFinite(Number(node.scale)) || Number(node.scale) === MEDIA_NODE_DEFAULT_SCALE || MEDIA_GROUP_LEGACY_DEFAULT_SCALES.has(Number(node.scale)))) node.scale = MEDIA_GROUP_DEFAULT_SCALE;
         else node.scale = mediaNodeDefaultScale(node);
         delete node.w;
         delete node.h;
@@ -23697,7 +23700,7 @@ window.onmousemove = e => {
                 member.y = gy + (snap.sy - gy) * memberRatio;
                 member.w = Math.max(40, Math.round(snap.sw * memberRatio));
                 member.h = Math.max(40, Math.round(snap.sh * memberRatio));
-                if(snap.isImage) member.scale = 1;
+                if(snap.isImage && (member.images || []).length <= 1) member.scale = 1;
                 maxRight = Math.max(maxRight, member.x + member.w);
                 maxBottom = Math.max(maxBottom, member.y + member.h);
                 const memberEl = world.querySelector(`.image-node[data-id="${CSS.escape(member.id)}"]`);
@@ -23717,6 +23720,17 @@ window.onmousemove = e => {
                 node.h = Math.max(minH, Math.round(maxBottom - gy + SMART_GROUP_PAD));
             }
             node.scale = 1;
+            updateNodeElementDuringResize(node);
+            return;
+        }
+        if(isSmartImageNode(node) && (node.images || []).length > 1){
+            const targetW = Math.max(180, Math.round(resizeState.startW + dx));
+            const startScale = Number(resizeState.startScale) || mediaNodeDefaultScale(node);
+            const nextScale = Math.max(0.35, Math.min(4, Math.round((startScale * (targetW / Math.max(1, resizeState.startW))) * 1000) / 1000));
+            node.scale = nextScale;
+            node.userScaled = true;
+            delete node.w;
+            delete node.h;
             updateNodeElementDuringResize(node);
             return;
         }
