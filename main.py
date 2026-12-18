@@ -18285,8 +18285,9 @@ def list_runninghub_workflows():
                 merged.pop(workflow_id, None)
                 continue
             provider_cfg = runninghub_provider_workflow_config(workflow_id)
-            if provider_cfg:
-                merged[workflow_id] = runninghub_select_workflow_config(merged.get(workflow_id), provider_cfg, workflow_id)
+            selected_cfg = runninghub_select_workflow_config(merged.get(workflow_id), provider_cfg, workflow_id)
+            if isinstance(selected_cfg, dict):
+                merged[workflow_id] = selected_cfg
     items = []
     for workflow_id, cfg in merged.items():
         if not isinstance(cfg, dict):

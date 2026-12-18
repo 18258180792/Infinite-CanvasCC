@@ -13,6 +13,7 @@ const smartLeftDock = document.getElementById('smartLeftDock');
 const smartLeftDockAddBtn = document.getElementById('smartLeftDockAddBtn');
 const smartLeftDockMenu = document.getElementById('smartLeftDockMenu');
 const smartLeftDockClipboard = document.getElementById('smartLeftDockClipboard');
+const smartDragModeToggleBtn = document.getElementById('smartDragModeToggleBtn');
 const promptInput = document.getElementById('promptInput');
 const mentionPicker = document.getElementById('mentionPicker');
 const mentionPreview = document.getElementById('mentionPreview');
@@ -116,6 +117,25 @@ let panState = null;
 let didPan = false;
 // 画布平移修饰键：按住空格后拖动鼠标左键，可从节点或画布空白处平移。
 let isSpaceKeyDown = false;
+const SMART_DRAG_MODE_KEY = 'smart_canvas_drag_mode';
+let canvasDragMode = (() => {
+    try {
+        const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(SMART_DRAG_MODE_KEY) : '';
+        return saved === 'pan' ? 'pan' : 'select';
+    } catch {
+        return 'select';
+    }
+})();
+const SMART_SINGLE_KEY_SHORTCUTS_KEY = 'smart_canvas_single_key_shortcuts';
+let singleKeyShortcutsEnabled = (() => {
+    try {
+        const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(SMART_SINGLE_KEY_SHORTCUTS_KEY) : '';
+        return saved === '0' ? false : true;
+    } catch {
+        return true;
+    }
+})();
+let lastTrackpadPanAt = 0;
 let portDragState = null;
 let connectionEraseState = null;
 let saveTimer = null;
@@ -202,12 +222,12 @@ let lastImagePasteAt = 0;
 let lastNodePasteAt = 0;
 let suppressNodeClickUntil = 0;
 let textSelectionGuard = null;
-const UNDO_LIMIT = 40;
+const UNDO_LIMIT = 50;
 const undoStack = [];
 let undoSuppressed = false;
 let pendingUndoSnapshot = null;
 const smartDiffUndo = (typeof SmartCanvasEngine !== 'undefined' && SmartCanvasEngine.DiffUndoManager)
-    ? new SmartCanvasEngine.DiffUndoManager(50)
+    ? new SmartCanvasEngine.DiffUndoManager(UNDO_LIMIT)
     : null;
 let queuedUndoBefore = null;
 let queuedUndoMicrotask = false;
@@ -1703,8 +1723,18 @@ function selectedNodeIds(){
     return selectedIds.length ? selectedIds.slice() : (selectedId ? [selectedId] : []);
 }
 function isEditableTarget(target){
-    const el = target || document.activeElement;
-    return !!el?.closest?.('input, textarea, select, option, [contenteditable="true"], .prompt-node-control, .prompt-input');
+    const el = target || (typeof document !== 'undefined' ? document.activeElement : null);
+    if(!el) return false;
+    if(el.isContentEditable) return true;
+    return !!el?.closest?.('input, textarea, select, option, [contenteditable="true"], [contenteditable=""], .prompt-node-control, .prompt-input');
+}
+function isSingleKeyShortcutBlocked(target){
+    if(!singleKeyShortcutsEnabled) return true;
+    if(isEditableTarget(target)) return true;
+    const el = target || (typeof document !== 'undefined' ? document.activeElement : null);
+    if(el?.closest?.('#composer, #assetPanel, #saPanel, .shortcut-modal, .log-modal, .workflow-transfer-panel, .asset-dialog-backdrop, #smartDeleteConfirmModal, #smartErrorDetailModal, .smart-popover, .smart-toolbar-popover')) return true;
+    if(typeof document !== 'undefined' && document.querySelector?.('.shortcut-modal.open, .log-modal.open, .workflow-transfer-panel.open, .asset-dialog-backdrop:not([hidden]), #smartDeleteConfirmModal:not([hidden]), #smartErrorDetailModal:not([hidden])')) return true;
+    return false;
 }
 const SMART_MIN_VIEWPORT_SCALE = 0.05;
 const SMART_MAX_VIEWPORT_SCALE = 4;
@@ -2876,14 +2906,13 @@ function scheduleViewportVirtualization(){
 }
 function applyViewport(){
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
-    // world 被 transform:scale 缩放后，其内部带 backdrop-filter 的卡片（参数设置/合成卡等）
-    // 会被部分浏览器（Chrome/Edge 等 Blink 内核）当作独立合成层先按 1x 栅格化、再整体缩放，
-    // 缩小时位图被降采样 → 组件发虚。缩放态下关闭这些 backdrop-filter（底色本身已接近不透明，
-    // 观感几乎无差），让卡片随矢量重新栅格化，保持清晰。
+    // world 被 transform:scale 缩放后，其内部带 backdrop-filter 的卡片
+    // 会被部分浏览器当作独立合成层先按 1x 栅格化、再整体缩放。
     world.classList.toggle('canvas-scaled', Math.abs(viewport.scale - 1) > 0.001);
     world.classList.toggle('world-lod-far', Number(viewport?.scale || 1) < 0.28);
     shell.style.backgroundSize = '24px 24px';
     shell.style.backgroundPosition = '0 0';
+    repositionOpenComposer();
     updateSmartMinimapViewport();
     scheduleSmartImageResolutionSync(world, 120);
     scheduleViewportVirtualization();
@@ -3004,31 +3033,52 @@ function centerViewportOnWorldPoint(point){
     applyViewport();
     scheduleViewportOnlySave();
 }
-function fitAllNodesViewport(){
-    if(!nodes.length){
+function smartLeftDockSafeLeftInset(shellRect=null){
+    try {
+        const dock = document.getElementById('smartLeftDock');
+        const rect = dock?.getBoundingClientRect?.();
+        if(rect && rect.width > 0){
+            const sLeft = Number(shellRect?.left || 0);
+            return Math.max(90, Math.round(rect.right - sLeft + 24));
+        }
+    } catch {}
+    return 96;
+}
+function fitAllNodesViewport(options={}){
+    const targetNodes = nodes.filter(n => n && n.id !== SMART_LOG_PREVIEW_NODE_ID);
+    const sw = shell?.clientWidth || window.innerWidth || 1280;
+    const sh = shell?.clientHeight || window.innerHeight || 800;
+    const shellRect = shell?.getBoundingClientRect?.() || null;
+    const leftInset = smartLeftDockSafeLeftInset(shellRect);
+    const topInset = 82;
+    const rightInset = 36;
+    const bottomInset = 42;
+    const availW = Math.max(240, sw - leftInset - rightInset);
+    const availH = Math.max(220, sh - topInset - bottomInset);
+    if(!targetNodes.length){
         viewport.scale = 0.45;
-        viewport.x = shell.clientWidth / 2;
-        viewport.y = shell.clientHeight / 2;
+        viewport.x = Math.round(leftInset + availW / 2);
+        viewport.y = Math.round(topInset + availH / 2);
         applyViewport();
-        scheduleViewportOnlySave();
+        if(options.save !== false) scheduleViewportOnlySave();
         return;
     }
-    const rects = nodes.map(nodeRect);
+    const rects = targetNodes.map(nodeRect);
     const minX = Math.min(...rects.map(r => r.x));
     const minY = Math.min(...rects.map(r => r.y));
     const maxX = Math.max(...rects.map(r => r.x + r.width));
     const maxY = Math.max(...rects.map(r => r.y + r.height));
-    const pad = 160;
-    const width = Math.max(1, maxX - minX + pad * 2);
-    const height = Math.max(1, maxY - minY + pad * 2);
-    const nextScale = Math.max(0.06, Math.min(0.82, (shell.clientWidth - 80) / width, (shell.clientHeight - 80) / height));
+    const boxW = Math.max(1, maxX - minX);
+    const boxH = Math.max(1, maxY - minY);
+    const pad = Math.min(96, Math.max(28, Math.round(Math.min(boxW, boxH) * 0.04)));
+    const nextScale = Math.max(0.06, Math.min(0.85, availW / (boxW + pad * 2), availH / (boxH + pad * 2)));
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
-    viewport.scale = nextScale;
-    viewport.x = shell.clientWidth / 2 - cx * viewport.scale;
-    viewport.y = shell.clientHeight / 2 - cy * viewport.scale;
+    viewport.scale = safeScale(nextScale);
+    viewport.x = Math.round(leftInset + availW / 2 - cx * viewport.scale);
+    viewport.y = Math.round(topInset + availH / 2 - cy * viewport.scale);
     applyViewport();
-    scheduleViewportOnlySave();
+    if(options.save !== false) scheduleViewportOnlySave();
 }
 function enterZoomPreview(){
     if(zoomPreviewState) return;
@@ -5054,9 +5104,13 @@ function rhFieldIndexes(fields){
     });
     return map;
 }
+function isValidRunningHubWorkflowId(workflowId){
+    const s = String(workflowId || '').trim();
+    return Boolean(s && /^[A-Za-z0-9_-]+$/.test(s));
+}
 async function ensureRunningHubWorkflow(workflowId, options={}){
     workflowId = String(workflowId || '').trim();
-    if(!workflowId) return null;
+    if(!isValidRunningHubWorkflowId(workflowId)) return null;
     if(runningHubWorkflowCache[workflowId]) return runningHubWorkflowCache[workflowId];
     const res = await fetch(`/api/runninghub/workflows/${encodeURIComponent(workflowId)}`);
     if(!res.ok){
@@ -5792,10 +5846,25 @@ async function loadConfig(){
         comfyWorkflows = Array.isArray(wf.workflows) ? wf.workflows : [];
         runningHubWorkflowCache = {};
         const rhProvider = apiProviders.find(p => p.id === 'runninghub');
-        const rhWorkflowIds = (rhProvider?.rh_workflows || []).map(item => String(item.workflowId || item.id || '').trim()).filter(Boolean);
-        await Promise.all(rhWorkflowIds.map(async workflowId => {
-            try { await ensureRunningHubWorkflow(workflowId); } catch(_) {}
-        }));
+        const rhWorkflowIds = (rhProvider?.rh_workflows || [])
+            .map(item => String(item.workflowId || item.id || '').trim())
+            .filter(isValidRunningHubWorkflowId);
+        let availableRhIds = null;
+        if(rhWorkflowIds.length){
+            const rhList = await fetch('/api/runninghub/workflows').then(r => r.ok ? r.json() : null).catch(() => null);
+            if(Array.isArray(rhList?.workflows)){
+                availableRhIds = new Set(
+                    rhList.workflows
+                        .map(w => String(w?.workflowId || '').trim())
+                        .filter(isValidRunningHubWorkflowId)
+                );
+            }
+        }
+        await Promise.all(rhWorkflowIds
+            .filter(id => !availableRhIds || availableRhIds.has(id))
+            .map(async workflowId => {
+                try { await ensureRunningHubWorkflow(workflowId); } catch(_) {}
+            }));
         lastConfigRefreshAt = Date.now();
         sanitizeSmartApiSelection(settings);
         updateProviderModels();
@@ -6886,6 +6955,9 @@ function mergeSmartNode(local, remote){
     }
     // 否则以对方（最新保存方）的布局/标题/设置为基底，但图片取并集——双方生成结果都不丢
     const merged = {...remote, images};
+    if(!merged.taskError && local?.taskError && !smartNodeHasDisplayResult(merged) && !smartNodeInFlight(merged)){
+        merged.taskError = local.taskError;
+    }
     return smartNodeHasDisplayResult(merged) && (merged.pending || merged.queued) && !smartPendingTasks(merged).length && !merged.jimengPending
         ? completeSmartNodeWithImages(merged, images)
         : merged;
@@ -7600,7 +7672,16 @@ async function loadCanvas(){
         const rawSavedViewport = canvas.viewport ? {...canvas.viewport} : null;
         viewport = {...viewport, ...(rawSavedViewport || {})};
         viewport.scale = safeScale(viewport.scale);
-        const healedViewport = ensureReadableCanvasViewport(rawSavedViewport);
+        const hasVisibleNodes = nodes.some(n => n && n.id !== SMART_LOG_PREVIEW_NODE_ID);
+        if(hasVisibleNodes){
+            fitAllNodesViewport({save:false});
+            requestAnimationFrame(() => {
+                if(shell?.clientWidth > 0 && nodes.some(n => n && n.id !== SMART_LOG_PREVIEW_NODE_ID)){
+                    fitAllNodesViewport({save:false});
+                }
+            });
+        }
+        const healedViewport = false;
         if(canvas.settings) settings = {...settings, ...canvas.settings};
         normalizeSmartVideoModeSettings(settings, true);
         nodes.forEach(node => {
@@ -9870,7 +9951,7 @@ const SMART_SHORTCUT_COLUMNS = [
         items:[
             { desc:'合并分组', combos:[['mod', 'G']] },
             { desc:'释放分组', combos:[['mod', 'shift', 'G']] },
-            { desc:'跨项目复制 / 剪切 / 粘贴', combos:[['mod', 'C'], ['X'], ['V']] },
+            { desc:'跨项目复制 / 剪切 / 粘贴', combos:[['mod', 'C'], ['mod', 'X'], ['mod', 'V']] },
             { desc:'原地快速复制', combos:[['mod', 'D']] },
             { desc:'拖动复制节点', combos:[['alt', 'mouse-left']] },
             { desc:'复制并保留连线', combos:[['alt', 'shift', 'mouse-left']] },
@@ -9883,7 +9964,7 @@ const SMART_SHORTCUT_COLUMNS = [
         title:'缩放与视图',
         icon:'zoom-in',
         items:[
-            { desc:'滚轮缩放', combos:[['mouse-wheel']] },
+            { desc:'滚轮 / 双指捏合缩放', combos:[['mouse-wheel']] },
             { desc:'放大画布', combos:[['mod', '+']] },
             { desc:'缩小画布', combos:[['mod', '-']] },
             { desc:'重置为 100%', combos:[['mod', '0']] },
@@ -9897,11 +9978,10 @@ const SMART_SHORTCUT_COLUMNS = [
         title:'画布移动与选择',
         icon:'hand',
         items:[
-            { desc:'空格平移画布', combos:[['space', 'mouse-left']] },
-            { desc:'空白处拖动画布', combos:[['mouse-left', '空白']] },
-            { desc:'中键拖动画布', combos:[['mouse-middle']] },
-            { desc:'框选多个节点', combos:[['mod', 'mouse-left']] },
-            { desc:'加选 / 取消选中', combos:[['shift', 'mouse-left']] },
+            { desc:'空格 / 中键 / 双指平移画布', combos:[['space', 'mouse-left'], ['mouse-middle']] },
+            { desc:'空白处拖动框选（可选平移）', combos:[['mouse-left', '空白']] },
+            { desc:'加选 / 取消选中节点', combos:[['shift', 'mouse-left']] },
+            { desc:'拖动节点时自动连线/入组', combos:[['mod', 'mouse-left']] },
             { desc:'快捷创建菜单', combos:[['mouse-dbl']] },
             { desc:'右键快捷菜单', combos:[['mouse-right']] }
         ]
@@ -9947,10 +10027,10 @@ const SMART_SHORTCUT_ADVANCED_COLUMNS = [
             { desc:'微调位置（10px）', combos:[['↑↓←→']] },
             { desc:'大步微调（40px）', combos:[['shift', '↑↓←→']] },
             { desc:'单手框选节点', combos:[['R', 'mouse-left']] },
-            { desc:'拖动自动连线/入组', combos:[['mod', 'mouse-left']] },
-            { desc:'划断 / 双击断线', combos:[['shift', 'mouse-left'], ['mouse-dbl']] },
-            { desc:'左 / 水平居中 / 右对齐', combos:[['alt', 'A'], ['H'], ['D']] },
-            { desc:'顶 / 垂直居中 / 底对齐', combos:[['alt', 'W'], ['V'], ['S']] },
+            { desc:'空白处按住拖动框选（兼容）', combos:[['mod', 'mouse-left']] },
+            { desc:'空白处拖过连线划断 / 双击断线', combos:[['shift', 'mouse-left'], ['mouse-dbl']] },
+            { desc:'左 / 水平居中 / 右对齐', combos:[['alt', 'A'], ['alt', 'H'], ['alt', 'D']] },
+            { desc:'顶 / 垂直居中 / 底对齐', combos:[['alt', 'W'], ['alt', 'V'], ['alt', 'S']] },
             { desc:'网格整齐排列', combos:[['shift', 'G']] }
         ]
     },
@@ -10038,6 +10118,14 @@ function syncShortcutExpandAllButton(){
     if(!btn) return;
     btn.textContent = shortcutAdvancedCollapsed ? '展开更多' : '收起更多';
 }
+function syncShortcutSingleKeyToggleButton(){
+    const btn = document.getElementById('shortcutSingleKeyToggle');
+    if(!btn) return;
+    const enabled = typeof singleKeyShortcutsEnabled !== 'undefined' ? singleKeyShortcutsEnabled : true;
+    btn.textContent = enabled ? '单字母快捷键：开' : '单字母快捷键：关';
+    btn.classList.toggle('active', enabled);
+    btn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+}
 function renderSmartCanvasShortcuts(){
     const os = shortcutOsMode === 'mac' ? 'mac' : 'win';
     const winBtn = document.getElementById('shortcutOsWin');
@@ -10050,6 +10138,7 @@ function renderSmartCanvasShortcuts(){
         macBtn.classList.toggle('active', os === 'mac');
         macBtn.setAttribute('aria-selected', os === 'mac' ? 'true' : 'false');
     }
+    syncShortcutSingleKeyToggleButton();
     const legendEl = document.getElementById('smartShortcutLegend');
     if(legendEl) legendEl.textContent = shortcutLegendText(os);
     const bodyEl = document.getElementById('smartShortcutBody');
@@ -10102,6 +10191,15 @@ function bindSmartShortcutPanelEvents(){
         if(osBtn){
             e.preventDefault();
             setShortcutOsMode(osBtn.dataset.shortcutOs);
+            return;
+        }
+        if(e.target.closest?.('#shortcutSingleKeyToggle')){
+            e.preventDefault();
+            if(typeof singleKeyShortcutsEnabled !== 'undefined'){
+                singleKeyShortcutsEnabled = !singleKeyShortcutsEnabled;
+                try { localStorage.setItem('smart_canvas_single_key_shortcuts', singleKeyShortcutsEnabled ? '1' : '0'); } catch {}
+            }
+            syncShortcutSingleKeyToggleButton();
             return;
         }
         if(e.target.closest?.('#shortcutExpandAllBtn') || e.target.closest?.('[data-shortcut-advanced-toggle]')){
@@ -11213,6 +11311,9 @@ function nodeBodyHtml(node, layout){
     if(recoverTask && imgs.length === 0){
         return imageTaskRecoverBodyHtml(node, recoverTask, layout);
     }
+    if(node.taskError && imgs.length === 0 && !node.pending && !pendingList.length && typeof smartFailedNodeBodyHtml === 'function'){
+        return smartFailedNodeBodyHtml(node, layout);
+    }
     if(node.queued && imgs.length === 0 && !node.pending && !pendingList.length){
         return `<div class="loading-cell single queued" style="width:${layout.width}px;height:${layout.height}px"></div>`;
     }
@@ -11228,10 +11329,130 @@ function nodeBodyHtml(node, layout){
         const maxHeight = visibleRows * Number(layout.thumb || 96) + Math.max(0, visibleRows - 1) * 8;
         return `<div class="thumb-grid" data-thumb-scroll="1" style="--thumb-cols:${layout.cols}; --thumb-size:${layout.thumb}px; --thumb-max-height:${maxHeight}px">${imgs.map((img, i) => `<div class="thumb-item has-outside-image-name ${selectedImage.nodeId === node.id && selectedImage.index === i ? 'image-selected' : ''}" data-image-index="${i}" data-media-signature="${escapeAttr(`${mediaKindForItem(img)}:${img?.url || ''}`)}">${thumbMediaHtml(img)}${imageNameBadgeHtml(img, {outside:true})}${imageResolutionBadgeHtml(img)}${smartMediaCornerActionsHtml(node, i, true)}<button class="mini-x image-delete" type="button" data-image-index="${i}" title="${escapeHtml(tr('smart.deleteImage'))}"><i data-lucide="trash-2"></i></button></div>`).join('')}</div>${smartPendingStatusStripHtml(node)}`;
     }
-    if(imgs[0]) return `<div class="image-wrap ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${smartMediaCornerActionsHtml(node, 0, false)}</div>${smartPendingStatusStripHtml(node)}`;
+    if(imgs[0]) return `<div class="image-wrap ${selectedImage.nodeId === node.id && selectedImage.index === 0 ? 'image-selected' : ''}" data-image-index="0" data-media-signature="${escapeAttr(`${mediaKindForItem(imgs[0])}:${imgs[0]?.url || ''}`)}" style="--node-img-w:${layout.width}px;--node-img-h:${layout.height}px">${singleMediaHtml(imgs[0], layout.width, layout.height)}${smartMediaCornerActionsHtml(node, 0, false)}</div>${smartPendingStatusStripHtml(node)}${node.taskError && typeof smartFailedStripHtml === 'function' ? smartFailedStripHtml(node) : ''}`;
     return `<div class="node-drop is-generate-placeholder">
         <span class="upload-node-main"><i data-lucide="image"></i></span>
     </div>`;
+}
+function formatTaskErrorSummary(raw){
+    const text = String(raw || '').trim();
+    if(!text) return '生成任务失败';
+    try {
+        const parsed = JSON.parse(text);
+        const extracted = parsed?.detail || parsed?.error?.message || parsed?.error || parsed?.message || parsed?.msg;
+        if(typeof extracted === 'string' && extracted.trim()) return extracted.trim().slice(0, 120);
+    } catch {}
+    const singleLine = text.replace(/\s+/g, ' ').trim();
+    return singleLine.length > 110 ? `${singleLine.slice(0, 110)}…` : singleLine;
+}
+function markSmartNodeFailed(node, error, meta={}){
+    if(!node) return null;
+    const rawMsg = String(error?.message || error || tr('smart.errRunFailed')).trim() || '生成任务失败';
+    const summary = formatTaskErrorSummary(rawMsg);
+    node.running = false;
+    node.pending = 0;
+    node.queued = false;
+    delete node.pendingTasks;
+    delete node.jimengPending;
+    delete node.runFinishedAt;
+    node.taskError = {
+        message: rawMsg,
+        summary,
+        failedAt: nowMs(),
+        action: meta.action || 'generate',
+        sourceNodeId: meta.sourceNodeId || '',
+        sourceIndex: Number.isFinite(Number(meta.sourceIndex)) ? Number(meta.sourceIndex) : 0,
+        resolution: meta.resolution || ''
+    };
+    return node.taskError;
+}
+function smartFailedNodeBodyHtml(node, layout){
+    const err = node?.taskError;
+    if(!err) return '';
+    const summary = escapeHtml(err.summary || formatTaskErrorSummary(err.message));
+    const w = Math.max(220, Number(layout?.width) || 260);
+    const h = Math.max(168, Number(layout?.height) || 180);
+    return `<div class="smart-failed-cell" style="width:${w}px;height:${h}px">
+        <div class="smart-failed-icon"><i data-lucide="alert-circle"></i></div>
+        <div class="smart-failed-title">生成失败</div>
+        <div class="smart-failed-summary" title="${escapeAttr(err.message || summary)}">${summary}</div>
+        <div class="smart-failed-actions">
+            <button type="button" class="smart-failed-btn primary" data-retry-failed-node="${escapeAttr(node.id)}"><i data-lucide="rotate-cw"></i><span>重试</span></button>
+            <button type="button" class="smart-failed-btn" data-show-error-detail="${escapeAttr(node.id)}"><i data-lucide="file-text"></i><span>查看详情</span></button>
+        </div>
+    </div>`;
+}
+function smartFailedStripHtml(node){
+    const err = node?.taskError;
+    if(!err) return '';
+    const summary = escapeHtml(err.summary || formatTaskErrorSummary(err.message));
+    return `<div class="smart-failed-strip">
+        <span class="smart-failed-strip-text" title="${escapeAttr(err.message || summary)}">失败：${summary}</span>
+        <div class="smart-failed-strip-actions">
+            <button type="button" class="smart-failed-btn primary" data-retry-failed-node="${escapeAttr(node.id)}">重试</button>
+            <button type="button" class="smart-failed-btn" data-show-error-detail="${escapeAttr(node.id)}">详情</button>
+            <button type="button" class="smart-failed-btn" data-dismiss-node-error="${escapeAttr(node.id)}" title="清除失败标记">×</button>
+        </div>
+    </div>`;
+}
+function openSmartErrorDetailModal(nodeId){
+    const node = nodes.find(n => n.id === nodeId);
+    const err = node?.taskError;
+    if(!node || !err) return;
+    const modal = document.getElementById('smartErrorDetailModal');
+    const metaEl = document.getElementById('smartErrorDetailMeta');
+    const preEl = document.getElementById('smartErrorDetailPre');
+    const copyBtn = document.getElementById('smartErrorDetailCopy');
+    const retryBtn = document.getElementById('smartErrorDetailRetry');
+    const closeBtn = document.getElementById('smartErrorDetailClose');
+    if(!modal || !preEl){
+        alert(err.message || err.summary || '任务失败');
+        return;
+    }
+    const modelLabel = node.runSettings?.model || node.runSettings?.videoModel || '';
+    const timeStr = err.failedAt ? new Date(err.failedAt).toLocaleTimeString() : '';
+    if(metaEl){
+        metaEl.textContent = [smartSemanticNodeTitle(node), modelLabel, timeStr].filter(Boolean).join(' · ');
+    }
+    preEl.textContent = err.message || err.summary || '任务失败';
+    modal.hidden = false;
+    const close = () => { modal.hidden = true; };
+    if(closeBtn) closeBtn.onclick = close;
+    modal.onclick = e => { if(e.target === modal) close(); };
+    if(copyBtn){
+        copyBtn.onclick = () => {
+            copyTextToClipboard(err.message || '').then(ok => toast(ok ? '已复制完整报错' : '复制失败'));
+        };
+    }
+    if(retryBtn){
+        retryBtn.onclick = () => {
+            close();
+            retryFailedSmartNode(node.id);
+        };
+    }
+}
+async function retryFailedSmartNode(nodeId){
+    const node = nodes.find(n => n.id === nodeId);
+    if(!node) return;
+    const err = node.taskError || {};
+    if(err.action === 'upscale' && err.sourceNodeId){
+        const src = nodes.find(n => n.id === err.sourceNodeId);
+        delete node.taskError;
+        if(src){
+            render();
+            return runJimengUpscale(src, err.sourceIndex || 0);
+        }
+    }
+    delete node.taskError;
+    selectedId = node.id;
+    selectedIds = [];
+    selectedImage = {nodeId:'', index:-1};
+    lastComposerNodeId = '';
+    settings = smartSettingsForNode(node);
+    loadPromptDraft(node);
+    updateComposer();
+    render();
+    return runGeneration();
 }
 function jimengPendingBodyHtml(node, layout){
     const jp = node.jimengPending || {};
@@ -11761,7 +11982,7 @@ function runSmartCardToolbarAction(nodeId, action){
         document.activeElement.blur?.();
     }
     if(action === 'delete'){
-        deleteNodeFromButton(nodeId);
+        requestDeleteNodeFromButton(nodeId);
         return;
     }
     if(action === 'upload'){
@@ -12018,14 +12239,15 @@ async function runJimengUpscale(node, index){
         await saveCanvas();
         await resumeSmartPendingNode(live);
     } catch(error) {
-        toast((error.message || tr('smart.errRunFailed')).slice(0, 160));
         const live = liveSmartNode(target) || target;
-        live.running = false;
-        live.pending = 0;
-        delete live.pendingTasks;
-        if(!(live.images || []).length && !live.jimengPending){
-            nodes = nodes.filter(item => item.id !== live.id);
-            recordDeletedNodeIds([live.id]);
+        if(typeof markSmartNodeFailed === 'function'){
+            markSmartNodeFailed(live, error, {action:'upscale', sourceNodeId:node.id, sourceIndex:index, resolution});
+            toast(`放大失败：${live.taskError?.summary || '请查看节点详情'}`);
+        } else {
+            toast((error.message || tr('smart.errRunFailed')).slice(0, 160));
+            live.running = false;
+            live.pending = 0;
+            delete live.pendingTasks;
         }
         render();
         scheduleSave();
@@ -12258,7 +12480,8 @@ function render(){
         const isHistory = isHistoryGroupNode(node);
         const isGroup = isImageNode && imgs.length > 1;
         const isPending = ((node.pending || hasPendingTasks || isQueued || isJimengPending) && imgs.length === 0);
-        const clsName = `image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isMinimax ? 'minimax-smart-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${node.starred ? 'sa-node-starred' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''}`;
+        const isFailed = Boolean(node.taskError && !isPending);
+        const clsName = `image-node ${isEmpty ? 'empty-node' : ''} ${isGroup ? 'group-node' : ''} ${isHistory ? 'history-group-node' : ''} ${isPrompt ? 'prompt-smart-node' : ''} ${isLoop ? 'loop-smart-node' : ''} ${isMinimax ? 'minimax-smart-node' : ''} ${isSmartGroup ? 'smart-group-node' : ''} ${isCompactMember ? 'smart-group-member-node' : ''} ${node.starred ? 'sa-node-starred' : ''} ${isNodeSelected(node.id) ? 'selected' : ''} ${(dragState?.groupIds?.includes(node.id) || dragState?.id === node.id) ? 'dragging' : ''} ${node.running ? 'node-running' : ''} ${isPending ? 'node-pending' : ''} ${isFailed ? 'node-failed' : ''}`;
         const sig = smartNodeRenderSignature(node, layout, isCompactMember, isEmpty, isGroup, isHistory, isPending);
         const prevEl = existingNodeEls.get(node.id);
         const hasFocusedChild = Boolean(prevEl && document.activeElement && prevEl.contains(document.activeElement));
@@ -12280,8 +12503,9 @@ function render(){
             <div class="node-body">${body}</div>
             ${isCompactMember && (isPrompt || isLoop) ? '<div class="smart-group-member-grab" title="拖动移出分组"></div>' : ''}
             <div class="node-hint">${hint}</div>
-            <div class="node-port port-in" data-port="in" title="input"></div>
-            <div class="node-port port-out" data-port="out" title="output"></div>
+            ${!isCompactMember ? '<div class="node-resize-handle" title="拖拽调整节点大小"></div>' : ''}
+            <div class="node-port port-in" data-port="in" title="输入端口（拖线连接）"></div>
+            <div class="node-port port-out" data-port="out" title="输出端口（拖线连接）"></div>
         </div>`;
         dirtyEntries.push({node, html, sig, prevEl});
     });
@@ -12321,8 +12545,8 @@ function render(){
         renderFrozenPortCurve(portDropMenuState.fromId, portDropMenuState.fromPort, portDropMenuState.worldPoint);
     }
 
-    // Remove stray non-node elements except composer, swimlanes, snap guides, and svg
-    const keepStatic = new Set([composerEl, smartIterationLanesEl, smartSnapGuidesEl, nextSvg].filter(Boolean));
+    // Remove stray non-node elements except swimlanes, snap guides, and svg
+    const keepStatic = new Set([smartIterationLanesEl, smartSnapGuidesEl, nextSvg].filter(Boolean));
     reusedEntries.forEach(({el}) => keepStatic.add(el));
     dirtyEntries.forEach(({prevEl}) => { if(prevEl) keepStatic.add(prevEl); });
     [...world.childNodes].forEach(child => {
@@ -12332,8 +12556,6 @@ function render(){
     if(smartIterationLanesEl && smartIterationLanesEl.parentNode === world && world.firstElementChild !== smartIterationLanesEl){
         world.insertBefore(smartIterationLanesEl, world.firstChild);
     }
-
-    if(composerEl && !promptHadFocus && composerEl.parentNode !== world) world.appendChild(composerEl);
 
     const newEls = [];
     if(dirtyEntries.length){
@@ -12437,6 +12659,8 @@ function smartNodeRenderSignature(node, layout, isCompactMember, isEmpty, isGrou
         JSON.stringify(node.inputNodeIds || []),
         JSON.stringify(node.blockedInputRefs || []),
         pendingStr,
+        node.taskError?.failedAt || 0,
+        node.taskError?.summary || '',
         imgs,
         `${(node.images || []).length}|${node.outputKind || ''}|${node.runSettings?.resolution || ''}`,
         extra
@@ -12915,7 +13139,10 @@ function bindMinimaxNodeControls(el, node){
                     toast(`请先在 API 设置中添加「${SMART_MINIMAX_RUNNINGHUB_WORKFLOW_TITLE}」`);
                     return;
                 }
+                pushUndo();
                 node.minimaxRunningHubWorkflowId = runningHubEntryId(entry, 'workflow');
+            } else {
+                pushUndo();
             }
             node.minimaxEngine = nextEngine;
             render();
@@ -13026,20 +13253,29 @@ function bindMinimaxNodeControls(el, node){
     });
     el.querySelectorAll('[data-minimax-number]').forEach(input => {
         const key = input.dataset.minimaxNumber;
+        input.addEventListener('focus', () => {
+            if(!pendingUndoSnapshot) capturePendingUndo();
+        });
         input.oninput = input.onchange = e => {
             e.stopPropagation();
             focusMinimaxNode();
+            if(e.type === 'change' && !pendingUndoSnapshot) pushUndo();
             const value = Number(input.value);
             if(key === 'duration') node.duration = Math.max(0.5, Math.min(60, value || 8));
             if(key === 'megapixels') node.megapixels = Math.max(0.1, Math.min(2, value || 0.4));
+            if(e.type === 'change' && pendingUndoSnapshot) commitPendingUndo();
             renderDynamicParams();
             scheduleSave();
         };
+        input.addEventListener('blur', () => {
+            if(pendingUndoSnapshot) commitPendingUndo();
+        });
     });
     el.querySelectorAll('[data-minimax-select]').forEach(select => {
         select.onchange = e => {
             e.stopPropagation();
             focusMinimaxNode();
+            pushUndo();
             const seg = smartMinimaxSelectedSegment(node);
             if(seg) seg[select.dataset.minimaxSelect] = select.value;
             node[select.dataset.minimaxSelect] = select.value;
@@ -13049,11 +13285,15 @@ function bindMinimaxNodeControls(el, node){
     });
     el.querySelectorAll('[data-minimax-seg-number]').forEach(input => {
         const key = input.dataset.minimaxSegNumber;
+        input.addEventListener('focus', () => {
+            if(!pendingUndoSnapshot) capturePendingUndo();
+        });
         input.oninput = input.onchange = e => {
             e.stopPropagation();
             focusMinimaxNode();
             const seg = smartMinimaxSelectedSegment(node);
             if(!seg) return;
+            if(e.type === 'change' && !pendingUndoSnapshot) pushUndo();
             const value = Number(input.value);
             if(key === 'start') seg.start = Math.max(0, value || 0);
             if(key === 'duration'){
@@ -13067,14 +13307,21 @@ function bindMinimaxNodeControls(el, node){
                 node.megapixels = seg.megapixels;
             }
             node.duration = Math.max(Number(node.duration || 0), seg.start + seg.duration);
+            if(e.type === 'change' && pendingUndoSnapshot) commitPendingUndo();
             renderDynamicParams();
             scheduleSave();
             if(e.type === 'change') render();
         };
+        input.addEventListener('blur', () => {
+            if(pendingUndoSnapshot) commitPendingUndo();
+        });
     });
     const prompt = el.querySelector('[data-minimax-prompt]');
     if(prompt){
         bindScrollableText(prompt);
+        prompt.addEventListener('focus', () => {
+            if(!pendingUndoSnapshot) capturePendingUndo();
+        });
         prompt.oninput = e => {
             e.stopPropagation();
             focusMinimaxNode();
@@ -13082,6 +13329,9 @@ function bindMinimaxNodeControls(el, node){
             if(seg) seg.prompt = prompt.value;
             scheduleSave();
         };
+        prompt.addEventListener('blur', () => {
+            if(pendingUndoSnapshot) commitPendingUndo();
+        });
     }
     el.querySelectorAll('[data-minimax-run]').forEach(btn => {
         btn.onclick = e => {
@@ -13330,6 +13580,7 @@ function bindMinimaxNodeControls(el, node){
             e.preventDefault();
             e.stopPropagation();
             focusMinimaxNode();
+            pushUndo();
             node.minimaxMuted = !Boolean(node.minimaxMuted);
             const media = el.querySelector('[data-minimax-player]');
             if(media) media.muted = node.minimaxMuted;
@@ -13604,7 +13855,33 @@ function bindSingleNodeEvents(el){
         el.querySelectorAll('.node-delete').forEach(btn => {
             btn.addEventListener('click', e => {
                 e.preventDefault(); e.stopPropagation();
-                deleteNodeFromButton(id);
+                requestDeleteNodeFromButton(id);
+            });
+        });
+        el.querySelectorAll('[data-retry-failed-node]').forEach(btn => {
+            btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault(); e.stopPropagation();
+                retryFailedSmartNode(btn.dataset.retryFailedNode || id);
+            });
+        });
+        el.querySelectorAll('[data-show-error-detail]').forEach(btn => {
+            btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault(); e.stopPropagation();
+                openSmartErrorDetailModal(btn.dataset.showErrorDetail || id);
+            });
+        });
+        el.querySelectorAll('[data-dismiss-node-error]').forEach(btn => {
+            btn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); }, true);
+            btn.addEventListener('click', e => {
+                e.preventDefault(); e.stopPropagation();
+                const target = nodes.find(n => n.id === (btn.dataset.dismissNodeError || id));
+                if(target){
+                    delete target.taskError;
+                    render();
+                    scheduleSave();
+                }
             });
         });
         el.querySelectorAll('[data-toolbar-popover-toggle]').forEach(btn => {
@@ -13938,6 +14215,35 @@ function bindSingleNodeEvents(el){
             document.body.classList.add('smart-node-drag');
             capturePendingUndo();
         };
+        el.querySelectorAll('.node-resize-handle').forEach(handle => {
+            handle.addEventListener('mousedown', e => {
+                if(e.button !== 0) return;
+                e.preventDefault(); e.stopPropagation();
+                const node = nodes.find(n => n.id === id);
+                if(!node) return;
+                const rect = nodeRect(node);
+                const state = {
+                    id,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    startW: rect.width,
+                    startH: rect.height
+                };
+                if(isSmartGroupNode(node) && !smartGroupImageRefs(node).some(ref => ref.item?.url)){
+                    state.startZoom = Number(node._memberZoom || 1) || 1;
+                    state.contentFitW = rect.width;
+                    state.members = smartGroupMembers(node).map(m => {
+                        const mr = nodeRect(m);
+                        return {id:m.id, sx:mr.x, sy:mr.y, sw:mr.width, sh:mr.height, isImage:isSmartImageNode(m)};
+                    });
+                }
+                resizeState = state;
+                document.body.classList.add('smart-node-resize');
+                capturePendingUndo();
+            });
+            handle.addEventListener('click', e => e.stopPropagation());
+            handle.addEventListener('dblclick', e => e.stopPropagation());
+        });
         el.querySelectorAll('.node-port').forEach(port => {
             port.addEventListener('mousedown', e => {
                 if(e.button !== 0) return;
@@ -14101,6 +14407,95 @@ function clearNodeMediaBeforeDelete(id){
     selectedIds = [];
     render();
     scheduleSave();
+    return true;
+}
+function nodeHasActiveRunningTask(node){
+    if(!node) return false;
+    const tasks = smartPendingTasks(node);
+    if(tasks.some(t => !t.failed)) return true;
+    if(node.running) return true;
+    if(node.jimengPending && node.jimengPending.submitId) return true;
+    if(Number(node.pending || 0) > 0 && !smartRecoverableImageTask(node)) return true;
+    return false;
+}
+function collectRunningNodesForDeletion(ids){
+    const targetSet = new Set();
+    (Array.isArray(ids) ? ids : [ids]).forEach(rawId => {
+        const id = String(rawId || '').trim();
+        if(!id) return;
+        targetSet.add(id);
+        nodes.forEach(n => {
+            if(isHistoryGroupNode(n) && n.historyFor === id) targetSet.add(n.id);
+        });
+        const owner = nodes.find(n => n.id === id);
+        if(owner && isSmartGroupNode(owner)){
+            smartGroupMembers(owner).forEach(m => targetSet.add(m.id));
+        }
+    });
+    return nodes.filter(n => targetSet.has(n.id) && nodeHasActiveRunningTask(n));
+}
+function confirmDeleteRunningNodes(runningNodes){
+    if(!Array.isArray(runningNodes) || !runningNodes.length) return Promise.resolve(true);
+    const modal = typeof document !== 'undefined' ? document.getElementById('smartDeleteConfirmModal') : null;
+    const descEl = typeof document !== 'undefined' ? document.getElementById('smartDeleteConfirmDesc') : null;
+    const cancelBtn = typeof document !== 'undefined' ? document.getElementById('smartDeleteConfirmCancel') : null;
+    const okBtn = typeof document !== 'undefined' ? document.getElementById('smartDeleteConfirmOk') : null;
+    const names = runningNodes.slice(0, 3).map(n => `「${smartSemanticNodeTitle(n)}」`).join('、');
+    const extra = runningNodes.length > 3 ? `等 ${runningNodes.length} 个节点` : '';
+    const desc = `${names}${extra} 正在运行付费生成任务。删除后将取消后端任务，已消耗额度无法退回，确认删除？`;
+    if(!modal || !cancelBtn || !okBtn){
+        return Promise.resolve(typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(desc) : true);
+    }
+    if(descEl) descEl.textContent = desc;
+    modal.hidden = false;
+    return new Promise(resolve => {
+        let settled = false;
+        const finish = accepted => {
+            if(settled) return;
+            settled = true;
+            modal.hidden = true;
+            cancelBtn.removeEventListener('click', onCancel);
+            okBtn.removeEventListener('click', onOk);
+            modal.removeEventListener('click', onBackdrop);
+            document.removeEventListener('keydown', onKey, true);
+            resolve(accepted);
+        };
+        const onCancel = e => { e.preventDefault(); e.stopPropagation(); finish(false); };
+        const onOk = e => { e.preventDefault(); e.stopPropagation(); finish(true); };
+        const onBackdrop = e => { if(e.target === modal) finish(false); };
+        const onKey = e => {
+            if(e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); finish(false); }
+            else if(e.key === 'Enter'){ e.preventDefault(); e.stopPropagation(); finish(false); }
+        };
+        cancelBtn.addEventListener('click', onCancel);
+        okBtn.addEventListener('click', onOk);
+        modal.addEventListener('click', onBackdrop);
+        document.addEventListener('keydown', onKey, true);
+        setTimeout(() => cancelBtn.focus?.(), 0);
+    });
+}
+async function requestDeleteNodes(rawIds){
+    const ids = [...new Set((Array.isArray(rawIds) ? rawIds : [rawIds]).map(v => String(v || '').trim()).filter(Boolean))];
+    if(!ids.length) return false;
+    const running = collectRunningNodesForDeletion(ids);
+    if(running.length){
+        const confirmed = await confirmDeleteRunningNodes(running);
+        if(!confirmed) return false;
+    }
+    pushUndo();
+    ids.forEach(delId => { undoSuppressed = true; deleteNode(delId); undoSuppressed = false; });
+    render();
+    scheduleSave();
+    return true;
+}
+async function requestDeleteNodeFromButton(id){
+    const node = nodes.find(n => n.id === id);
+    if(!node) return false;
+    if(nodeHasActiveRunningTask(node)){
+        const confirmed = await confirmDeleteRunningNodes([node]);
+        if(!confirmed) return false;
+    }
+    deleteNodeFromButton(id);
     return true;
 }
 function deleteNodeFromButton(id){
@@ -17098,9 +17493,8 @@ function promptBaseHeight(){
 }
 // 展开态上限：约占屏幕 62% 高度，按画布缩放换算回世界坐标，保证缩放后屏幕上看起来高度一致。
 function promptExpandedMaxHeight(){
-    const scale = Math.max(0.1, Number(viewport?.scale) || 1);
     const screenH = shell?.clientHeight || window.innerHeight || 900;
-    return Math.round(Math.max(320, Math.min(1600, screenH * 0.62 / scale)));
+    return Math.round(Math.max(260, Math.min(680, screenH * 0.56)));
 }
 function promptVisibleText(){
     return String(promptInput?.innerText || '').replace(/\u200b/g, '').trim();
@@ -17158,31 +17552,42 @@ function setPromptExpanded(expanded){
     persistActiveSmartSettings();
     scheduleSave();
 }
-// 展开后卡片底部超出屏幕时，把画布往上平移刚好露出卡片底部（不超过卡片顶部贴到屏幕顶部）。
+// 展开后若底部或位置超出视口，重新按屏幕坐标贴紧节点并钳制在可见区域内。
 function keepComposerInView(){
-    if(!composer || !shell) return;
-    const shellRect = shell.getBoundingClientRect();
-    const rect = composer.getBoundingClientRect();
-    const margin = 24;
-    const overflow = rect.bottom - (shellRect.bottom - margin);
-    if(overflow <= 0) return;
-    const room = Math.max(0, rect.top - (shellRect.top + 80));
-    const shift = Math.min(overflow, room);
-    if(shift <= 0) return;
-    viewport.y -= shift;
-    applyViewport();
+    const node = activeComposerNode();
+    if(node) positionComposerForNode(node);
 }
 function togglePromptExpanded(){
     setPromptExpanded(!settings?.promptExpanded);
 }
 function positionComposerForNode(node){
-    if(!node) return;
+    if(!node || !composer) return;
     const rect = nodeRect(node);
-    const gap = 14;
-    const cardW = composerCardWidth();
+    const scale = safeScale(viewport?.scale || 1);
+    const sw = shell?.clientWidth || window.innerWidth || 1280;
+    const sh = shell?.clientHeight || window.innerHeight || 800;
+    const leftSafe = typeof smartLeftDockSafeLeftInset === 'function' ? smartLeftDockSafeLeftInset(shell?.getBoundingClientRect?.()) : 92;
+    const maxCardW = Math.max(300, sw - leftSafe - 16);
+    const cardW = Math.min(composerCardWidth(), maxCardW);
     composer.style.width = `${cardW}px`;
-    composer.style.left = `${rect.x + rect.width / 2 - cardW / 2}px`;
-    composer.style.top = `${rect.y + rect.height + gap}px`;
+    const anchorScreenX = viewport.x + (rect.x + rect.width / 2) * scale;
+    const anchorScreenTop = viewport.y + rect.y * scale;
+    const anchorScreenBottom = viewport.y + (rect.y + rect.height) * scale;
+    const gap = 14;
+    const estH = Math.max(180, Math.min(sh - 96, composer.offsetHeight || 240));
+    const left = Math.max(leftSafe, Math.min(sw - cardW - 16, anchorScreenX - cardW / 2));
+    let top = anchorScreenBottom + gap;
+    if(top + estH > sh - 16 && anchorScreenTop - gap - estH >= 68){
+        top = anchorScreenTop - gap - estH;
+    }
+    top = Math.max(68, Math.min(sh - estH - 16, top));
+    composer.style.left = `${Math.round(left)}px`;
+    composer.style.top = `${Math.round(top)}px`;
+}
+function repositionOpenComposer(){
+    if(!composer?.classList?.contains('open')) return;
+    const node = activeComposerNode();
+    if(node) positionComposerForNode(node);
 }
 let composerUpdateTimer = 0;
 let composerUpdateSeq = 0;
@@ -18803,14 +19208,12 @@ function positionMentionPickerAtCaret(){
     const rowRect = row.getBoundingClientRect();
     if(mentionAnchorEl){
         const anchorRect = mentionAnchorEl.getBoundingClientRect();
-        const scale = (typeof viewport !== 'undefined' && Number(viewport?.scale)) || 1;
-        const safeScale = scale > 0 ? scale : 1;
         const pickerWidth = mentionPicker.offsetWidth || 340;
         const base = mentionPicker.offsetParent || mentionPicker.parentElement || row;
         const baseRect = base.getBoundingClientRect();
-        const baseLogicalWidth = baseRect.width / safeScale;
-        const rawLeft = (anchorRect.right - baseRect.left) / safeScale - pickerWidth;
-        const rawTop = (anchorRect.bottom - baseRect.top) / safeScale + 2;
+        const baseLogicalWidth = baseRect.width;
+        const rawLeft = (anchorRect.right - baseRect.left) - pickerWidth;
+        const rawTop = (anchorRect.bottom - baseRect.top) + 2;
         const left = Math.max(4, Math.min(rawLeft, Math.max(4, baseLogicalWidth - pickerWidth - 4)));
         mentionPicker.style.left = `${left}px`;
         mentionPicker.style.top = `${Math.max(2, rawTop)}px`;
@@ -18823,15 +19226,12 @@ function positionMentionPickerAtCaret(){
         caretRect = range.getClientRects()[0] || range.getBoundingClientRect();
     }
     const inputRect = promptInput.getBoundingClientRect();
-    // composer 在 world 里被 viewport.scale 缩放过，getBoundingClientRect 返回的是缩放后的屏幕像素，
-    // 而 style.left/top 是逻辑像素 → 需要除以 scale 才能正确还原 caret 的逻辑坐标
-    const scale = (typeof viewport !== 'undefined' && Number(viewport?.scale)) || 1;
-    const safeScale = scale > 0 ? scale : 1;
-    const rowLogicalWidth = rowRect.width / safeScale;
+    // composer 已移出 #world 位于屏幕 1:1 坐标系，直接使用屏幕像素差。
+    const rowLogicalWidth = rowRect.width;
     const pickerWidth = mentionPicker.offsetWidth || 340;
     const maxLeft = Math.max(4, rowLogicalWidth - pickerWidth - 4);
-    const rawLeft = ((caretRect?.left || inputRect.left) - rowRect.left) / safeScale - 6;
-    const rawTop = ((caretRect?.bottom || inputRect.top + 24) - rowRect.top) / safeScale + 2;
+    const rawLeft = ((caretRect?.left || inputRect.left) - rowRect.left) - 6;
+    const rawTop = ((caretRect?.bottom || inputRect.top + 24) - rowRect.top) + 2;
     const left = Math.max(4, Math.min(rawLeft, maxLeft));
     const top = Math.max(2, rawTop);
     mentionPicker.style.left = `${left}px`;
@@ -19256,6 +19656,7 @@ function finalizePendingNode(pendingNode, urls, meta, kind='image'){
         return copyMediaSizeFields(item, {url, name:(typeof item === 'object' && item.name) || `output-${i + 1}.${ext}`, kind:itemKind, generatedResult:true});
     }).filter(img => img.url));
     pendingNode.images = imgs;
+    delete pendingNode.taskError;
     markSmartNodeComplete(pendingNode, meta);
     pendingNode.outputKind = kind;
     if(!pendingNode.title || GENERIC_SMART_NODE_TITLES.has(String(pendingNode.title).trim())){
@@ -20580,6 +20981,7 @@ async function runGeneration(){
     if(shouldCreateBranchOutput) branchNode = createPendingOutputFromSource(node, expectedCount, pendingMeta, {connectSource:false, selectOutput:true, refs});
     undoSuppressed = false;
     const pendingNode = branchNode || node;
+    delete pendingNode.taskError;
     if(extracted) pendingNode._runMetaTargetId = extracted.id;
     if(!branchNode){
         pendingNode.pending = Math.max(1, Number(expectedCount) || 1);
@@ -20711,26 +21113,25 @@ async function runGeneration(){
             pendingNode.pending = Math.max(1, smartPendingTasks(pendingNode).length);
             pendingNode.running = false;
         } else {
-            pendingNode.pending = 0;
-            if(branchNode && !(pendingNode.images || []).length){
-                nodes = nodes.filter(n => n.id !== branchNode.id);
-                recordDeletedNodeIds([branchNode.id]);
-                canvas.connections = (canvas.connections || []).filter(c => c.from !== branchNode.id && c.to !== branchNode.id);
-                selectedId = node.id;
-                scheduleSave();
+            if(typeof markSmartNodeFailed === 'function'){
+                markSmartNodeFailed(pendingNode, e, {action:'generate', sourceNodeId:branchNode ? node.id : ''});
             } else {
                 pendingNode.pending = 0;
                 pendingNode.running = false;
-                if(!(pendingNode.images || []).length){
-                    delete pendingNode.w;
-                    delete pendingNode.h;
-                }
             }
+            if(!(pendingNode.images || []).length){
+                delete pendingNode.w;
+                delete pendingNode.h;
+            }
+            selectedId = pendingNode.id;
+            selectedIds = [];
+            selectedImage = {nodeId:'', index:-1};
+            scheduleSave();
         }
         if(extracted) restoreFromExtraction(node, extracted);
         delete pendingNode._runMetaTargetId;
         if(!e?.smartGenerationLogged) addSmartGenerationLog({run:runLog, outputs:[], runMs:nowMs() - runLogStart, error:e.message || String(e)});
-        toast((e.message || tr('smart.errRunFailed')).slice(0, 160));
+        toast(`生成失败：${pendingNode.taskError?.summary || (e.message || tr('smart.errRunFailed')).slice(0, 80)}`);
     } finally {
         if(!apiConcurrentRun){
             clearNodeRunningState(pendingNode);
@@ -21968,6 +22369,7 @@ function finalizeSmartPendingTask(node, taskId, images, kind='image'){
         return true;
     });
     node.images = [...existing, ...additions];
+    delete node.taskError;
     if(additions.length) node.outputKind = kind;
     if(!node.pending && smartPendingTasks(node).length === 0){
         delete node.pendingTasks;
@@ -22064,8 +22466,12 @@ async function resumeSmartPendingNode(node, logContext={}){
             live.pendingTasks = smartPendingTasks(live).filter(item => item.taskId !== task.taskId);
             live.pending = Math.max(0, Number(live.pending || 0) - 1);
             if(!live.pending && smartPendingTasks(live).length === 0){
-                delete live.pendingTasks;
-                live.running = false;
+                if(typeof markSmartNodeFailed === 'function'){
+                    markSmartNodeFailed(live, e, {action:'generate'});
+                } else {
+                    delete live.pendingTasks;
+                    live.running = false;
+                }
                 if(!(live.images || []).length){
                     delete live.w;
                     delete live.h;
@@ -22074,7 +22480,7 @@ async function resumeSmartPendingNode(node, logContext={}){
             failures.push(e);
             logTaskFailure(e.message || tr('smart.errRunFailed'), task);
             if(e && typeof e === 'object') e.smartGenerationLogged = true;
-            toast((e.message || tr('smart.errRunFailed')).slice(0, 160));
+            toast(`任务失败：${live.taskError?.summary || (e.message || tr('smart.errRunFailed')).slice(0, 80)}`);
             render();
             scheduleSave();
         }
@@ -22091,15 +22497,34 @@ function resumeSmartPendingTasks(){
 function updateSelectionBox(event){
     if(!selectionState) return;
     const sx = selectionState.startScreen.x, sy = selectionState.startScreen.y;
+    const w = Math.abs(event.clientX - sx);
+    const h = Math.abs(event.clientY - sy);
+    if(Math.max(w, h) < 4){
+        selectionBox.style.display = 'none';
+        return;
+    }
     const x = Math.min(sx, event.clientX), y = Math.min(sy, event.clientY);
     selectionBox.style.display = 'block';
     selectionBox.style.left = `${x}px`;
     selectionBox.style.top = `${y}px`;
-    selectionBox.style.width = `${Math.abs(event.clientX - sx)}px`;
-    selectionBox.style.height = `${Math.abs(event.clientY - sy)}px`;
+    selectionBox.style.width = `${w}px`;
+    selectionBox.style.height = `${h}px`;
 }
 function finishSelection(event){
     if(!selectionState) return;
+    const sx = selectionState.startScreen.x, sy = selectionState.startScreen.y;
+    const moved = Math.max(Math.abs(event.clientX - sx), Math.abs(event.clientY - sy));
+    if(moved < 4){
+        selectionState = null;
+        selectionJustFinished = true;
+        selectionBox.style.display = 'none';
+        closeCreateMenu();
+        closeAllSmartPopovers();
+        clearSelection();
+        render();
+        setTimeout(() => { selectionJustFinished = false; }, 0);
+        return;
+    }
     const a = selectionState.startWorld;
     const b = screenToWorld(event);
     const minX = Math.min(a.x, b.x), minY = Math.min(a.y, b.y);
@@ -22740,8 +23165,27 @@ function beginSmartCanvasPan(e, options={}){
     shell.classList.add('panning');
     return true;
 }
-// 画布平移也可以从节点表面开始：未选中的节点保留“点按选中、拖动平移”的直觉，
-// 已选中节点仍用于移动节点；按住空格或使用中键可从任意节点（包括已选中节点）平移。
+function syncSmartDragModeUi(){
+    const mode = canvasDragMode === 'pan' ? 'pan' : 'select';
+    if(shell) shell.dataset.dragMode = mode;
+    if(smartDragModeToggleBtn){
+        const isPan = mode === 'pan';
+        smartDragModeToggleBtn.classList.toggle('active', isPan);
+        smartDragModeToggleBtn.setAttribute('aria-pressed', isPan ? 'true' : 'false');
+        smartDragModeToggleBtn.title = isPan
+            ? '当前：空白处拖动画布平移（按住 Ctrl/Cmd 或 R 框选），点击切回框选模式'
+            : '当前：空白处拖动框选（按住空格/中键平移），点击切换为拖动画布';
+        smartDragModeToggleBtn.innerHTML = `<i data-lucide="${isPan ? 'hand' : 'mouse-pointer-2'}"></i>`;
+        try { refreshIcons(); } catch {}
+    }
+}
+function toggleSmartDragMode(){
+    canvasDragMode = canvasDragMode === 'pan' ? 'select' : 'pan';
+    try { localStorage.setItem(SMART_DRAG_MODE_KEY, canvasDragMode); } catch {}
+    syncSmartDragModeUi();
+    toast(canvasDragMode === 'pan' ? '已切换：空白处拖动平移（Cmd/R 框选）' : '已切换：空白处拖动框选（空格/中键/双指平移）');
+}
+// 画布平移：空格+左键或中键可在任意位置强制平移；仅在 'pan' 模式下允许未选中节点直接平移。
 shell.addEventListener('mousedown', e => {
     if(zoomPreviewState || (e.button !== 0 && e.button !== 1)) return;
     if(e.target.closest?.(SMART_CANVAS_PAN_OVERLAY_SELECTOR)) return;
@@ -22751,7 +23195,7 @@ shell.addEventListener('mousedown', e => {
     const spacePan = e.button === 0 && isSpaceKeyDown && !isEditableTarget(e.target);
     const forcePan = middleButton || spacePan;
     const nodeId = nodeEl?.dataset?.id || '';
-    const unselectedNodePan = e.button === 0 && fromNode && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !isNodeSelected(nodeId);
+    const unselectedNodePan = canvasDragMode === 'pan' && e.button === 0 && fromNode && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !isNodeSelected(nodeId);
     if(!forcePan && !unselectedNodePan) return;
     if(forcePan && e.target.closest?.(SMART_CANVAS_PAN_HARD_CONTROL_SELECTOR)) return;
     if(!forcePan && e.target.closest?.(SMART_CANVAS_NODE_CONTROL_SELECTOR)) return;
@@ -22787,14 +23231,7 @@ shell.onmousedown = e => {
         eraseConnectionsAtPoint(e);
         return;
     }
-    if(e.button === 0 && isRKeyDown){
-        e.preventDefault();
-        didPan = false;
-        selectionState = {startScreen:{x:e.clientX, y:e.clientY}, startWorld:screenToWorld(e)};
-        updateSelectionBox(e);
-        return;
-    }
-    if(e.button === 0 && (e.ctrlKey || e.metaKey)){
+    if(e.button === 0 && (isRKeyDown || e.ctrlKey || e.metaKey || (canvasDragMode === 'select' && !isSpaceKeyDown))){
         e.preventDefault();
         didPan = false;
         selectionState = {startScreen:{x:e.clientX, y:e.clientY}, startWorld:screenToWorld(e)};
@@ -22994,14 +23431,11 @@ window.onmousemove = e => {
     }
     if(promptResizeState){
         e.preventDefault();
-        // composer 在 world 内按世界坐标排版，鼠标位移要除以缩放比例，拖拽才能跟手。
-        const scale = Math.max(0.1, Number(viewport?.scale) || 1);
-        const dy = (e.clientY - promptResizeState.startY) / scale;
+        const dy = e.clientY - promptResizeState.startY;
         const maxH = Math.max(PROMPT_H_MAX, promptExpandedMaxHeight());
         settings.promptH = Math.round(Math.max(PROMPT_H_MIN, Math.min(maxH, promptResizeState.startH + dy)));
         if(promptResizeState.resizeWidth){
-            const dx = (e.clientX - promptResizeState.startX) / scale;
-            // 卡片以节点中心对齐，宽度向两侧同时扩展，所以位移乘 2 才跟手。
+            const dx = e.clientX - promptResizeState.startX;
             settings.composerW = Math.round(Math.max(COMPOSER_W_MIN, Math.min(COMPOSER_W_MAX, promptResizeState.startW + dx * 2)));
             const node = activeComposerNode();
             if(node) positionComposerForNode(node);
@@ -23398,15 +23832,54 @@ window.onmouseup = e => {
         scheduleConnectionLayerRefresh();
     }
 };
+function classifyCanvasWheelEvent(e, state={}){
+    const now = Number(state.now || Date.now());
+    const lastPanAt = Number(state.lastTrackpadPanAt || 0);
+    const dx = Number(e?.deltaX || 0);
+    const dy = Number(e?.deltaY || 0);
+    const deltaMode = Number(e?.deltaMode || 0);
+    if(e?.ctrlKey || e?.metaKey){
+        const zoomStep = deltaMode === 1 ? dy * 28 : dy;
+        return {action:'zoom', delta:zoomStep, isPinch:true};
+    }
+    if(e?.shiftKey && Math.abs(dx) < 0.01){
+        return {action:'pan', dx:dy, dy:0, isTrackpad:false};
+    }
+    if(deltaMode === 1 || deltaMode === 2){
+        return {action:'zoom', delta:dy * (deltaMode === 1 ? 36 : 160), isPinch:false};
+    }
+    const recentTrackpadPan = (now - lastPanAt) < 350;
+    const wheelDeltaY = typeof e?.wheelDeltaY === 'number' ? e.wheelDeltaY : 0;
+    const discreteWheel = !recentTrackpadPan
+        && Math.abs(dx) === 0
+        && Math.abs(dy) >= 48
+        && Number.isInteger(dy)
+        && ((dy % 100 === 0) || (dy % 120 === 0) || (wheelDeltaY !== 0 && Math.abs(wheelDeltaY) % 120 === 0));
+    if(discreteWheel){
+        return {action:'zoom', delta:dy, isPinch:false};
+    }
+    return {action:'pan', dx, dy, isTrackpad:true};
+}
 shell.addEventListener('wheel', e => {
     if(e.target.closest('.composer,.smart-back,.image-edit-modal,.asset-panel,.asset-toggle,.smart-log-toggle,.smart-shortcut-toggle,.smart-workflow-toggle,.workflow-transfer-panel,.log-modal,.shortcut-modal,.prompt-node-segments,.prompt-node-text,.prompt-node-llm,.smart-group-list,.minimax-library-list,.minimax-ref-track,.smart-left-dock-menu,.port-drop-menu,.image-history-popover,[data-thumb-scroll]')) return;
     closePortDropMenu();
     e.preventDefault();
+    const now = Date.now();
+    const intent = classifyCanvasWheelEvent(e, {now, lastTrackpadPanAt});
+    if(intent.action === 'pan'){
+        if(intent.isTrackpad) lastTrackpadPanAt = now;
+        viewport.x -= intent.dx;
+        viewport.y -= intent.dy;
+        applyViewport();
+        scheduleViewportOnlySave();
+        return;
+    }
     const rect = shell.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const before = {x:(sx - viewport.x) / viewport.scale, y:(sy - viewport.y) / viewport.scale};
-    const factor = Math.exp(-e.deltaY * 0.001);
+    const sensitivity = intent.isPinch ? 0.008 : 0.0012;
+    const factor = Math.max(0.7, Math.min(1.4, Math.exp(-intent.delta * sensitivity)));
     viewport.scale = safeScale(viewport.scale * factor);
     viewport.x = sx - before.x * viewport.scale;
     viewport.y = sy - before.y * viewport.scale;
@@ -23481,9 +23954,13 @@ window.addEventListener('paste', e => {
     pasteNodes({silentIfEmpty:true});
 });
 window.addEventListener('keydown', e => {
+    if(e.isComposing) return;
     const key = String(e.key || '').toLowerCase();
     const editable = isEditableTarget(e.target);
-    if((e.code === 'Space' || e.key === ' ') && !editable) isSpaceKeyDown = true;
+    if((e.code === 'Space' || e.key === ' ') && !editable){
+        isSpaceKeyDown = true;
+        shell?.classList?.add('space-pan-ready');
+    }
     if(key === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey && !editable) isRKeyDown = true;
 
     if((e.key === '?' || (e.shiftKey && e.code === 'Slash')) && !e.ctrlKey && !e.metaKey && !e.altKey && !editable){
@@ -23697,17 +24174,71 @@ window.addEventListener('keydown', e => {
     }
 
     if(!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey){
-        if(key === 'z'){
-            if(e.repeat) return;
-            e.preventDefault();
-            toggleZoomPreview();
-            return;
-        }
-        if(key === 'a'){
-            if(e.repeat) return;
-            e.preventDefault();
-            toggleAssetLibrary();
-            return;
+        if(!isSingleKeyShortcutBlocked(e.target)){
+            if(key === 'z'){
+                if(e.repeat) return;
+                e.preventDefault();
+                toggleZoomPreview();
+                return;
+            }
+            if(key === 'a'){
+                if(e.repeat) return;
+                e.preventDefault();
+                toggleAssetLibrary();
+                return;
+            }
+            if(key === 't'){
+                if(e.repeat) return;
+                e.preventDefault();
+                createSmartNodeAtCursor('prompt');
+                return;
+            }
+            if(key === 'c'){
+                if(e.repeat || imageEditModal?.classList?.contains('open')) return;
+                if(openAbCompareModal()){
+                    e.preventDefault();
+                    return;
+                }
+            }
+            if(key === 'u'){
+                if(e.repeat) return;
+                e.preventDefault();
+                triggerSmartQuickUpload();
+                return;
+            }
+            if(key === 'l'){
+                if(e.repeat) return;
+                e.preventDefault();
+                createSmartNodeAtCursor('loop');
+                return;
+            }
+            if(key === 'm'){
+                if(e.repeat) return;
+                e.preventDefault();
+                createSmartNodeAtCursor('minimax');
+                return;
+            }
+            if(key === 'w'){
+                if(e.repeat) return;
+                e.preventDefault();
+                toggleSmartWorkflowTransferModal();
+                return;
+            }
+            if(key === 'g'){
+                if(e.repeat) return;
+                e.preventDefault();
+                toggleSmartCanvasLog();
+                return;
+            }
+            if(key === 's'){
+                if(e.repeat) return;
+                const ids = selectedNodeIds();
+                if(ids.length && window.SmartCanvasAgentApi?.toggleNodeStarred){
+                    e.preventDefault();
+                    ids.forEach(id => window.SmartCanvasAgentApi.toggleNodeStarred(id));
+                }
+                return;
+            }
         }
         if(key === '0'){
             e.preventDefault();
@@ -23722,58 +24253,6 @@ window.addEventListener('keydown', e => {
         if(e.key === '-'){
             e.preventDefault();
             stepSmartCanvasZoom(-1);
-            return;
-        }
-        if(key === 't'){
-            if(e.repeat) return;
-            e.preventDefault();
-            createSmartNodeAtCursor('prompt');
-            return;
-        }
-        if(key === 'c'){
-            if(e.repeat || imageEditModal?.classList?.contains('open')) return;
-            if(openAbCompareModal()){
-                e.preventDefault();
-                return;
-            }
-        }
-        if(key === 'u'){
-            if(e.repeat) return;
-            e.preventDefault();
-            triggerSmartQuickUpload();
-            return;
-        }
-        if(key === 'l'){
-            if(e.repeat) return;
-            e.preventDefault();
-            createSmartNodeAtCursor('loop');
-            return;
-        }
-        if(key === 'm'){
-            if(e.repeat) return;
-            e.preventDefault();
-            createSmartNodeAtCursor('minimax');
-            return;
-        }
-        if(key === 'w'){
-            if(e.repeat) return;
-            e.preventDefault();
-            toggleSmartWorkflowTransferModal();
-            return;
-        }
-        if(key === 'g'){
-            if(e.repeat) return;
-            e.preventDefault();
-            toggleSmartCanvasLog();
-            return;
-        }
-        if(key === 's'){
-            if(e.repeat) return;
-            const ids = selectedNodeIds();
-            if(ids.length && window.SmartCanvasAgentApi?.toggleNodeStarred){
-                e.preventDefault();
-                ids.forEach(id => window.SmartCanvasAgentApi.toggleNodeStarred(id));
-            }
             return;
         }
         if(e.key === 'F2'){
@@ -23800,19 +24279,20 @@ window.addEventListener('keydown', e => {
     if((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedIds.length)){
         e.preventDefault();
         const ids = selectedIds.length ? selectedIds.slice() : [selectedId];
-        pushUndo();
-        ids.forEach(id => { undoSuppressed = true; deleteNode(id); undoSuppressed = false; });
-        render();
-        scheduleSave();
+        requestDeleteNodes(ids);
     }
 });
 window.addEventListener('keyup', e => {
-    if(e.code === 'Space' || e.key === ' ') isSpaceKeyDown = false;
+    if(e.code === 'Space' || e.key === ' '){
+        isSpaceKeyDown = false;
+        shell?.classList?.remove('space-pan-ready');
+    }
     if(String(e.key || '').toLowerCase() === 'r') isRKeyDown = false;
 });
 window.addEventListener('blur', () => {
     isSpaceKeyDown = false;
     isRKeyDown = false;
+    shell?.classList?.remove('space-pan-ready');
 });
 engineSelect.onchange = () => {
     settings.engine = engineSelect.value;
@@ -23879,9 +24359,7 @@ const promptResize = document.getElementById('promptResize');
 function startPromptResize(e, resizeWidth=false){
     if(e.button !== 0) return;
     e.preventDefault(); e.stopPropagation();
-    const scale = Math.max(0.1, Number(viewport?.scale) || 1);
-    // 从当前实际高度起拖（展开态下也是），避免一拖就跳回旧高度。
-    const currentH = promptInput.getBoundingClientRect().height / scale;
+    const currentH = promptInput.getBoundingClientRect().height;
     promptResizeState = {
         startX: e.clientX,
         startY: e.clientY,
@@ -24331,12 +24809,7 @@ nodeContextMenu?.addEventListener('click', event => {
     else if(action === 'group') groupSelectedNodes();
     else if(action === 'delete'){
         const ids = selectedNodeIds();
-        if(ids.length){
-            pushUndo();
-            ids.forEach(delId => { undoSuppressed = true; deleteNode(delId); undoSuppressed = false; });
-            render();
-            scheduleSave();
-        }
+        if(ids.length) requestDeleteNodes(ids);
     }
 });
 portDropMenu?.addEventListener('mousedown', event => event.stopPropagation());
@@ -24364,6 +24837,10 @@ smartLeftDock?.addEventListener('click', event => {
     else if(action === 'fit'){
         closeLeftDockMenu();
         fitAllNodesViewport();
+    }
+    else if(action === 'drag-mode'){
+        closeLeftDockMenu();
+        toggleSmartDragMode();
     }
 });
 smartLeftDockMenu?.addEventListener('mousedown', event => event.stopPropagation());
@@ -24459,7 +24936,7 @@ document.addEventListener('click', event => {
     if(Date.now() >= suppressShellClickUntil && !event.target.closest('.port-drop-menu')) closePortDropMenu();
 });
 document.addEventListener('keydown', event => {
-    if(event.key === 'Escape') { closeSmartLogLightbox(); closeAllSmartPopovers(); closeCreateMenu(); closeNodeContextMenu(); closeLeftDockMenu(); closePortDropMenu(); closeSmartCanvasLog(); closeSmartCanvasShortcuts(); closePromptPresetPanel(); closePromptTemplatePanel(); }
+    if(event.key === 'Escape') { closeSmartLogLightbox(); closeAllSmartPopovers(); closeCreateMenu(); closeNodeContextMenu(); closeLeftDockMenu(); closePortDropMenu(); closeSmartCanvasLog(); closeSmartCanvasShortcuts(); closePromptPresetPanel(); closePromptTemplatePanel(); const errModal = document.getElementById('smartErrorDetailModal'); if(errModal) errModal.hidden = true; }
 });
 function cropDragModeFromPointer(event){
     const explicit = event.target.closest?.('[data-crop-handle]')?.dataset?.cropHandle;
@@ -24716,6 +25193,7 @@ document.getElementById('imageEditStage').addEventListener('wheel', event => {
 window.addEventListener('resize', () => {
     if(cropState) syncImageEditOverflow();
     if(panoramaState.enabled) resizePanoramaViewer();
+    repositionOpenComposer();
 });
 window.addEventListener('studio-theme-change', event => applyTheme(event.detail?.theme || 'light'));
 try {
@@ -24789,6 +25267,7 @@ window.onload = async () => {
     await loadPromptTemplates();
     if(window.StudioI18n) window.StudioI18n.apply();
     syncEngineSelectUi();
+    syncSmartDragModeUi();
     if(window.lucide) lucide.createIcons();
     connectAssetLibrarySyncSocket();
     hydrateNodeClipboardFromLocal();

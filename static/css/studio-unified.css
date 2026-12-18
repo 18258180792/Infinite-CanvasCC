@@ -466,13 +466,16 @@ html.studio-theme-dark .image-node.selected:not(.empty-node):not(.group-node) .i
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.72), 0 18px 46px rgba(0, 0, 0, 0.46) !important;
 }
 
-.node-resize-handle,
+.node-resize-handle {
+    width: 18px;
+    height: 18px;
+    border-radius: 7px;
+}
+
 .image-node.selected .node-resize-handle,
-.image-node:hover .node-resize-handle,
-html.theme-dark .node-resize-handle,
-html.studio-theme-dark .node-resize-handle {
-    display: none !important;
-    pointer-events: none !important;
+.image-node:hover .node-resize-handle {
+    opacity: .92;
+    pointer-events: auto;
 }
 
 .node-port {

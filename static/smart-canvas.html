@@ -20,16 +20,19 @@
     <script src="/static/js/theme.js?v=2026.12.18.1.1795234217"></script>
     <script src="/static/js/touch-mouse.js?v=2026.12.18.1.1794902574"></script>
     <script src="/static/js/i18n.js?v=2026.12.18.1.1797340602"></script>
-    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.12.18.1.1797408525">
+    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.12.18.1.1797599231">
     <link rel="stylesheet" href="/static/css/llm-skills.css?v=2026.12.18.1.1794902531">
     <link rel="stylesheet" href="/static/css/smart-canvas-agent.css?v=2026.12.18.1.1796820385">
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.18.1.1797329550">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.18.1.1797599231">
     <script src="/static/js/llm-skills.js?v=2026.12.18.1.1794902565"></script>
 </head>
 <body>
     <div id="shell" class="shell">
         <div id="world" class="world">
-            <div id="composer" class="composer">
+            <div id="smartIterationLanes" class="smart-iteration-lanes" aria-hidden="true"></div>
+            <div id="smartSnapGuides" class="smart-snap-guides" aria-hidden="true"></div>
+        </div>
+        <div id="composer" class="composer">
                 <div class="composer-card">
                     <div class="composer-head">
                         <div class="composer-head-left">
@@ -79,9 +82,6 @@
                     <div id="composerResize" class="composer-resize" title="拖拽调整卡片宽高" data-i18n-title="smart.composerResize"></div>
                 </div>
             </div>
-            <div id="smartIterationLanes" class="smart-iteration-lanes" aria-hidden="true"></div>
-            <div id="smartSnapGuides" class="smart-snap-guides" aria-hidden="true"></div>
-        </div>
         <div id="smartAlignToolbar" class="smart-align-toolbar" aria-label="对齐与分布工具栏">
             <button type="button" data-align-mode="align-left" title="左对齐"><i data-lucide="align-horizontal-justify-start"></i></button>
             <button type="button" data-align-mode="align-center-x" title="水平居中对齐"><i data-lucide="align-horizontal-justify-center"></i></button>
@@ -117,6 +117,9 @@
             </button>
             <button class="smart-left-dock-btn" type="button" data-dock-action="fit" title="适应全部节点视图" aria-label="适应全部节点视图">
                 <i data-lucide="scan"></i>
+            </button>
+            <button id="smartDragModeToggleBtn" class="smart-left-dock-btn" type="button" data-dock-action="drag-mode" title="当前：空白处拖动框选（按住空格/中键平移），点击切换为拖动画布" aria-label="切换框选或平移模式" aria-pressed="false">
+                <i data-lucide="mouse-pointer-2"></i>
             </button>
         </div>
         <div id="smartLeftDockMenu" class="smart-left-dock-menu" role="menu" aria-hidden="true">
@@ -332,6 +335,7 @@
                         <span id="smartShortcutLegend" class="shortcut-os-legend"></span>
                     </div>
                     <div class="shortcut-head-actions">
+                        <button id="shortcutSingleKeyToggle" class="shortcut-expand-btn" type="button" title="启用或停用无修饰单字母全局快捷键，防止输入法或误触">单字母快捷键：开</button>
                         <div class="shortcut-os-switch" role="tablist" aria-label="系统键位切换">
                             <button id="shortcutOsWin" class="shortcut-os-btn" type="button" data-shortcut-os="win" role="tab" aria-selected="false">Win</button>
                             <button id="shortcutOsMac" class="shortcut-os-btn" type="button" data-shortcut-os="mac" role="tab" aria-selected="false">Mac</button>
@@ -538,9 +542,31 @@
         </div>
         <div id="toast" class="toast"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
+        <div id="smartDeleteConfirmModal" class="asset-dialog-backdrop smart-confirm-modal" hidden role="dialog" aria-modal="true" aria-labelledby="smartDeleteConfirmTitle">
+            <div class="asset-dialog smart-confirm-dialog">
+                <div class="asset-dialog-title"><i data-lucide="alert-triangle"></i><span id="smartDeleteConfirmTitle">确认删除运行中的任务节点？</span></div>
+                <div id="smartDeleteConfirmDesc" class="smart-confirm-desc"></div>
+                <div class="asset-dialog-actions">
+                    <button id="smartDeleteConfirmCancel" class="asset-dialog-btn secondary" type="button">取消</button>
+                    <button id="smartDeleteConfirmOk" class="asset-dialog-btn danger" type="button">确认删除并停止任务</button>
+                </div>
+            </div>
+        </div>
+        <div id="smartErrorDetailModal" class="asset-dialog-backdrop smart-error-modal" hidden role="dialog" aria-modal="true" aria-labelledby="smartErrorDetailTitle">
+            <div class="asset-dialog smart-error-dialog">
+                <div class="asset-dialog-title"><i data-lucide="alert-circle"></i><span id="smartErrorDetailTitle">任务失败详情</span></div>
+                <div id="smartErrorDetailMeta" class="smart-error-detail-meta"></div>
+                <pre id="smartErrorDetailPre" class="smart-error-detail-pre"></pre>
+                <div class="asset-dialog-actions">
+                    <button id="smartErrorDetailCopy" class="asset-dialog-btn secondary" type="button">复制完整报错</button>
+                    <button id="smartErrorDetailRetry" class="asset-dialog-btn primary" type="button">重试任务</button>
+                    <button id="smartErrorDetailClose" class="asset-dialog-btn secondary" type="button">关闭</button>
+                </div>
+            </div>
+        </div>
     </div>
     <script src="/static/js/smart-canvas-engine.js?v=2026.12.18.1.1797595696"></script>
-    <script src="/static/js/smart-canvas.js?v=2026.12.18.1.1797595771"></script>
+    <script src="/static/js/smart-canvas.js?v=2026.12.18.1.1797599402"></script>
     <div id="abCompareModal" class="image-edit-modal" style="z-index:2600" aria-hidden="true">
         <div class="image-edit-panel" style="width:min(1100px,94vw);height:min(84vh,820px)">
             <div class="image-edit-top">

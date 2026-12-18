@@ -419,10 +419,11 @@ test('empty generate placeholder removes click-upload text and corner replace tr
     assert.ok(bodyAfterClear.includes('is-generate-placeholder'));
 });
 
-test('cards disable resize handle, respect natural aspect ratio, and maintain readable min width', () => {
-    assert.ok(!smartCanvasSrc.includes('data-resize="1"'), 'smart-canvas.js must not render resize handle elements');
-    assert.match(smartCanvasCss, /\.node-resize-handle\s*\{\s*display:none !important/);
-    assert.match(unifiedCss, /\.node-resize-handle[\s\S]*display:\s*none !important/);
+test('cards expose resize handle when selected or hovered, respect natural aspect ratio, and maintain readable min width', () => {
+    assert.ok(smartCanvasSrc.includes('<div class="node-resize-handle"'), 'smart-canvas.js should render resize handle elements');
+    assert.ok(!/\.node-resize-handle\s*\{\s*display:none !important/.test(smartCanvasCss), 'smart-canvas.css must not hide .node-resize-handle with display:none !important');
+    assert.ok(!/\.node-resize-handle[\s\S]{0,160}display:\s*none !important/.test(unifiedCss), 'studio-unified.css must not hide .node-resize-handle with display:none !important');
+    assert.match(smartCanvasCss, /\.image-node\.selected \.node-resize-handle[\s\S]*opacity:\s*\.92/);
 
     const ctx = vm.createContext({
         isAudioMediaItem: img => img?.kind === 'audio',
