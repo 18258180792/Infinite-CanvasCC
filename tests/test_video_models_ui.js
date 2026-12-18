@@ -20,19 +20,20 @@ function createHarness(initialSettings = {}){
         {
             id: 'grsai',
             name: 'Grsai API',
-            video_models: ['happywan', 'minimax-h3'],
+            video_models: ['happywan', 'minimax-h3', 'wan-3.0'],
             model_names: {},
         },
         {
             id: 'soonstudio',
             name: 'SoonStudio',
             video_models: [
-                'klingai:kling-video@4.5-preview',
+                'klingai:kling-video@4.0',
+                'klingai:kling-video@o3-pro',
                 'alibaba:happywan@0',
                 'bytedance/seedance-2.5-flash',
             ],
             model_names: {
-                'klingai:kling-video@4.5-preview': 'Kling 4.5 Preview',
+                'klingai:kling-video@4.0': 'Kling 4.0',
                 'alibaba:happywan@0': 'HappyWan',
                 'bytedance/seedance-2.5-flash': 'Seedance 2.5 Flash',
             },
@@ -62,18 +63,26 @@ function createHarness(initialSettings = {}){
 
 test('videoModelDisplayLabel uses friendly labels for SoonStudio and preserves raw model IDs in data attributes', () => {
     const ctx = createHarness();
-    assert.equal(ctx.videoModelDisplayLabel('soonstudio', 'klingai:kling-video@4.5-preview'), 'Kling 4.5 Preview');
+    assert.equal(ctx.videoModelDisplayLabel('soonstudio', 'klingai:kling-video@4.0'), 'Kling 4.0');
+    assert.equal(ctx.videoModelDisplayLabel('soonstudio', 'klingai:kling-video@o3-pro'), 'Kling 3.0 Omni Pro');
     assert.equal(ctx.videoModelDisplayLabel('soonstudio', 'alibaba:happywan@0'), 'HappyWan');
     assert.equal(ctx.videoModelDisplayLabel('soonstudio', 'bytedance/seedance-2.5-flash'), 'Seedance 2.5 Flash');
     assert.equal(ctx.videoModelDisplayLabel('grsai', 'happywan'), 'happywan');
     assert.equal(ctx.videoModelDisplayLabel('grsai', 'minimax-h3'), 'minimax-h3');
+    assert.equal(ctx.videoModelDisplayLabel('grsai', 'wan-3.0'), 'wan-3.0');
+    assert.equal(ctx.videoModelDisplayLabel('soonstudio', 'klingai:kling-video@3-omni'), 'klingai:kling-video@3-omni');
+    assert.equal(ctx.videoModelDisplayLabel('soonstudio', 'klingai:kling-video@4.5-preview'), 'klingai:kling-video@4.5-preview');
+    assert.equal(smartCanvasSrc.includes('klingai:kling-video@3-omni'), false);
+    assert.equal(smartCanvasSrc.includes('klingai:kling-video@4.5-preview'), false);
 
     const html = ctx.renderVideoModelControl([
-        'klingai:kling-video@4.5-preview',
+        'klingai:kling-video@4.0',
+        'klingai:kling-video@o3-pro',
         'alibaba:happywan@0',
         'bytedance/seedance-2.5-flash',
     ]);
-    assert.match(html, /data-smart-value="klingai:kling-video@4\.5-preview"[^>]*><span>Kling 4\.5 Preview<\/span></);
+    assert.match(html, /data-smart-value="klingai:kling-video@4\.0"[^>]*><span>Kling 4\.0<\/span></);
+    assert.match(html, /data-smart-value="klingai:kling-video@o3-pro"[^>]*><span>Kling 3\.0 Omni Pro<\/span></);
     assert.match(html, /data-smart-value="alibaba:happywan@0"[^>]*><span>HappyWan<\/span></);
     assert.match(html, /data-smart-value="bytedance\/seedance-2\.5-flash"[^>]*><span>Seedance 2\.5 Flash<\/span></);
 });
@@ -112,17 +121,29 @@ test('renderVideoResolutionControl shows model-specific resolutions and clears u
     const grsaiHwHtml = ctxGrsaiHw.renderVideoResolutionControl();
     assert.match(grsaiHwHtml, /自动 \(720P\)/);
 
-    // Kling 4.5 Preview -> 480p / 1080p
+    // Kling 4.0 -> 720p / 1080p / 4k (clears 480p if selected)
     const ctxKling = createHarness({
         videoProvider: 'soonstudio',
-        videoModel: 'klingai:kling-video@4.5-preview',
-        videoResolution: '720p',
+        videoModel: 'klingai:kling-video@4.0',
+        videoResolution: '480p',
     });
     const klingHtml = ctxKling.renderVideoResolutionControl();
     assert.equal(ctxKling.settings.videoResolution, '');
-    assert.match(klingHtml, /data-smart-value="480p"/);
+    assert.match(klingHtml, /data-smart-value="720p"/);
     assert.match(klingHtml, /data-smart-value="1080p"/);
-    assert.doesNotMatch(klingHtml, /data-smart-value="720p"/);
+    assert.match(klingHtml, /data-smart-value="4k"/);
+    assert.doesNotMatch(klingHtml, /data-smart-value="480p"/);
+
+    // Grsai wan-3.0 -> 自动 (720P), 480p, 720p, 1080p
+    const ctxWan3 = createHarness({
+        videoProvider: 'grsai',
+        videoModel: 'wan-3.0',
+        videoResolution: '',
+    });
+    const wan3Html = ctxWan3.renderVideoResolutionControl();
+    assert.match(wan3Html, /自动 \(720P\)/);
+    assert.match(wan3Html, /data-smart-value="480p"/);
+    assert.match(wan3Html, /data-smart-value="1080p"/);
 
     // Seedance 2.5 Flash -> 480p / 720p (no 1080p)
     const ctxSeedance = createHarness({
@@ -160,15 +181,24 @@ test('videoModelDurationSpec & renderVideoDurationControl clamp duration limits 
     assert.match(hwHtml, /min="2" max="45"/);
     assert.match(hwHtml, /data-smart-value="45"/);
 
-    // kling 4.5 -> 3..45s
+    // kling o3-pro -> 3..15s; wan-3.0 -> 2..30s
     const ctxKl = createHarness({
         videoProvider: 'soonstudio',
-        videoModel: 'klingai:kling-video@4.5-preview',
+        videoModel: 'klingai:kling-video@o3-pro',
         videoDuration: 1,
     });
     const klHtml = ctxKl.renderVideoDurationControl();
     assert.equal(ctxKl.settings.videoDuration, 3);
-    assert.match(klHtml, /min="3" max="45"/);
+    assert.match(klHtml, /min="3" max="15"/);
+
+    const ctxWan3Dur = createHarness({
+        videoProvider: 'grsai',
+        videoModel: 'wan-3.0',
+        videoDuration: 40,
+    });
+    const wan3DurHtml = ctxWan3Dur.renderVideoDurationControl();
+    assert.equal(ctxWan3Dur.settings.videoDuration, 30);
+    assert.match(wan3DurHtml, /min="2" max="30"/);
 
     // seedance-2.5-flash -> 4..30s
     const ctxSd = createHarness({
@@ -181,10 +211,10 @@ test('videoModelDurationSpec & renderVideoDurationControl clamp duration limits 
     assert.match(sdHtml, /min="4" max="30"/);
 });
 
-test('smart-canvas.html bumps smart-canvas.js cache version and runApiVideoGeneration uses durSpec & happywan 10 audios', () => {
+test('smart-canvas.html bumps smart-canvas.js cache version and runApiVideoGeneration uses durSpec & happywan 10 / seedance-2.5 5 audios', () => {
     assert.match(smartCanvasHtml, /smart-canvas\.js\?v=[0-9.]+/);
     assert.match(smartCanvasSrc, /videoModelDurationSpec\(runSettings\.videoModel,\s*runSettings\.videoResolution,\s*runSettings\.videoProvider\)/);
-    assert.match(smartCanvasSrc, /happywan\/i\.test\(runSettings\.videoModel \|\| ''\) \? 10 : 3/);
+    assert.match(smartCanvasSrc, /happywan\/i\.test\(runSettings\.videoModel \|\| ''\) \? 10 : \(\/seedance-2\\\.5\|wan-3\/i\.test\(runSettings\.videoModel \|\| ''\) \? 5 : 3\)/);
     assert.match(smartCanvasSrc, /function renderApiVideoParams\(\)[\s\S]*?renderVideoCapabilityToggles\(settings\.videoProvider,\s*settings\.videoModel\)/);
     assert.match(smartCanvasSrc, /function renderVolcengineVideoParams\(\)[\s\S]*?renderVideoCapabilityToggles\('volcengine',\s*settings\.videoModel\)/);
     assert.match(smartCanvasSrc, /const caps = videoModelCapabilities\(runSettings\.videoProvider \|\| 'comfly',\s*runSettings\.videoModel \|\| 'veo3-fast'\)/);
@@ -194,19 +224,28 @@ test('smart-canvas.html bumps smart-canvas.js cache version and runApiVideoGener
 test('videoModelCapabilities and renderVideoCapabilityToggles adapt switches per provider and model', () => {
     const ctx = createHarness();
 
-    // SoonStudio Kling 4.5 Preview -> ONLY 首尾帧
-    const klingCaps = ctx.videoModelCapabilities('soonstudio', 'klingai:kling-video@4.5-preview');
+    // SoonStudio Kling 3.0 Pro (Runware generic) -> 生成音频 + 全能参考 + 首尾帧
+    const klingCaps = ctx.videoModelCapabilities('soonstudio', 'klingai:kling-video@3-pro');
     assert.equal(klingCaps.frameRoles, true);
-    assert.equal(klingCaps.generateAudio, false);
+    assert.equal(klingCaps.generateAudio, true);
     assert.equal(klingCaps.enhancePrompt, false);
     assert.equal(klingCaps.enableUpsample, false);
-    assert.equal(klingCaps.multimodal, false);
+    assert.equal(klingCaps.multimodal, true);
     assert.equal(klingCaps.cameraFixed, false);
     assert.equal(klingCaps.watermark, false);
     assert.equal(klingCaps.trustedAsset, false);
-    const klingToggles = ctx.renderVideoCapabilityToggles('soonstudio', 'klingai:kling-video@4.5-preview');
+    const klingToggles = ctx.renderVideoCapabilityToggles('soonstudio', 'klingai:kling-video@3-pro');
     assert.match(klingToggles, /videoUseFrameRoles/);
-    assert.doesNotMatch(klingToggles, /videoGenerateAudio|videoEnhancePrompt|videoEnableUpsample|videoCameraFixed|videoWatermark|videoMultimodal|videoTrustedAsset/);
+    assert.match(klingToggles, /videoGenerateAudio/);
+    assert.match(klingToggles, /videoMultimodal/);
+    assert.doesNotMatch(klingToggles, /videoEnhancePrompt|videoEnableUpsample|videoCameraFixed|videoWatermark|videoTrustedAsset/);
+
+    // SoonStudio non-Runware kling-4.0 -> v1_videos route & capabilities
+    assert.equal(ctx.soonStudioVideoRouteForUi('soonstudio', 'kling-4.0'), 'v1_videos');
+    const k4DefaultCaps = ctx.videoModelCapabilities('soonstudio', 'kling-4.0');
+    assert.equal(k4DefaultCaps.generateAudio, true);
+    assert.equal(k4DefaultCaps.supportsVideoInput, true);
+    assert.equal(k4DefaultCaps.supportsAudioInput, false);
 
     // SoonStudio HappyWan -> 生成音频 + 全能参考 + 首尾帧
     const soonHwToggles = ctx.renderVideoCapabilityToggles('soonstudio', 'alibaba:happywan@0');
@@ -244,7 +283,10 @@ test('videoModelCapabilities and renderVideoCapabilityToggles adapt switches per
     assert.match(sdToggles, /videoUseFrameRoles/);
     assert.doesNotMatch(sdToggles, /videoEnhancePrompt|videoEnableUpsample|videoCameraFixed|videoWatermark|videoTrustedAsset/);
 
-    // Grsai MiniMax H3 -> 提示词增强 + 首尾帧
+    // Grsai MiniMax H3 -> 提示词增强 + 首尾帧 + 支持音频参考输入
+    const mmCaps = ctx.videoModelCapabilities('grsai', 'minimax-h3');
+    assert.equal(mmCaps.supportsAudioInput, true);
+    assert.equal(mmCaps.supportsVideoInput, false);
     const mmToggles = ctx.renderVideoCapabilityToggles('grsai', 'minimax-h3');
     assert.match(mmToggles, /videoEnhancePrompt/);
     assert.match(mmToggles, /videoUseFrameRoles/);
@@ -375,7 +417,7 @@ test('HappyWan supports auto duration, Kling 4.0 preserves 4k selection, and vid
         videoInputMode: 'auto',
     });
     assert.equal(modeCtx.renderVideoInputModeControl('soonstudio', 'klingai:kling-video@4.0', 0), '');
-    assert.equal(modeCtx.renderVideoInputModeControl('soonstudio', 'klingai:kling-video@4.5-preview', 1), '');
+    assert.equal(modeCtx.renderVideoInputModeControl('soonstudio', 'klingai:kling-video@o3-pro', 1), '');
     assert.equal(modeCtx.renderVideoInputModeControl('grsai', 'happywan', 1), '');
 
     for (const modelId of ['klingai:kling-video@4.0', 'klingai:kling-video@4.0-flash', 'alibaba:happywan@0', 'bytedance/seedance-2.5-flash']) {

@@ -125,10 +125,13 @@ test('clampSmartSettingsForCurrentModel preserves 1.5k/3k/8k when supported, def
     assert.equal(s8k.resolution, '8k');
     assert.equal(s8k.quality, 'high');
 
-    // Preserve 3k & 1.5k for seedream-v5.5
-    const s3k = { engine: 'api', apiKind: 'image', provider_id: 'comfly', model: 'seedream-v5.5', resolution: '3k' };
+    // Preserve 1.5k and clamp out-of-enum 3k down to 2k for seedream-v5.5
+    const s15k = { engine: 'api', apiKind: 'image', provider_id: 'soonstudio', model: 'seedream-v5.5', resolution: '1.5k' };
+    ctx.clampSmartSettingsForCurrentModel(s15k);
+    assert.equal(s15k.resolution, '1.5k');
+    const s3k = { engine: 'api', apiKind: 'image', provider_id: 'soonstudio', model: 'seedream-v5.5', resolution: '3k' };
     ctx.clampSmartSettingsForCurrentModel(s3k);
-    assert.equal(s3k.resolution, '3k');
+    assert.equal(s3k.resolution, '2k');
 
     // Clamp unsupported 8k down to 2k default on standard model
     const sClamp = { engine: 'api', apiKind: 'image', provider_id: 'comfly', model: 'seedream-v5-pro', resolution: '8k' };

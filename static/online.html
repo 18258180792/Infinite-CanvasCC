@@ -477,11 +477,13 @@
             else if(proto === 'apimart') endpointTag = 'APIMart /v1/images/generations';
             else if(isGpt2 || isGpt1 || isDalle2) endpointTag = '文生图 /generations · 改图 /edits';
 
-            const isExtendedGptQuality = isGpt2 && /(sunburst|flare|vip)/i.test(ml);
+            const isGrsai = reqMode === 'grsai' || String(p.id || '').toLowerCase() === 'grsai' || base.includes('grsaiapi.com') || base.includes('grsai.dakka.com.cn');
+            const isExtendedGptQuality = isGpt2 && (isGrsai ? ml === 'gpt-image-2.5-sunburst' : /(sunburst|flare|vip)/i.test(ml));
             const isSoonStudioGpt26Ratio = isSoonStudio && ml === 'gpt-image-2.6';
+            const isSoonStudioGpt26Sunburst = isSoonStudio && (ml === 'gpt-image-2.6-sunburst' || ml === 'gpt-image-2.6-flare');
             const isSoonStudioNb3 = isSoonStudio && ml.includes('nano-banana-3');
             if(isSoonStudioNb3) endpointTag = '文生图 /generations · 改图 /edits';
-            const maxRefs = isPureT2I ? 0 : (isSingleRef ? 1 : (reqMode === 'openai-video-proxy' ? 6 : (isSoonStudioNb3 ? 14 : MAX_REFERENCE_SLOTS)));
+            const maxRefs = isPureT2I ? 0 : (isSingleRef ? 1 : (reqMode === 'openai-video-proxy' ? 6 : (isSoonStudioNb3 ? 14 : (isSoonStudioGpt26Sunburst ? 16 : (isSoonStudioGpt26Ratio ? 9 : ((isSoonStudio && isSeedream) ? 10 : MAX_REFERENCE_SLOTS))))));
             let qualityMode = 'none';
             if(isDalle3) qualityMode = 'dalle3';
             else if(isExtendedGptQuality) qualityMode = 'gpt-extended';
@@ -492,11 +494,26 @@
 
             let resolutions = ['1k', '2k', '4k', 'custom'];
             let defaultRes = '1k';
-            if(isSeedreamFlash){
+            if(ml.endsWith('-4k-cl') || ml.endsWith('-4k-vip') || (isGrsai && ml.endsWith('-4k'))){
+                resolutions = ['4k'];
+                defaultRes = '4k';
+            } else if(ml.endsWith('-2k-cl') || ml.endsWith('-2k-vip') || (isGrsai && ml.endsWith('-2k'))){
+                resolutions = ['2k'];
+                defaultRes = '2k';
+            } else if(ml === 'nano-banana-2-cl' || ml.endsWith('-1k-cl') || ml.endsWith('-1k-vip') || (isGrsai && ml.endsWith('-1k'))){
+                resolutions = ['1k'];
+                defaultRes = '1k';
+            } else if(isGrsai && ml === 'nano-banana-pro-vip'){
+                resolutions = ['1k', '2k'];
+                defaultRes = '2k';
+            } else if(isGrsai && (ml === 'gpt-image-2' || ml === 'gpt-image-2.5' || ml === 'gpt-image-2.6')){
+                resolutions = ['auto', '1k'];
+                defaultRes = '1k';
+            } else if(isSeedreamFlash){
                 resolutions = ['1k', '1.5k', '2k'];
                 defaultRes = '2k';
             } else if(isSoonStudio && isSeedream){
-                if(ml.includes('v5.5')) resolutions = ['1k', '1.5k', '2k', '3k', '4k'];
+                if(ml.includes('v5.5')) resolutions = ['1k', '1.5k', '2k'];
                 else if(ml.includes('4k')) resolutions = ['1k', '2k', '4k'];
                 else resolutions = ['1k', '2k'];
                 defaultRes = '2k';
@@ -538,7 +555,6 @@
                     ? uiText('支持 1 张参考图 · 自动转换为 OpenAI 要求的方形 RGBA PNG', '1 reference image · auto-converted to square RGBA PNG')
                     : uiText(`支持最多 ${maxRefs} 张参考图 · PNG/JPG/WEBP 直传，GIF/BMP/AVIF 自动无损转码`, `Up to ${maxRefs} refs · PNG/JPG/WEBP + auto GIF/BMP/AVIF transcoding`));
 
-            const isGrsai = reqMode === 'grsai' || String(p.id || '').toLowerCase() === 'grsai' || base.includes('grsaiapi.com') || base.includes('grsai.dakka.com.cn');
             let outputFormats = [];
             let supportsGifTiming = false;
             let gifMaxFrames = 0;
@@ -556,6 +572,8 @@
                     outputFormats = ['png', 'jpeg', 'webp', 'gif'];
                     supportsGifTiming = true;
                     gifMaxFrames = 64;
+                } else if(isSeedream){
+                    outputFormats = ['png', 'jpeg'];
                 } else if(ml.includes('nano-banana-3')){
                     outputFormats = ['png', 'jpeg', 'webp', 'svg'];
                 }

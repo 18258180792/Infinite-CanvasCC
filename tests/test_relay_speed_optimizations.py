@@ -95,7 +95,8 @@ class RelaySpeedOptimizationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests_seen[0].url.path, "/v1/images/edits")
         body = json.loads(requests_seen[0].content)
         self.assertEqual(body["model"], "seedream-v5.5")
-        self.assertEqual(body["resolution"], "4k")
+        self.assertEqual(body["resolution"], "2k")
+        self.assertEqual(body["mode"], "image-to-image")
         self.assertEqual(body["imageUrls"], ["https://cdn.example.test/ref.jpg"])
 
     def test_media_reference_to_url_uses_local_remote_cache_for_soonstudio_links(self):

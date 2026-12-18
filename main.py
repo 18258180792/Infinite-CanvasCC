@@ -3378,6 +3378,7 @@ class OnlineImageRequest(BaseModel):
     output_format: str = ""
     frame_count: Optional[int] = None
     frame_duration_ms: Optional[int] = None
+    background: str = ""
     n: int = 1
     reference_images: List[AIReference] = []
     operation: str = ""
@@ -3668,7 +3669,7 @@ async def report_canvas_task_progress(
 class CanvasVideoRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=VIDEO_PROMPT_MAX_LENGTH)
     provider_id: str = "comfly"
-    model: str = "veo3-fast"
+    model: str = ""
     duration: Union[int, str] = 5
     aspect_ratio: str = "16:9"
     resolution: str = ""
@@ -6678,6 +6679,7 @@ def provider_protocol(provider):
 # 单模型可覆盖的协议（仅 OpenAI / Gemini，二者可共用同一站点的 Base URL + Key）
 PER_MODEL_PROTOCOL_OPTIONS = {"openai", "gemini"}
 SOONSTUDIO_MODEL_ROUTE_OPTIONS = {
+    "soonstudio-v1",
     "soonstudio-v2",
     "soonstudio-kling",
     "soonstudio-vidu",
@@ -12018,6 +12020,20 @@ def soonstudio_seedream_reference_url(ref, max_size=1536):
             raise HTTPException(status_code=400, detail="SoonStudio Seedream 参考图无法读取或压缩，请换用有效图片。") from exc
     return reference_to_data_url(ref, max_size=max_size)
 
+async def soonstudio_gpt26_reference_url(ref, max_size=1536) -> str:
+    value = str((ref or {}).get("url") or "").strip()
+    if value.startswith(("http://", "https://")):
+        return soonstudio_seedream_reference_url(ref, max_size=max_size)
+    if _private_cloud_upload_url() and value.startswith(("/output/", "/assets/", "/api/storage-files/")):
+        try:
+            uploaded = await upload_local_video_to_cloud(value, service="private")
+            pub_url = str((uploaded or {}).get("url") or "").strip()
+            if pub_url.startswith("https://"):
+                return pub_url
+        except Exception as exc:
+            LOG.warning("soonstudio_gpt26_private_upload_fallback url=%s err=%s", value, exc)
+    return await asyncio.to_thread(soonstudio_seedream_reference_url, ref, max_size)
+
 def modelscope_image_url(value, max_size=1536):
     if not value:
         return value
@@ -13741,27 +13757,69 @@ def normalize_gpt_image_2_size(size):
     width, height = parse_size_pair(size)
     if not width or not height:
         return size or "auto"
-    # 已在 GPT 支持范围内（长边≤3840 且 总像素≤约829万）的尺寸原样返回，不做任何改动。
-    if max(width, height) <= GPT_IMAGE2_MAX_EDGE and width * height <= GPT_IMAGE2_MAX_PIXELS:
+    if (
+        width % 16 == 0
+        and height % 16 == 0
+        and max(width, height) <= GPT_IMAGE2_MAX_EDGE
+        and GPT_IMAGE2_MIN_PIXELS <= width * height <= GPT_IMAGE2_MAX_PIXELS
+        and max(width, height) <= 3 * min(width, height)
+    ):
         return f"{width}x{height}"
-    # 超限时按比例等比缩小到 GPT 上限，保持原始宽高比（例如 4096x4096 → ~2864x2864，仍是 1:1）。
-    ratio = width / height
-    if ratio > 3:
-        width = height * 3
-    elif ratio < 1 / 3:
-        height = width * 3
-    scale = min(
+    w = float(width)
+    h = float(height)
+    if w > h * 3.0:
+        w = h * 3.0
+    elif h > w * 3.0:
+        h = w * 3.0
+    scale_down = min(
         1.0,
-        GPT_IMAGE2_MAX_EDGE / max(width, height),
-        (GPT_IMAGE2_MAX_PIXELS / max(1, width * height)) ** 0.5,
+        GPT_IMAGE2_MAX_EDGE / max(1.0, w, h),
+        (GPT_IMAGE2_MAX_PIXELS / max(1.0, w * h)) ** 0.5,
     )
-    width = max(16, int((width * scale) // 16) * 16)
-    height = max(16, int((height * scale) // 16) * 16)
-    if width * height < GPT_IMAGE2_MIN_PIXELS:
-        grow = (GPT_IMAGE2_MIN_PIXELS / max(1, width * height)) ** 0.5
-        width = int((width * grow + 15) // 16) * 16
-        height = int((height * grow + 15) // 16) * 16
-    return f"{width}x{height}"
+    w *= scale_down
+    h *= scale_down
+    if w * h < GPT_IMAGE2_MIN_PIXELS:
+        grow = (GPT_IMAGE2_MIN_PIXELS / max(1.0, w * h)) ** 0.5
+        w *= grow
+        h *= grow
+        edge_cap = min(1.0, GPT_IMAGE2_MAX_EDGE / max(1.0, w, h))
+        w *= edge_cap
+        h *= edge_cap
+    wi = max(16, int(round(w / 16.0)) * 16)
+    hi = max(16, int(round(h / 16.0)) * 16)
+    wi = min(GPT_IMAGE2_MAX_EDGE, wi)
+    hi = min(GPT_IMAGE2_MAX_EDGE, hi)
+    if wi > 3 * hi:
+        cand = 3 * hi
+        if cand * hi >= GPT_IMAGE2_MIN_PIXELS:
+            wi = cand
+        else:
+            hi = min(GPT_IMAGE2_MAX_EDGE, ((wi + 47) // 48) * 16)
+    elif hi > 3 * wi:
+        cand = 3 * wi
+        if wi * cand >= GPT_IMAGE2_MIN_PIXELS:
+            hi = cand
+        else:
+            wi = min(GPT_IMAGE2_MAX_EDGE, ((hi + 47) // 48) * 16)
+    while wi * hi > GPT_IMAGE2_MAX_PIXELS:
+        if wi >= hi and wi > 16 and (wi - 16) * 3 >= hi:
+            wi -= 16
+        elif hi > 16 and (hi - 16) * 3 >= wi:
+            hi -= 16
+        else:
+            wi = max(16, wi - 16)
+            hi = max(16, hi - 16)
+    while wi * hi < GPT_IMAGE2_MIN_PIXELS:
+        if wi <= hi and wi + 16 <= GPT_IMAGE2_MAX_EDGE and (wi + 16) <= 3 * hi:
+            wi += 16
+        elif hi + 16 <= GPT_IMAGE2_MAX_EDGE and (hi + 16) <= 3 * wi:
+            hi += 16
+        else:
+            wi = min(GPT_IMAGE2_MAX_EDGE, wi + 16)
+            hi = min(GPT_IMAGE2_MAX_EDGE, hi + 16)
+            if wi * hi >= GPT_IMAGE2_MIN_PIXELS:
+                break
+    return f"{wi}x{hi}"
 
 def gpt_image_2_size_error_message(size):
     width, height = parse_size_pair(size)
@@ -15561,13 +15619,16 @@ async def generate_runninghub_video(payload, provider):
 
 def grsai_image_size(resolution="", model="", size=""):
     """Normalize the Grsai native imageSize enum from the canvas choice."""
+    model_value = str(model or "").strip().lower()
+    if model_value.endswith(("-4k-cl", "-4k-vip", "-4k")):
+        return "4K"
+    if model_value.endswith(("-2k-cl", "-2k-vip", "-2k")):
+        return "2K"
+    if model_value == "nano-banana-2-cl" or model_value.endswith(("-1k-cl", "-1k-vip", "-1k")):
+        return "1K"
     value = str(resolution or "").strip().lower()
     if value in {"1k", "2k", "4k"}:
         return value.upper()
-    model_value = str(model or "").strip().lower()
-    for candidate in ("4k", "2k", "1k"):
-        if model_value.endswith(f"-{candidate}") or model_value.endswith(f"-{candidate}-cl"):
-            return candidate.upper()
     width, height = parse_size_pair(size)
     pixels = (width or 0) * (height or 0)
     if max(width or 0, height or 0) >= 2800 or pixels >= 7_000_000:
@@ -15629,6 +15690,30 @@ def soonstudio_nano_banana_3_image_size(resolution="", size=""):
         return "2K"
     return "1K"
 
+SOONSTUDIO_NANO_BANANA_3_BASE_1K_SIZES = {
+    "1:1": (1024, 1024),
+    "2:3": (848, 1264),
+    "3:2": (1264, 848),
+    "3:4": (896, 1200),
+    "4:3": (1200, 896),
+    "4:5": (928, 1152),
+    "5:4": (1152, 928),
+    "9:16": (768, 1376),
+    "16:9": (1376, 768),
+    "21:9": (1584, 672),
+    "1:4": (512, 2048),
+    "4:1": (2048, 512),
+    "1:8": (384, 3072),
+    "8:1": (3072, 384),
+}
+
+def soonstudio_nano_banana_3_pixel_size(aspect_ratio: str, image_size: str) -> str:
+    ratio = str(aspect_ratio or "1:1").strip()
+    base_w, base_h = SOONSTUDIO_NANO_BANANA_3_BASE_1K_SIZES.get(ratio, (1024, 1024))
+    tier = str(image_size or "1K").strip().upper()
+    mult = {"1K": 1, "2K": 2, "4K": 4, "8K": 8}.get(tier, 1)
+    return f"{base_w * mult}x{base_h * mult}"
+
 def supported_image_output_formats(provider, model=""):
     ml = str(model or "").strip().lower()
     if is_grsai_provider(provider) or effective_image_request_mode(provider, model) == "grsai":
@@ -15640,6 +15725,8 @@ def supported_image_output_formats(provider, model=""):
     if is_soonstudio_provider(provider):
         if is_soonstudio_runware_image_model(model, provider) or is_soonstudio_fal_model(model, provider):
             return ("png", "jpeg", "webp")
+        if "seedream" in ml:
+            return ("png", "jpeg")
         if ml in {"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"}:
             return ("png", "jpeg", "webp", "gif", "svg")
         if ml == "gpt-image-2.6":
@@ -15690,7 +15777,7 @@ def _grsai_error_payload(response):
         return data
     return None
 
-async def generate_grsai_provider_image(prompt, size, model, reference_images=None, provider=None, aspect_ratio="", resolution="", quality="", output_format=""):
+async def generate_grsai_provider_image(prompt, size, model, reference_images=None, provider=None, aspect_ratio="", resolution="", quality="", output_format="", background=""):
     """Use Grsai's native /v1/api/generate contract."""
     provider = provider or {}
     base_url = (provider.get("base_url") or "").rstrip("/")
@@ -15717,15 +15804,22 @@ async def generate_grsai_provider_image(prompt, size, model, reference_images=No
             if size_str.lower() in {"", "auto"}:
                 body["aspectRatio"] = "1024x1024"
             else:
-                body["aspectRatio"] = normalize_gpt_image_2_size(size_str)
+                norm_px = normalize_gpt_image_2_size(size_str)
+                body["aspectRatio"] = norm_px if parse_size_pair(norm_px)[0] else "1024x1024"
             q = str(quality or "").strip().lower()
-            if q in {"low", "medium", "high", "xhigh", "max"}:
+            allowed_q = {"low", "medium", "high", "xhigh", "max"} if model_value.lower() == "gpt-image-2.5-sunburst" else {"low", "medium", "high"}
+            if q in allowed_q:
                 body["quality"] = q
+            elif q in {"xhigh", "max"}:
+                body["quality"] = "high"
         else:
             body["aspectRatio"] = grsai_aspect_ratio(size, aspect_ratio, model_value)
         norm_output_format = normalize_image_output_format(provider, model_value, output_format)
         if norm_output_format:
             body["outputFormat"] = norm_output_format
+        norm_bg = str(background or "").strip().lower()
+        if norm_bg in {"auto", "transparent", "opaque"}:
+            body["background"] = norm_bg
     else:
         body["aspectRatio"] = grsai_aspect_ratio(size, aspect_ratio, model_value)
         body["imageSize"] = grsai_image_size(resolution, model_value, size)
@@ -15892,7 +15986,7 @@ async def generate_chat_completions_provider_image(prompt, size, model, referenc
             detail=f"对话生图接口未返回可识别的图片链接或 Base64{f'：{preview}' if preview else ''}",
         )
 
-async def generate_ai_image(prompt, size, quality, model, reference_images=None, provider_id="comfly", aspect_ratio="", resolution="", output_format="", frame_count=None, frame_duration_ms=None):
+async def generate_ai_image(prompt, size, quality, model, reference_images=None, provider_id="comfly", aspect_ratio="", resolution="", output_format="", frame_count=None, frame_duration_ms=None, background=""):
     provider = get_api_provider(provider_id)
     if is_tudou_provider(provider):
         model = tudou_image_model_for_request(model)
@@ -15912,7 +16006,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
     if image_request_mode == "grsai":
         return await generate_grsai_provider_image(
             prompt, size, model, reference_images, provider, aspect_ratio, resolution,
-            quality=quality, output_format=output_format,
+            quality=quality, output_format=output_format, background=background,
         )
     if effective_protocol(provider, model) == "gemini" and not apimart_gemini_uses_generations(provider, model):
         return await generate_gemini_provider_image(prompt, size, model, reference_images, provider, aspect_ratio, resolution)
@@ -15988,7 +16082,10 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
         )
     is_soonstudio_seedream = is_soonstudio and ("seedream" in model_lower)
     is_soonstudio_gpt26_ratio = is_soonstudio and model_lower == "gpt-image-2.6"
+    is_soonstudio_gpt2_sunburst = is_soonstudio and model_lower in {"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"}
     is_soonstudio_nano_banana_3 = is_soonstudio and ("nano-banana-3" in model_lower)
+    raw_bg = str(background or "").strip().lower()
+    norm_background = raw_bg if raw_bg in {"auto", "transparent", "opaque"} else ""
     norm_output_format = normalize_image_output_format(provider, model, output_format) if is_soonstudio else ""
     norm_frame_count, norm_frame_duration_ms = (
         normalize_soonstudio_gif_params(model, frame_count, frame_duration_ms)
@@ -16002,12 +16099,16 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
         raise HTTPException(status_code=400, detail="SoonStudio Seedream 最多支持 10 张参考图，请减少后重试。")
     soon_nb3_ratio = ""
     soon_nb3_image_size = ""
+    soon_nb3_size = ""
     if is_soonstudio_nano_banana_3:
+        if mask_refs:
+            raise HTTPException(status_code=400, detail="SoonStudio gemini-nano-banana-3 的 JSON 编辑接口未声明蒙版支持，请移除蒙版或改用 gpt-image-2.6-sunburst 后重试。")
         if len(image_refs) > 14:
             raise HTTPException(status_code=400, detail="SoonStudio gemini-nano-banana-3 最多支持 14 张参考图，请减少后重试。")
         quality = ""
         soon_nb3_ratio = _snap_ratio_to_allowed(size, aspect_ratio, GRSAI_NANO_BANANA_2_ASPECT_RATIOS, allow_auto=False)
         soon_nb3_image_size = soonstudio_nano_banana_3_image_size(resolution, size)
+        soon_nb3_size = soonstudio_nano_banana_3_pixel_size(soon_nb3_ratio, soon_nb3_image_size)
     if is_soonstudio_gpt26_ratio:
         if mask_refs:
             raise HTTPException(status_code=400, detail="SoonStudio gpt-image-2.6 不支持蒙版局部编辑，请改用 gpt-image-2.6-sunburst 或去除蒙版后重试。")
@@ -16015,6 +16116,8 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
             raise HTTPException(status_code=400, detail="SoonStudio gpt-image-2.6 最多支持 9 张参考图，请减少后重试。")
         size = soonstudio_gpt_image_26_ratio(size, aspect_ratio)
         quality = ""
+    elif is_soonstudio_gpt2_sunburst and len(image_refs) > 16:
+        raise HTTPException(status_code=400, detail=f"SoonStudio {model} 最多支持 16 张参考图，请减少后重试。")
     elif is_soonstudio and is_gpt2 and str(size or "").strip().lower() != "auto":
         size = normalize_gpt_image_2_size(size)
     if comfly_async and mask_refs:
@@ -16029,6 +16132,8 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
             data = {"model": model, "prompt": prompt, "size": size}
             if quality:
                 data["quality"] = quality
+            if is_soonstudio and norm_background:
+                data["background"] = norm_background
             if is_soonstudio_nano_banana_3:
                 data["n"] = "1"
                 data["aspect_ratio"] = soon_nb3_ratio
@@ -16057,19 +16162,15 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
         if is_soonstudio_seedream:
             requested_resolution = str(resolution or "").strip().lower()
             allowed_resolutions = {"1k", "2k"}
-            if model_lower == "dola-seedream-5.0-flash":
+            if model_lower == "dola-seedream-5.0-flash" or "v5.5" in model_lower:
                 allowed_resolutions.add("1.5k")
-            if "v5.5" in model_lower:
-                allowed_resolutions.update({"1.5k", "3k", "4k"})
             elif "4k" in model_lower:
                 allowed_resolutions.add("4k")
             if requested_resolution not in allowed_resolutions:
                 if not requested_resolution:
                     w, h = parse_size_pair(size)
                     edge = max(w or 0, h or 0)
-                    if edge >= 2800 and "3k" in allowed_resolutions:
-                        requested_resolution = "3k"
-                    elif edge >= 2800 and "4k" in allowed_resolutions:
+                    if edge >= 2800 and "4k" in allowed_resolutions:
                         requested_resolution = "4k"
                     elif 0 < edge <= 1280:
                         requested_resolution = "1k"
@@ -16079,13 +16180,18 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         requested_resolution = "2k"
                 else:
                     requested_resolution = "2k"
+            seedream_output_format = norm_output_format if norm_output_format in {"png", "jpeg"} else "jpeg"
             body = {
                 "model": model,
                 "prompt": prompt,
                 "resolution": requested_resolution,
-                "outputFormat": "jpeg",
+                "outputFormat": seedream_output_format,
                 "response_format": "url",
             }
+            if "v5.5" in model_lower:
+                body["mode"] = "image-to-image" if image_refs else "text-to-image"
+                if norm_background:
+                    body["background"] = norm_background
             if image_refs:
                 def _encode_seedream_refs(ms: int):
                     return [soonstudio_seedream_reference_url(ref, max_size=ms) for ref in image_refs]
@@ -16122,6 +16228,8 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 "size": size,
                 "n": 1,
             }
+            if norm_background:
+                body["background"] = norm_background
             if norm_output_format:
                 body["output_format"] = norm_output_format
                 if norm_output_format == "gif":
@@ -16130,19 +16238,26 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                     if norm_frame_duration_ms is not None:
                         body["frame_duration_ms"] = norm_frame_duration_ms
             if image_refs:
-                def _encode_gpt26_refs(ms: int):
-                    return [soonstudio_seedream_reference_url(ref, max_size=ms) for ref in image_refs]
+                initial_urls = [await soonstudio_gpt26_reference_url(ref, max_size=1536) for ref in image_refs]
+                body["images"] = initial_urls
+                body_size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                if body_size > SOONSTUDIO_SEEDREAM_MAX_REQUEST_BYTES:
+                    def _reencode_gpt26_non_https(ms: int):
+                        return [
+                            u if str(u or "").startswith(("http://", "https://")) else soonstudio_seedream_reference_url(ref, max_size=ms)
+                            for ref, u in zip(image_refs, initial_urls)
+                        ]
 
-                for max_size in (1536, 1024, 768):
-                    body["images"] = await asyncio.to_thread(_encode_gpt26_refs, max_size)
-                    body_size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-                    if body_size <= SOONSTUDIO_SEEDREAM_MAX_REQUEST_BYTES:
-                        break
-                else:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="SoonStudio gpt-image-2.6 参考图总量仍过大，请减少图片数量或改用公网图片链接。",
-                    )
+                    for max_size in (1024, 768):
+                        body["images"] = await asyncio.to_thread(_reencode_gpt26_non_https, max_size)
+                        body_size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                        if body_size <= SOONSTUDIO_SEEDREAM_MAX_REQUEST_BYTES:
+                            break
+                    else:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="SoonStudio gpt-image-2.6 参考图总量仍过大，请减少图片数量或改用公网图片链接。",
+                        )
             headers = api_headers(provider=provider, model=model, studio_task_id=studio_task_id)
             try:
                 response = await post_with_safe_proxy_fallback(
@@ -16292,33 +16407,62 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                 headers=api_headers(provider=provider, model=model, studio_task_id=studio_task_id),
                 json=body,
             )
-        elif is_soonstudio_nano_banana_3 and not image_refs and not mask_refs:
+        elif is_soonstudio_nano_banana_3:
             body = {
                 "model": model,
                 "prompt": prompt,
                 "n": 1,
-                "size": size,
+                "size": soon_nb3_size,
                 "aspect_ratio": soon_nb3_ratio,
                 "image_size": soon_nb3_image_size,
                 "response_format": "url",
             }
             if norm_output_format:
                 body["output_format"] = norm_output_format
-            response = await post_with_safe_proxy_fallback(
-                client,
-                gen_url,
-                provider=provider,
-                timeout=request_timeout,
-                params={"async": "true"},
-                headers=api_headers(provider=provider, model=model, studio_task_id=studio_task_id),
-                json=body,
-            )
+            if image_refs:
+                def _encode_nb3_refs(ms: int):
+                    return [soonstudio_seedream_reference_url(ref, max_size=ms) for ref in image_refs[:14]]
+
+                for max_size in (1536, 1024, 768, 512):
+                    body["image"] = await asyncio.to_thread(_encode_nb3_refs, max_size)
+                    body_size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    if body_size <= SOONSTUDIO_SEEDREAM_MAX_REQUEST_BYTES:
+                        break
+                else:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="SoonStudio gemini-nano-banana-3 参考图总量仍过大，请减少图片数量或改用公网图片链接。",
+                    )
+            headers = api_headers(provider=provider, model=model, studio_task_id=studio_task_id)
+            try:
+                response = await post_with_safe_proxy_fallback(
+                    client,
+                    edit_url if image_refs else gen_url,
+                    provider=provider,
+                    timeout=request_timeout,
+                    params={"async": "true"},
+                    headers=headers,
+                    json=body,
+                )
+            except (httpx.ProxyError, httpx.ConnectError) as exc:
+                raise HTTPException(status_code=502, detail="SoonStudio 无法建立连接（请求未送达上游，可检查网络或代理后重试）。") from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=502, detail="SoonStudio 提交连接中断，任务是否已受理无法确认；请先检查上游任务记录，避免直接重复提交。") from exc
+            if response.status_code >= 400:
+                LOG.warning(
+                    "soonstudio_nano_banana_3_request_failed endpoint=%s status=%s body=%s",
+                    "edits" if image_refs else "generations",
+                    response.status_code,
+                    response.text[:400],
+                )
         elif is_gpt_family and not image_refs and not mask_refs:
             body = {"model": model, "prompt": prompt}
             if size:
                 body["size"] = size
             if quality:
                 body["quality"] = quality
+            if is_soonstudio and norm_background:
+                body["background"] = norm_background
             if is_soonstudio and norm_output_format:
                 body["output_format"] = norm_output_format
                 if norm_output_format == "svg":
@@ -16365,7 +16509,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         return compact_multipart_image_bytes(fname, fbytes, fmime, is_mask=is_mask, force_square_png=is_dalle2 and not is_mask)
                     return fname, fbytes, fmime
 
-                ref_limit = 1 if is_dalle2 else (14 if is_soonstudio_nano_banana_3 else ONLINE_IMAGE_REFERENCE_MAX)
+                ref_limit = 1 if is_dalle2 else (14 if is_soonstudio_nano_banana_3 else (16 if is_soonstudio_gpt2_sunburst else ONLINE_IMAGE_REFERENCE_MAX))
                 for ref in image_refs[:ref_limit]:
                     ref_url = str(ref.get("url") or "").strip()
                     if ref_url.startswith("data:"):
@@ -19265,7 +19409,7 @@ async def probe_volcengine_auto_detect(client, base_url: str, api_key: str):
 def classify_upstream_model(mid):
     lc = str(mid or "").lower()
     video_keys = [
-        "veo", "sora", "wan2", "wanx", "wan-2", "happywan", "doubao-seedance", "seedance",
+        "veo", "sora", "wan2", "wanx", "wan-2", "wan-3", "happywan", "doubao-seedance", "seedance",
         "doubao-1", "kling", "hailuo", "minimax-h", "vidu", "luma/ray", "luma/dream",
         "ray-2", "pixverse", "higgsfield", "lightricks", "ltx-", "veed", "heygen",
         "video", "t2v-", "t2v/", "i2v-", "i2v/", "v2v", "s2v",
@@ -19775,6 +19919,7 @@ def _soonstudio_catalog_item_route_hint(mid: str, category: str) -> str:
     if category == "video":
         route = resolve_soonstudio_video_route({"base_url": "https://api.soonstudio.ai/v1"}, mid)
         route_map = {
+            "v1_videos": "soonstudio-v1",
             "v2_generic": "soonstudio-v2",
             "minimax_v2": "soonstudio-minimax-v2",
             "minimax_v1": "soonstudio-minimax-v1",
@@ -20237,6 +20382,7 @@ async def build_online_image_result(payload: OnlineImageRequest):
                 output_format=norm_output_format,
                 frame_count=norm_frame_count,
                 frame_duration_ms=norm_frame_duration_ms,
+                background=payload.background,
             )
         try:
             image_items = extract_images(raw_item) if isinstance(raw_item, dict) else [image_data]
@@ -22105,6 +22251,12 @@ async def query_video_task(payload: ImageTaskQueryRequest):
             raw = await _poll_once("POST", poll_url, poll_headers, json_body={"task_id": task_id})
             status_flag, urls, err_msg = _soonstudio_higgsfield_check(raw, origin)
             prefix = "soon_hf_"
+        elif route == "v1_videos":
+            poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/v1/videos/{urllib.parse.quote(task_id, safe='')}"
+            poll_url = _append_query_param_if_missing(poll_url, "language", "zh")
+            raw = await _poll_once("GET", poll_url, poll_headers)
+            status_flag, urls, err_msg = _soonstudio_v2_check(raw, origin)
+            prefix = "soon_v1_"
         else:
             poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/v2/videos/generations/{urllib.parse.quote(task_id, safe='')}"
             poll_url = _append_query_param_if_missing(poll_url, "language", "zh")
@@ -22646,15 +22798,37 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
     """返回某平台/引擎的图像生成参数字段定义。客户端按 type 动态渲染并回填到生成请求。
     字段 key 直接对应 OnlineImageRequest 的字段名（size/quality/n/reference_images）。"""
     model_lower = str(model or "").strip().lower()
+    is_grsai = engine == "api" and (is_grsai_provider(provider) or effective_image_request_mode(provider, model) == "grsai")
+    is_soon = engine == "api" and is_soonstudio_provider(provider)
     gpt_auto_size = engine == "api" and is_gpt_image_family_model(model)
     is_dalle3 = engine == "api" and is_dalle3_model(model)
     is_dalle2 = engine == "api" and is_dalle2_model(model)
     is_seedream_flash = "dola-seedream-5.0-flash" in model_lower
-    is_soonstudio_nb3 = engine == "api" and is_soonstudio_provider(provider) and "nano-banana-3" in model_lower
-    if is_seedream_flash:
+    is_soonstudio_nb3 = is_soon and "nano-banana-3" in model_lower
+    is_soonstudio_seedream = is_soon and "seedream" in model_lower
+    is_soonstudio_gpt26_ratio = is_soon and model_lower == "gpt-image-2.6"
+    is_soonstudio_gpt2_sunburst = is_soon and model_lower in {"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"}
+    if model_lower.endswith(("-4k-cl", "-4k-vip")) or (is_grsai and model_lower.endswith("-4k")):
+        image_resolutions = [{"value": "4k", "label": "4K"}]
+    elif model_lower.endswith(("-2k-cl", "-2k-vip")) or (is_grsai and model_lower.endswith("-2k")):
+        image_resolutions = [{"value": "2k", "label": "2K"}]
+    elif model_lower == "nano-banana-2-cl" or model_lower.endswith(("-1k-cl", "-1k-vip")) or (is_grsai and model_lower.endswith("-1k")):
+        image_resolutions = [{"value": "1k", "label": "1K"}]
+    elif is_grsai and model_lower == "nano-banana-pro-vip":
+        image_resolutions = [{"value": "1k", "label": "1K"}, {"value": "2k", "label": "2K"}]
+    elif is_grsai and model_lower in {"gpt-image-2", "gpt-image-2.5", "gpt-image-2.6"}:
+        image_resolutions = [{"value": "auto", "label": "自动"}, {"value": "1k", "label": "1K"}]
+    elif is_soonstudio_gpt26_ratio:
+        image_resolutions = [{"value": "auto", "label": "自动"}, {"value": "1k", "label": "1K"}]
+    elif is_seedream_flash or (is_soonstudio_seedream and "v5.5" in model_lower):
         image_resolutions = [
             {"value": "1k", "label": "1K"},
             {"value": "1.5k", "label": "1.5K"},
+            {"value": "2k", "label": "2K"},
+        ]
+    elif model_lower == "seedream-v5-pro" or (is_soonstudio_seedream and "4k" not in model_lower):
+        image_resolutions = [
+            {"value": "1k", "label": "1K"},
             {"value": "2k", "label": "2K"},
         ]
     elif is_soonstudio_nb3:
@@ -22669,6 +22843,8 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
         ([{"value": "1:1", "label": "1:1"}] if is_dalle2 else IMAGE_PARAM_RATIOS)
     )
     default_res = "auto" if gpt_auto_size else ("2k" if engine == "volcengine" or "seedream" in model_lower else "1k")
+    if image_resolutions and default_res not in {r["value"] for r in image_resolutions}:
+        default_res = image_resolutions[0]["value"]
     size_field = {
         "key": "size", "type": "size", "label": "尺寸",
         "ratios": ratios, "resolutions": image_resolutions,
@@ -22678,7 +22854,14 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
         "key": "n", "type": "int", "label": "数量", "control": "chips",
         "options": [1, 2, 3, 4], "default": 1,
     }
-    max_refs = 0 if (is_dalle3 or "z-image" in model_lower or "-t2i" in model_lower) else (1 if is_dalle2 or "kontext" in model_lower else (14 if is_soonstudio_nb3 else ONLINE_IMAGE_REFERENCE_MAX))
+    max_refs = (
+        0 if (is_dalle3 or "z-image" in model_lower or "-t2i" in model_lower) else
+        (1 if (is_dalle2 or "kontext" in model_lower) else
+         (14 if is_soonstudio_nb3 else
+          (16 if is_soonstudio_gpt2_sunburst else
+           (9 if is_soonstudio_gpt26_ratio else
+            (10 if is_soonstudio_seedream else ONLINE_IMAGE_REFERENCE_MAX)))))
+    )
     refs_field = {"key": "reference_images", "type": "refs", "label": "参考图", "max": max_refs}
 
     if engine == "runninghub":
@@ -23655,12 +23838,10 @@ def build_grsai_video_payload(payload: CanvasVideoRequest, requested_model: str)
             audio_urls.append(aud)
 
     if lower == "minimax-h3":
-        if payload.enhance_prompt:
-            body["promptSkill"] = True
-        if first_frame and not audio_urls:
+        body["promptSkill"] = bool(payload.enhance_prompt)
+        if first_frame and last_frame and not audio_urls:
             body["firstFrame"] = first_frame
-            if last_frame:
-                body["lastFrame"] = last_frame
+            body["lastFrame"] = last_frame
         else:
             if image_urls:
                 body["images"] = image_urls[:9]
@@ -23668,8 +23849,7 @@ def build_grsai_video_payload(payload: CanvasVideoRequest, requested_model: str)
                 body["audios"] = audio_urls[:3]
         return body
 
-    if payload.generate_audio:
-        body["audio"] = True
+    body["audio"] = bool(payload.generate_audio)
     video_limit = 5 if lower == "wan-3.0" else 10
     video_urls = []
     for raw_video in (payload.videos or [])[:video_limit]:
@@ -24080,6 +24260,7 @@ def resolve_soonstudio_video_route(provider: Optional[dict], model: str) -> str:
         "soonstudio-seedance": "seedance",
         "soonstudio-qwen": "qwen",
         "soonstudio-higgsfield": "higgsfield",
+        "soonstudio-v1": "v1_videos",
         "soonstudio-v2": "v2_generic",
     }
     if override in route_override_map:
@@ -24091,9 +24272,11 @@ def resolve_soonstudio_video_route(provider: Optional[dict], model: str) -> str:
     if is_soonstudio_openrouter_video_model(model, provider):
         return "openrouter"
     lower = str(model or "").strip().lower()
+    if lower == "kling-4.0":
+        return "v1_videos"
     if lower.startswith("higgsfield"):
         return "higgsfield"
-    if re.search(r"(^|[^a-z])kling([^a-z]|$)", lower) and lower != "kling-4.0":
+    if re.search(r"(^|[^a-z])kling([^a-z]|$)", lower):
         return "kling"
     if re.match(r"^vidu", lower) or re.search(r"viduq\d", lower):
         return "vidu"
@@ -24395,27 +24578,6 @@ async def soonstudio_video_media_url(value: str, is_image: bool = False) -> str:
         return encoded or ""
     uploaded = await upload_local_video_to_cloud(raw, "auto")
     return str((uploaded or {}).get("url") or "").strip()
-
-RUNWARE_KLING45_DIMENSIONS = {
-    "480p": {
-        "21:9": (976, 416),
-        "16:9": (848, 480),
-        "4:3": (720, 544),
-        "1:1": (640, 640),
-        "3:4": (544, 720),
-        "9:16": (480, 848),
-        "9:21": (480, 848),
-    },
-    "1080p": {
-        "21:9": (2176, 928),
-        "16:9": (1888, 1072),
-        "4:3": (1648, 1248),
-        "1:1": (1440, 1440),
-        "3:4": (1248, 1648),
-        "9:16": (1072, 1888),
-        "9:21": (1072, 1888),
-    },
-}
 
 RUNWARE_HAPPYWAN_DIMENSIONS = {
     "480p": {
@@ -24918,21 +25080,22 @@ def _prefers_soonstudio_video_edit(
 async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, requested_model: str, task_uuid: str) -> dict:
     model_val = str(requested_model or "").strip()
     lower = model_val.lower()
-    is_kling45 = lower.startswith("klingai:kling-video@4.5")
+    if lower.startswith("klingai:kling-video@4.5"):
+        raise HTTPException(
+            status_code=400,
+            detail="SoonStudio Runware 暂未开放 klingai:kling-video@4.5-preview（上游状态 coming-soon 不可运行），请改用 klingai:kling-video@4.0 或 klingai:kling-video@4.0-flash。",
+        )
     is_happywan = lower == "alibaba:happywan@0" or "happywan" in lower
     is_kling40_flash = lower.startswith("klingai:kling-video@4.0-flash")
     is_kling40 = lower.startswith("klingai:kling-video@4.0") and not is_kling40_flash
-    is_kling3 = lower.startswith("klingai:kling-video@3")
+    is_kling3 = lower.startswith(("klingai:kling-video@3", "klingai:kling-video@o3"))
 
-    default_dur = 10 if is_kling45 else 5
     dur_raw_str = str(payload.duration if payload.duration is not None else "").strip().lower()
     if is_happywan and (dur_raw_str in {"auto", "", "0"} or payload.duration == 0):
         dur: Union[int, str] = "auto"
     else:
-        raw_dur = safe_video_duration_int(payload.duration, default_dur)
-        if is_kling45:
-            dur = max(3, min(45, raw_dur))
-        elif is_happywan:
+        raw_dur = safe_video_duration_int(payload.duration, 5)
+        if is_happywan:
             dur = max(2, min(45, raw_dur))
         elif is_kling40_flash:
             dur = max(3, min(20, raw_dur))
@@ -24944,9 +25107,7 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
             dur = max(2, min(30, raw_dur))
 
     req_res = str(payload.resolution or "").strip().lower()
-    if is_kling45:
-        res_tier = "480p" if req_res == "480p" else "1080p"
-    elif is_happywan:
+    if is_happywan:
         if req_res == "768p":
             req_res = "720p"
         res_tier = req_res if req_res in {"480p", "720p", "1080p"} else "720p"
@@ -24965,10 +25126,11 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
             req_res = "720p"
         res_tier = req_res if req_res in {"480p", "720p", "1080p"} else "720p"
 
+    runware_img_limit = 10 if (is_kling40 or is_kling40_flash) else 50
     frame_images = []
     ref_images = []
     has_explicit_frame_roles = False
-    for ref in (payload.images or [])[: (2 if is_kling45 else 50)]:
+    for ref in (payload.images or [])[:runware_img_limit]:
         ref_url = str(getattr(ref, "url", "") or "").strip()
         if not ref_url:
             continue
@@ -24976,34 +25138,29 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
         if not encoded:
             continue
         role = str(getattr(ref, "role", "") or "").strip().lower()
-        if is_kling45:
-            if role == "first_frame":
-                frame_images.append({"image": encoded, "frame": "first"})
-            elif role == "last_frame":
-                frame_images.append({"image": encoded, "frame": "last"})
-            else:
-                has_first = any(item.get("frame") == "first" for item in frame_images)
-                frame_images.append({"image": encoded, "frame": "first" if not has_first else "last"})
-        else:
-            if role in {"first_frame", "last_frame"}:
-                has_explicit_frame_roles = True
-                frame_images.append({"image": encoded, "frame": "first" if role == "first_frame" else "last"})
-            ref_images.append(encoded)
+        if role in {"first_frame", "last_frame"}:
+            has_explicit_frame_roles = True
+            frame_images.append({"image": encoded, "frame": "first" if role == "first_frame" else "last"})
+        ref_images.append(encoded)
 
     ref_videos = []
     ref_audios = []
-    if not is_kling45:
-        for v_url in (payload.videos or [])[:10]:
-            pub = await soonstudio_video_media_url(v_url, is_image=False)
+    for v_url in (payload.videos or [])[:10]:
+        pub = await soonstudio_video_media_url(v_url, is_image=False)
+        if pub:
+            ref_videos.append(pub)
+    if not is_kling40 and not is_kling40_flash:
+        for a_url in (payload.audios or [])[:10]:
+            pub = await soonstudio_video_media_url(a_url, is_image=False)
             if pub:
-                ref_videos.append(pub)
-        if not is_kling40 and not is_kling40_flash:
-            for a_url in (payload.audios or [])[:10]:
-                pub = await soonstudio_video_media_url(a_url, is_image=False)
-                if pub:
-                    ref_audios.append(pub)
+                ref_audios.append(pub)
 
     prompt_text = str(payload.prompt or "").strip()
+    if is_happywan and not prompt_text:
+        raise HTTPException(
+            status_code=400,
+            detail="SoonStudio HappyWan 要求填写视频提示词（positivePrompt 必填），请补充提示词后重试。",
+        )
     use_video_edit = (is_happywan or is_kling40 or is_kling40_flash) and _prefers_soonstudio_video_edit(
         prompt_text,
         ref_videos,
@@ -25012,10 +25169,7 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
     )
 
     inputs = {}
-    if is_kling45:
-        if frame_images:
-            inputs["frameImages"] = frame_images[:2]
-    elif is_happywan:
+    if is_happywan:
         has_first_frame = any(item.get("frame") == "first" for item in frame_images)
         if has_first_frame and not ref_videos and not ref_audios:
             inputs["frameImages"] = frame_images[:2]
@@ -25032,7 +25186,7 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
     else:
         if ref_videos or ref_audios:
             if ref_images:
-                inputs["referenceImages"] = ref_images[:50]
+                inputs["referenceImages"] = ref_images[:runware_img_limit]
             if ref_videos:
                 if (is_kling40 or is_kling40_flash) and use_video_edit:
                     inputs["video"] = ref_videos[0]
@@ -25044,7 +25198,7 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
             inputs["frameImages"] = frame_images[:2]
         elif getattr(payload, "multimodal", False) or len(ref_images) > 2:
             if ref_images:
-                inputs["referenceImages"] = ref_images[:50]
+                inputs["referenceImages"] = ref_images[:runware_img_limit]
         elif ref_images:
             inputs["frameImages"] = [
                 {"image": img_url, "frame": "first" if idx == 0 else "last"}
@@ -25067,18 +25221,12 @@ async def build_soonstudio_runware_video_task(payload: CanvasVideoRequest, reque
         task["positivePrompt"] = prompt_text
     if inputs:
         task["inputs"] = inputs
-    if is_happywan and payload.generate_audio:
-        task["settings"] = {"audio": True}
+    if is_happywan:
+        task["settings"] = {"audio": bool(payload.generate_audio)}
 
     ar = str(payload.aspect_ratio or "").strip()
     ar_lower = ar.lower()
-    if is_kling45:
-        if inputs:
-            task["resolution"] = res_tier
-        else:
-            tier_dims = RUNWARE_KLING45_DIMENSIONS.get(res_tier, {})
-            task["width"], task["height"] = tier_dims.get(ar) or tier_dims["16:9"]
-    elif is_kling40_flash:
+    if is_kling40_flash:
         if not inputs:
             task["width"], task["height"] = RUNWARE_KLING40_FLASH_DIMENSIONS.get(ar) or RUNWARE_KLING40_FLASH_DIMENSIONS["16:9"]
         elif "frameImages" not in inputs and "video" not in inputs and ar_lower not in {"", "keep_ratio", "adaptive"}:
@@ -25313,13 +25461,17 @@ async def build_soonstudio_openrouter_video_payload(payload: CanvasVideoRequest,
     is_seedance = "seedance" in model_val.lower()
     prompt_text = str(payload.prompt or "").strip()
 
+    img_limit = 10 if is_seedance else 9
+    vid_limit = 5 if is_seedance else 3
+    aud_limit = 5 if is_seedance else 3
+
     ref_videos = []
-    for v_url in (payload.videos or [])[:3]:
+    for v_url in (payload.videos or [])[:vid_limit]:
         pub = await soonstudio_video_media_url(v_url, is_image=False)
         if pub:
             ref_videos.append(pub)
     ref_audios = []
-    for a_url in (payload.audios or [])[:3]:
+    for a_url in (payload.audios or [])[:aud_limit]:
         pub = await soonstudio_video_media_url(a_url, is_image=False)
         if pub:
             ref_audios.append(pub)
@@ -25361,13 +25513,15 @@ async def build_soonstudio_openrouter_video_payload(payload: CanvasVideoRequest,
     ar = str(payload.aspect_ratio or "").strip()
     if not use_video_edit and ar in {"16:9", "4:3", "1:1", "3:4", "9:16", "21:9"}:
         body["aspect_ratio"] = ar
-    if payload.generate_audio:
+    if is_seedance:
+        body["generate_audio"] = bool(payload.generate_audio)
+    elif payload.generate_audio:
         body["generate_audio"] = True
     if payload.seed is not None:
         body["seed"] = int(payload.seed)
 
     resolved_images = []
-    for ref in (payload.images or [])[:9]:
+    for ref in (payload.images or [])[:img_limit]:
         ref_url = str(getattr(ref, "url", "") or "").strip()
         if not ref_url:
             continue
@@ -26671,6 +26825,91 @@ async def generate_soonstudio_v2_video(payload: CanvasVideoRequest, provider: di
     return {"videos": local_urls, "task_id": task_id, "raw": result}
 
 
+async def generate_soonstudio_v1_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
+    origin = soonstudio_origin(provider)
+    studio_task_id = new_soonstudio_task_id("ss-v1")
+    submit_headers = soonstudio_channel_headers(provider, requested_model, json_body=True, studio_task_id=studio_task_id)
+    poll_headers = soonstudio_channel_headers(provider, requested_model, json_body=False)
+    images, videos, _ = await _soonstudio_collect_video_media(payload)
+
+    body: Dict[str, Any] = {
+        "model": requested_model,
+        "prompt": str(payload.prompt or "").strip(),
+    }
+    ar = _soonstudio_valid_ratio(payload.aspect_ratio, ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"))
+    if ar:
+        body["ratio"] = ar
+    dur_val = safe_video_duration_int(payload.duration, 0)
+    if dur_val > 0 and str(payload.duration or "").strip().lower() != "auto":
+        if "kling-4.0" in requested_model.lower():
+            dur_val = max(3, min(30, dur_val))
+        body["duration"] = dur_val
+    req_res = str(payload.resolution or "").strip().lower()
+    if req_res:
+        body["resolution"] = req_res
+    if payload.generate_audio:
+        body["generate_audio"] = True
+    if payload.seed is not None:
+        body["seed"] = int(payload.seed)
+    img_urls = [u for u, _ in images[:10]]
+    if len(img_urls) == 1:
+        body["image"] = img_urls[0]
+    elif len(img_urls) > 1:
+        body["images"] = img_urls
+    if videos:
+        body["video"] = videos[0]
+
+    submit_url = f"{origin}/v1/videos"
+    timeout = httpx.Timeout(connect=20.0, read=max(300.0, float(VIDEO_POLL_TIMEOUT)), write=120.0, pool=20.0)
+    async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=provider_trust_env(provider)) as client:
+        resp = await post_with_safe_proxy_fallback(
+            client, submit_url, provider=provider, timeout=timeout, follow_redirects=True, headers=submit_headers, json=body
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        urls = _extract_soonstudio_video_urls(raw, origin)
+        data_obj = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else {}
+        task_id = str(
+            (raw.get("task_id") or raw.get("id") or data_obj.get("task_id") or extract_task_id(raw) or "")
+            if isinstance(raw, dict) else ""
+        ).strip()
+        result = raw
+        if not urls:
+            if not task_id:
+                raise HTTPException(status_code=502, detail=f"SoonStudio /v1/videos 未返回任务 ID 或视频地址：{raw}")
+            poll_url = extract_image_poll_url(raw, provider) or f"{origin}/v1/videos/{urllib.parse.quote(task_id, safe='')}"
+            poll_url = _append_query_param_if_missing(poll_url, "language", "zh")
+            await report_canvas_task_progress(
+                stage="polling",
+                upstream_task_id=task_id,
+                provider_id=provider.get("id", "soonstudio"),
+                model=requested_model,
+                poll_url=poll_url,
+                upstream_route="v1_videos",
+                studio_task_id=studio_task_id,
+            )
+            urls, result = await _soonstudio_poll_json_loop(
+                client,
+                url=poll_url,
+                provider=provider,
+                headers=poll_headers,
+                task_id=task_id,
+                check_done=lambda last: _soonstudio_v2_check(last, origin),
+                timeout_label="SoonStudio 视频生成超时",
+            )
+    local_urls = await _soonstudio_download_video_urls(
+        urls,
+        origin=origin,
+        prefix="soon_v1_",
+        task_id=task_id or studio_task_id,
+        poll_headers=poll_headers,
+        provider_id=provider.get("id", "soonstudio"),
+        model=requested_model,
+    )
+    return {"videos": local_urls, "task_id": task_id, "raw": result}
+
+
 async def generate_soonstudio_video(payload: CanvasVideoRequest, provider: dict, requested_model: str):
     model_val = str(requested_model or "").strip()
     route = resolve_soonstudio_video_route(provider, model_val)
@@ -26694,6 +26933,8 @@ async def generate_soonstudio_video(payload: CanvasVideoRequest, provider: dict,
         return await generate_soonstudio_qwen_video(payload, provider, model_val)
     if route == "higgsfield":
         return await generate_soonstudio_higgsfield_video(payload, provider, model_val)
+    if route == "v1_videos":
+        return await generate_soonstudio_v1_video(payload, provider, model_val)
     return await generate_soonstudio_v2_video(payload, provider, model_val)
 
 @app.post("/api/canvas-video")
@@ -26727,7 +26968,8 @@ async def canvas_video(payload: CanvasVideoRequest):
     volc_is_proxy = bool(is_volcengine and urllib.parse.urlparse(base_url).path.rstrip("/"))
     submit_urls = video_submit_url_candidates(provider, base_url)
     submit_url = submit_urls[0]
-    requested_model = selected_model(payload.model, "agnes-video-v2.0" if is_agnes else "veo3-fast")
+    default_video_model = "agnes-video-v2.0" if is_agnes else ("happywan" if is_grsai_provider(provider) else "veo3-fast")
+    requested_model = selected_model(payload.model, default_video_model)
     if is_grsai_provider(provider):
         try:
             return await generate_grsai_video(payload, provider, requested_model)

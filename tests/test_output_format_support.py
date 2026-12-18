@@ -268,17 +268,22 @@ class OutputFormatSupportTests(unittest.IsolatedAsyncioTestCase):
              patch.object(main, "provider_env_key_value", return_value="sk-soon"), \
              patch.object(main, "output_file_from_url", return_value=str(ref_path)), \
              patch.object(main.httpx, "AsyncClient", side_effect=lambda **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler), **kw)):
-            # T2I: 8K + svg, quality omitted
+            # T2I: 8K + svg, quality omitted, exact pixel size
             await main.generate_ai_image(
                 "layered vector logo", "8192x8192", "high", "gemini-nano-banana-3", [], "soonstudio",
                 aspect_ratio="1:4", resolution="8k", output_format="svg",
             )
-            # T2I: unsupported gif is stripped
+            # T2I: unsupported gif is stripped, exact pixel size
             await main.generate_ai_image(
                 "poster", "1024x1024", "high", "gemini-nano-banana-3", [], "soonstudio",
                 aspect_ratio="1:1", resolution="2k", output_format="gif",
             )
-            # I2I: multipart /v1/images/edits
+            # T2I: size="auto" resolves to exact pixel size instead of "auto"
+            await main.generate_ai_image(
+                "landscape", "auto", "high", "gemini-nano-banana-3", [], "soonstudio",
+                aspect_ratio="16:9", resolution="2k",
+            )
+            # I2I: JSON /v1/images/edits?async=true with image[] array and exact pixel size
             await main.generate_ai_image(
                 "edit subject", "2048x2048", "high", "gemini-nano-banana-3",
                 [{"url": "/assets/output/nb3_ref.png"}], "soonstudio",
@@ -292,23 +297,35 @@ class OutputFormatSupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t2i_svg["n"], 1)
         self.assertEqual(t2i_svg["aspect_ratio"], "1:4")
         self.assertEqual(t2i_svg["image_size"], "8K")
+        self.assertEqual(t2i_svg["size"], "4096x16384")
         self.assertEqual(t2i_svg["response_format"], "url")
         self.assertEqual(t2i_svg["output_format"], "svg")
         self.assertNotIn("quality", t2i_svg)
 
         t2i_gif_stripped = json.loads(requests_seen[1].content)
         self.assertEqual(t2i_gif_stripped["image_size"], "2K")
+        self.assertEqual(t2i_gif_stripped["size"], "2048x2048")
         self.assertNotIn("output_format", t2i_gif_stripped)
 
-        i2i_req = requests_seen[2]
+        t2i_auto = json.loads(requests_seen[2].content)
+        self.assertEqual(t2i_auto["size"], "2752x1536")
+        self.assertEqual(t2i_auto["aspect_ratio"], "16:9")
+        self.assertEqual(t2i_auto["image_size"], "2K")
+
+        i2i_req = requests_seen[3]
         self.assertEqual(i2i_req.url.path, "/v1/images/edits")
         self.assertEqual(i2i_req.url.params["async"], "true")
-        raw_body = i2i_req.content.decode("latin1")
-        self.assertIn('name="aspect_ratio"\r\n\r\n4:1', raw_body)
-        self.assertIn('name="image_size"\r\n\r\n4K', raw_body)
-        self.assertIn('name="output_format"\r\n\r\nwebp', raw_body)
-        self.assertIn('name="response_format"\r\n\r\nurl', raw_body)
-        self.assertNotIn('name="quality"', raw_body)
+        self.assertEqual(i2i_req.headers.get("content-type"), "application/json")
+        i2i_body = json.loads(i2i_req.content)
+        self.assertEqual(i2i_body["aspect_ratio"], "4:1")
+        self.assertEqual(i2i_body["image_size"], "4K")
+        self.assertEqual(i2i_body["size"], "8192x2048")
+        self.assertEqual(i2i_body["output_format"], "webp")
+        self.assertEqual(i2i_body["response_format"], "url")
+        self.assertIsInstance(i2i_body["image"], list)
+        self.assertEqual(len(i2i_body["image"]), 1)
+        self.assertTrue(i2i_body["image"][0].startswith("data:image/"))
+        self.assertNotIn("quality", i2i_body)
 
         with patch.object(main, "load_api_providers", return_value=[self.grsai, self.soonstudio]):
             params_soon = await main.image_params(provider_id="soonstudio", model="gemini-nano-banana-3")

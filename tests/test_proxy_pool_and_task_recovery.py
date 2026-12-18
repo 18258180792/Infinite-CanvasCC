@@ -423,7 +423,7 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post_req.url.path, "/v1/api/generate")
         post_body = json.loads(post_req.content)
         self.assertEqual(post_body["replyType"], "async")
-        self.assertEqual(post_body["quality"], "max")
+        self.assertEqual(post_body["quality"], "high")
         self.assertEqual(post_body["aspectRatio"], "1024x1024")
         self.assertEqual(get_req.url.path, "/v1/api/result")
         self.assertEqual(get_req.url.params.get("id"), "grsai-async-1")
@@ -527,12 +527,14 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         ):
             # 1) nano-banana-2 with non-standard pixel size 1584x2816 snaps to "9:16"
             await main.generate_ai_image("cat", "1584x2816", "auto", "nano-banana-2", [], "grsai", resolution="2k")
-            # 2) gpt-image-2.6-sunburst with oversized 4096x4096 & quality="xhigh"
+            # 2) gpt-image-2.6-sunburst with oversized 4096x4096 & quality="xhigh" -> clamps quality to "high"
             await main.generate_ai_image("sunburst", "4096x4096", "xhigh", "gpt-image-2.6-sunburst", [], "grsai")
             # 3) plain gpt-image-2.6 with 3840x2160, aspect_ratio="16:9", quality="high" -> ratio "16:9", no quality
             await main.generate_ai_image("plain gpt26", "3840x2160", "high", "gpt-image-2.6", [], "grsai", aspect_ratio="16:9")
+            # 4) gpt-image-2.5-sunburst supports quality="xhigh"
+            await main.generate_ai_image("sunburst25", "1024x1024", "xhigh", "gpt-image-2.5-sunburst", [], "grsai")
 
-        self.assertEqual(len(seen_bodies), 3)
+        self.assertEqual(len(seen_bodies), 4)
         self.assertEqual(seen_bodies[0]["aspectRatio"], "9:16")
         self.assertEqual(seen_bodies[0]["imageSize"], "2K")
 
@@ -540,10 +542,11 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sb_w and sb_h)
         self.assertLessEqual(max(sb_w, sb_h), main.GPT_IMAGE2_MAX_EDGE)
         self.assertLessEqual(sb_w * sb_h, main.GPT_IMAGE2_MAX_PIXELS)
-        self.assertEqual(seen_bodies[1]["quality"], "xhigh")
+        self.assertEqual(seen_bodies[1]["quality"], "high")
 
         self.assertEqual(seen_bodies[2]["aspectRatio"], "16:9")
         self.assertNotIn("quality", seen_bodies[2])
+        self.assertEqual(seen_bodies[3]["quality"], "xhigh")
 
     async def test_soonstudio_auto_converts_seedream_v55_gpt26_and_sunburst(self):
         soon_provider = {
@@ -590,7 +593,9 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         b4 = json.loads(seen_requests[4].content)
 
         self.assertEqual(b0["resolution"], "1.5k")
-        self.assertEqual(b1["resolution"], "3k")
+        self.assertEqual(b0["mode"], "text-to-image")
+        self.assertEqual(b1["resolution"], "2k")
+        self.assertEqual(b1["mode"], "text-to-image")
 
         self.assertEqual(seen_requests[2].url.path, "/v1/images/generations")
         self.assertEqual(b2["size"], "16:9")

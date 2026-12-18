@@ -58,16 +58,33 @@ test('smartApiOutputFormatProfile matches verified Grsai and SoonStudio capabili
     assert.equal(soon26.supportsGifTiming, true);
     assert.equal(soon26.gifMaxFrames, 64);
 
-    assert.equal(ctx.smartApiOutputFormatProfile('soonstudio', 'seedream-v5.5'), null);
+    const soonSeedream = ctx.smartApiOutputFormatProfile('soonstudio', 'seedream-v5.5');
+    assert.deepEqual(Array.from(soonSeedream.formats), ['png', 'jpeg']);
     assert.equal(ctx.smartApiOutputFormatProfile('comfly', 'gpt-image-2.6-sunburst'), null);
 
-    // Nano Banana 3
+    // Nano Banana 3 & fixed-res Grsai / Seedream / GPT-Image-2 options
     assert.equal(ctx.smartApiOutputFormatProfile('grsai', 'nano-banana-3'), null);
     const soonNb3 = ctx.smartApiOutputFormatProfile('soonstudio', 'gemini-nano-banana-3');
     assert.deepEqual(Array.from(soonNb3.formats), ['png', 'jpeg', 'webp', 'svg']);
     assert.equal(soonNb3.supportsGifTiming, false);
     assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('soonstudio', 'gemini-nano-banana-3')), ['1k', '2k', '4k', '8k']);
     assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('grsai', 'nano-banana-3')), ['1k', '2k', '4k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('grsai', 'nano-banana-2-cl')), ['1k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('grsai', 'nano-banana-2-2k-cl')), ['2k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('grsai', 'nano-banana-2-4k-cl')), ['4k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('grsai', 'nano-banana-pro-4k-vip')), ['4k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('grsai', 'gpt-image-2')), ['1k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('grsai', 'gpt-image-2.6')), ['1k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('soonstudio', 'gpt-image-2.6')), ['1k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('soonstudio', 'seedream-v5-pro')), ['1k', '2k']);
+    assert.deepEqual(Array.from(ctx.smartApiResolutionOptions('soonstudio', 'seedream-v5.5')), ['1k', '1.5k', '2k']);
+
+    assert.equal(ctx.supportsExtendedQuality('gpt-image-2.5-sunburst', 'grsai'), true);
+    assert.equal(ctx.supportsExtendedQuality('gpt-image-2.6-sunburst', 'grsai'), false);
+    assert.equal(ctx.supportsExtendedQuality('gpt-image-2-vip', 'grsai'), false);
+    assert.equal(ctx.supportsExtendedQuality('gpt-image-2.5-flare', 'grsai'), false);
+    assert.equal(ctx.supportsExtendedQuality('gpt-image-2.6-flare', 'grsai'), false);
+    assert.equal(ctx.supportsExtendedQuality('gpt-image-2.6-sunburst', 'soonstudio'), true);
 });
 
 test('normalizeSmartOutputFormatSettings clamps formats and GIF timing', () => {

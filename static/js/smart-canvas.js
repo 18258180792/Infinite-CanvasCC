@@ -945,7 +945,7 @@ function clampSmartSettingsForCurrentModel(target=settings, mediaCounts=null){
                 target.resolution = allowedRes.includes(fb) ? fb : (allowedRes[0] || '2k');
             }
         }
-        if(typeof supportsExtendedQuality === 'function' && !supportsExtendedQuality(mdl) && ['xhigh','max'].includes(String(target.quality || '').toLowerCase())){
+        if(typeof supportsExtendedQuality === 'function' && !supportsExtendedQuality(mdl, pid) && ['xhigh','max'].includes(String(target.quality || '').toLowerCase())){
             target.quality = 'high';
         }
         if(typeof normalizeSmartOutputFormatSettings === 'function') normalizeSmartOutputFormatSettings(target);
@@ -1029,13 +1029,30 @@ function defaultSmartApiResolution(model){
 }
 function smartApiResolutionOptions(providerId, model){
     const ml = String(model || '').trim().toLowerCase();
+    const pid = String(providerId || '').trim().toLowerCase();
+    const isGrsai = typeof isGrsaiProviderId === 'function' ? isGrsaiProviderId(providerId) : pid === 'grsai';
+    const isSoon = typeof isSoonStudioProviderId === 'function' ? isSoonStudioProviderId(providerId) : (pid === 'soonstudio' || pid.startsWith('soonstudio-'));
+    if(ml.endsWith('-4k-cl') || ml.endsWith('-4k-vip') || (isGrsai && ml.endsWith('-4k'))) return ['4k'];
+    if(ml.endsWith('-2k-cl') || ml.endsWith('-2k-vip') || (isGrsai && ml.endsWith('-2k'))) return ['2k'];
+    if(ml === 'nano-banana-2-cl' || ml.endsWith('-1k-cl') || ml.endsWith('-1k-vip') || (isGrsai && ml.endsWith('-1k'))) return ['1k'];
+    if(isGrsai && ml === 'nano-banana-pro-vip') return ['1k', '2k'];
+    if(isGrsai && (ml === 'gpt-image-2' || ml === 'gpt-image-2.5' || ml === 'gpt-image-2.6')) return ['1k'];
+    if(isSoon && ml === 'gpt-image-2.6') return ['1k'];
     if(ml === 'dola-seedream-5.0-flash') return ['1k', '1.5k', '2k'];
-    if(ml.includes('seedream') && ml.includes('v5.5')) return ['1k', '1.5k', '2k', '3k', '4k'];
-    if(isSoonStudioProviderId(providerId) && ml.includes('nano-banana-3')) return ['1k', '2k', '4k', '8k'];
+    if(ml.includes('seedream') && ml.includes('v5.5')) return ['1k', '1.5k', '2k'];
+    if(ml === 'seedream-v5-pro' || (isSoon && ml.includes('seedream') && !ml.includes('4k'))) return ['1k', '2k'];
+    if(isSoon && ml.includes('nano-banana-3')) return ['1k', '2k', '4k', '8k'];
     return ['1k', '2k', '4k'];
 }
-function supportsExtendedQuality(model){
-    return /gpt-?image-?2(?:\.\d+)?-(?:sunburst|flare|vip)/i.test(String(model || '').trim());
+function supportsExtendedQuality(model, providerId=''){
+    const ml = String(model || '').trim().toLowerCase();
+    if(!ml) return false;
+    const pid = String(providerId || '').trim().toLowerCase();
+    const isGrsai = typeof isGrsaiProviderId === 'function' ? isGrsaiProviderId(providerId) : pid === 'grsai';
+    if(isGrsai){
+        return ml === 'gpt-image-2.5-sunburst';
+    }
+    return /gpt-?image-?2(?:\.\d+)?-(?:sunburst|flare|vip)/i.test(ml);
 }
 function isGrsaiProviderId(providerId){
     const pid = String(providerId || '').trim().toLowerCase();
@@ -1075,6 +1092,9 @@ function smartApiOutputFormatProfile(providerId, model){
         }
         if(ml === 'gpt-image-2.6'){
             return {formats:['png','jpeg','webp','gif'], defaultFormat:'png', supportsGifTiming:true, gifMaxFrames:64, svgSingleOnly:false};
+        }
+        if(ml.includes('seedream')){
+            return {formats:['png','jpeg'], defaultFormat:'png', supportsGifTiming:false, gifMaxFrames:0, svgSingleOnly:false};
         }
         if(ml.includes('nano-banana-3')){
             return {formats:['png','jpeg','webp','svg'], defaultFormat:'png', supportsGifTiming:false, gifMaxFrames:0, svgSingleOnly:false};
@@ -3600,8 +3620,7 @@ const SOONSTUDIO_RUNWARE_FRIENDLY_NAMES = {
     'klingai:kling-video@4.0': 'Kling 4.0',
     'klingai:kling-video@4.0-flash': 'Kling 4.0 Flash',
     'klingai:kling-video@3-pro': 'Kling 3.0 Pro',
-    'klingai:kling-video@3-omni': 'Kling 3.0 Omni',
-    'klingai:kling-video@4.5-preview': 'Kling 4.5 Preview',
+    'klingai:kling-video@o3-pro': 'Kling 3.0 Omni Pro',
     'alibaba:happywan@0': 'HappyWan',
     'bytedance/seedance-2.5-flash': 'Seedance 2.5 Flash',
 };
@@ -3620,6 +3639,7 @@ const SOONSTUDIO_VIDEO_ROUTE_OVERRIDE_UI = {
     'soonstudio-seedance': 'seedance',
     'soonstudio-qwen': 'qwen',
     'soonstudio-higgsfield': 'higgsfield',
+    'soonstudio-v1': 'v1_videos',
     'soonstudio-v2': 'v2_generic',
 };
 function isSoonStudioVideoProvider(providerId){
@@ -3645,7 +3665,8 @@ function soonStudioVideoRouteForUi(providerId, model){
     if(SOONSTUDIO_FAL_PREFIXES_UI.some(prefix => m.startsWith(prefix))) return 'fal';
     if(m.includes('/')) return 'openrouter';
     if(m.startsWith('higgsfield')) return 'higgsfield';
-    if(/(^|[^a-z])kling([^a-z]|$)/.test(m) && m !== 'kling-4.0') return 'kling';
+    if(m === 'kling-4.0') return 'v1_videos';
+    if(/(^|[^a-z])kling([^a-z]|$)/.test(m)) return 'kling';
     if(/^vidu/.test(m) || /viduq\d/.test(m)) return 'vidu';
     if(/minimax|hailuo|i2v-01|t2v-01|s2v-01/.test(m) && !/speech|tts|voice|t2a|minimax-m\d/.test(m)){
         return /^minimax-h\d/.test(m) ? 'minimax_v2' : 'minimax_v1';
@@ -3693,9 +3714,11 @@ function videoModelDurationSpec(model, resolution='', providerId=(typeof setting
     if(lower === 'alibaba:happywan@0'){
         return { min:2, max:45, quick:[5, 8, 10, 15, 20, 30, 45], allowAuto:true, allowCustom:true };
     }
-    if(lower === 'happywan' || lower.startsWith('klingai:kling-video@4.5')){
-        const minSec = lower.startsWith('klingai:kling-video@4.5') ? 3 : 2;
-        return { min:minSec, max:45, quick:[5, 8, 10, 15, 20, 30, 45], allowCustom:true };
+    if(lower === 'happywan'){
+        return { min:2, max:45, quick:[5, 8, 10, 15, 20, 30, 45], allowCustom:true };
+    }
+    if(lower === 'wan-3.0'){
+        return { min:2, max:30, quick:[5, 8, 10, 15, 20, 30], allowCustom:true };
     }
     if(lower.startsWith('klingai:kling-video@4.0-flash')){
         return { min:3, max:20, quick:[3, 5, 8, 10, 15, 20], allowCustom:true };
@@ -3703,7 +3726,7 @@ function videoModelDurationSpec(model, resolution='', providerId=(typeof setting
     if(lower.startsWith('klingai:kling-video@4.0')){
         return { min:3, max:30, quick:[3, 5, 8, 10, 15, 20, 30], allowCustom:true };
     }
-    if(lower.startsWith('klingai:kling-video@3')){
+    if(lower.startsWith('klingai:kling-video@3') || lower.startsWith('klingai:kling-video@o3')){
         return { min:3, max:15, quick:[3, 5, 8, 10, 15], allowCustom:true };
     }
     if(lower === 'bytedance/seedance-2.5-flash'){
@@ -3713,6 +3736,9 @@ function videoModelDurationSpec(model, resolution='', providerId=(typeof setting
         return { min:2, max:30, quick:[3, 5, 8, 10, 15, 20], allowCustom:true };
     }
     const ssRoute = soonStudioVideoRouteForUi(providerId, model);
+    if(ssRoute === 'v1_videos'){
+        return { min:3, max:30, quick:[3, 5, 8, 10, 15, 20, 30], allowCustom:true };
+    }
     if(ssRoute === 'higgsfield'){
         return { min:5, max:5, quick:[], allowCustom:false, hidden:true };
     }
@@ -3749,11 +3775,8 @@ function videoModelResolutionOptions(model, providerId=(typeof settings === 'obj
     if(lower === 'minimax-h3'){
         return [['', '自动 (768P)'], ['480p', '480P'], ['768p', '768P'], ['1080p', '1080P (≤10s)']];
     }
-    if(lower === 'happywan' || lower === 'alibaba:happywan@0'){
+    if(lower === 'happywan' || lower === 'wan-3.0' || lower === 'alibaba:happywan@0'){
         return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
-    }
-    if(lower.startsWith('klingai:kling-video@4.5')){
-        return [['', '自动 (1080P)'], ['480p', '480P (草稿)'], ['1080p', '1080P']];
     }
     if(lower.startsWith('klingai:kling-video@4.0-flash')){
         return [['', '自动 (720P)'], ['720p', '720P']];
@@ -3761,7 +3784,7 @@ function videoModelResolutionOptions(model, providerId=(typeof settings === 'obj
     if(lower.startsWith('klingai:kling-video@4.0')){
         return [['', '自动 (1080P)'], ['720p', '720P'], ['1080p', '1080P'], ['4k', '4K']];
     }
-    if(lower.startsWith('klingai:kling-video@3')){
+    if(lower.startsWith('klingai:kling-video@3') || lower.startsWith('klingai:kling-video@o3')){
         return [['', '自动 (720P)'], ['720p', '720P'], ['1080p', '1080P']];
     }
     if(lower === 'bytedance/seedance-2.5-flash'){
@@ -3771,6 +3794,7 @@ function videoModelResolutionOptions(model, providerId=(typeof settings === 'obj
         return [['', '自动 (720P)'], ['480p', '480P'], ['720p', '720P'], ['1080p', '1080P']];
     }
     const ssRoute = soonStudioVideoRouteForUi(providerId, model);
+    if(ssRoute === 'v1_videos') return [['', '自动 (1080P)'], ['720p', '720P'], ['1080p', '1080P'], ['4k', '4K']];
     if(ssRoute === 'higgsfield') return [];
     if(ssRoute === 'kling') return [['', '自动 (720P)'], ['720p', '720P'], ['1080p', '1080P']];
     if(ssRoute === 'vidu') return [['', '自动 (720P)'], ['540p', '540P'], ['720p', '720P'], ['1080p', '1080P']];
@@ -3798,6 +3822,7 @@ function videoModelAspectOptions(providerId, model, mediaCounts=null){
         openrouter: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive']),
         fal: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', '9:21']),
         runware: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'keep_ratio']),
+        v1_videos: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive']),
         v2_generic: new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', '9:21', 'adaptive']),
     };
     const allowed = allowMap[ssRoute];
@@ -3955,7 +3980,6 @@ function videoModelCapabilities(providerId, model, mediaCounts=null){
     const ssRoute = soonStudioVideoRouteForUi(providerId, model);
     if(ssRoute){
         if(ssRoute === 'runware'){
-            if(m.startsWith('klingai:kling-video@4.5')) return {...none, frameRoles:true, supportsVideoInput:false, supportsAudioInput:false};
             if(m.startsWith('klingai:kling-video@4.0')) return {...none, multimodal:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:false};
             if(m.includes('happywan')) return {...none, generateAudio:true, multimodal:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
             return {...none, generateAudio:true, multimodal:true, frameRoles:true, supportsVideoInput:false, supportsAudioInput:false};
@@ -3997,10 +4021,13 @@ function videoModelCapabilities(providerId, model, mediaCounts=null){
         if(ssRoute === 'higgsfield'){
             return {...none, enhancePrompt:true, resolution:false, aspectRatio:false, duration:false, supportsVideoInput:false, supportsAudioInput:false};
         }
+        if(ssRoute === 'v1_videos'){
+            return {...none, generateAudio:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:false};
+        }
         return {...none, enhancePrompt:true, generateAudio:true, watermark:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
     }
     if(pid === 'grsai' || baseUrl.includes('grsai') || baseUrl.includes('dakka.com.cn')){
-        if(m === 'minimax-h3') return {...none, enhancePrompt:true, frameRoles:true, supportsVideoInput:false, supportsAudioInput:false};
+        if(m === 'minimax-h3') return {...none, enhancePrompt:true, frameRoles:true, supportsVideoInput:false, supportsAudioInput:true};
         return {...none, generateAudio:true, frameRoles:true, supportsVideoInput:true, supportsAudioInput:true};
     }
     if(pid === 'apimart' || baseUrl.includes('apimart')){
@@ -4843,9 +4870,11 @@ function renderInlineCustomSizeFields(prefix=''){
     </div>`;
 }
 function renderQualityControl(){
-    const value = settings.quality || 'auto';
+    const ext = supportsExtendedQuality(settings.model, settings.provider_id);
+    let value = settings.quality || 'auto';
+    if(!ext && (value === 'xhigh' || value === 'max')) value = 'high';
     const labels = {auto:tr('smart.qualityAuto'), low:tr('smart.qualityLow'), medium:tr('smart.qualityMid'), high:tr('smart.qualityHigh')};
-    if(supportsExtendedQuality(settings.model) || value === 'xhigh' || value === 'max'){
+    if(ext){
         labels.xhigh = '极高';
         labels.max = '最高';
     }
@@ -21272,6 +21301,10 @@ async function runApiGeneration(prompt, refs, runSettings=settings){
         n:1,
         reference_images:imageRefsOnly(refs).slice(0, SMART_REFERENCE_IMAGE_MAX)
     };
+    const bgVal = String(effectiveSettings.background || '').trim().toLowerCase();
+    if(['auto', 'transparent', 'opaque'].includes(bgVal)){
+        payload.background = bgVal;
+    }
     const formatProfile = smartApiOutputFormatProfile(effectiveSettings.provider_id, effectiveSettings.model);
     if(formatProfile){
         let fmt = String(effectiveSettings.outputFormat || formatProfile.defaultFormat || 'png').trim().toLowerCase();
@@ -21405,7 +21438,7 @@ async function submitApiVideoTask(prompt, refs, runSettings=settings){
         });
         // 云端上传/手动链接只替换素材 URL，不能改变原引用的媒体类型。
         // 否则图片的云端 URL 会被无条件塞进 videos，导致 APIMart 把 PNG 当参考视频解析。
-        const maxAudios = /happywan/i.test(runSettings.videoModel || '') ? 10 : 3;
+        const maxAudios = /happywan/i.test(runSettings.videoModel || '') ? 10 : (/seedance-2\.5|wan-3/i.test(runSettings.videoModel || '') ? 5 : 3);
         const refVideos = caps.supportsVideoInput === false ? [] : videoRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean);
         const refAudios = caps.supportsAudioInput === false ? [] : audioRefsOnly(uploadedRefs).map(ref => effUrl(ref)).filter(Boolean).slice(0, maxAudios);
         const submitMediaCounts = { images: refImages.length, videos: refVideos.length, audios: refAudios.length };

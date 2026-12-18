@@ -74,12 +74,12 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             "protocol": "openai",
             "image_request_mode": "openai",
             "video_models": [
-                "klingai:kling-video@4.5-preview",
+                "klingai:kling-video@4.0",
                 "alibaba:happywan@0",
                 "bytedance/seedance-2.5-flash",
             ],
             "model_names": {
-                "klingai:kling-video@4.5-preview": "Kling 4.5 Preview",
+                "klingai:kling-video@4.0": "Kling 4.0",
                 "alibaba:happywan@0": "HappyWan",
                 "bytedance/seedance-2.5-flash": "Seedance 2.5 Flash",
             },
@@ -110,12 +110,12 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
                 "protocol": "openai",
                 "image_request_mode": "openai",
                 "video_models": [
-                    "klingai:kling-video@4.5-preview",
+                    "klingai:kling-video@4.0",
                     "alibaba:happywan@0",
                     "bytedance/seedance-2.5-flash",
                 ],
                 "model_names": {
-                    "klingai:kling-video@4.5-preview": "Kling 4.5 Preview",
+                    "klingai:kling-video@4.0": "Kling 4.0",
                     "alibaba:happywan@0": "HappyWan",
                     "bytedance/seedance-2.5-flash": "Seedance 2.5 Flash",
                 },
@@ -130,7 +130,7 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             loaded["soonstudio"]["video_models"],
             [
-                "klingai:kling-video@4.5-preview",
+                "klingai:kling-video@4.0",
                 "alibaba:happywan@0",
                 "bytedance/seedance-2.5-flash",
             ],
@@ -138,7 +138,7 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             loaded["soonstudio"]["model_names"],
             {
-                "klingai:kling-video@4.5-preview": "Kling 4.5 Preview",
+                "klingai:kling-video@4.0": "Kling 4.0",
                 "alibaba:happywan@0": "HappyWan",
                 "bytedance/seedance-2.5-flash": "Seedance 2.5 Flash",
             },
@@ -177,16 +177,18 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("images", pl_fl)
         self.assertNotIn("audios", pl_fl)
 
-        # Single first_frame (missing last_frame) without audio => sends firstFrame for I2V (no images/lastFrame)
+        # Single first_frame (missing last_frame) violates dual-required rule -> falls back to images[]
         pl_only_first = main.build_grsai_video_payload(main.CanvasVideoRequest(
             prompt="only start frame",
             provider_id="grsai",
             model="minimax-h3",
+            enhance_prompt=False,
             images=[{"url": img_a, "role": "first_frame"}],
         ), "minimax-h3")
-        self.assertEqual(pl_only_first["firstFrame"], img_a)
+        self.assertIs(pl_only_first["promptSkill"], False)
+        self.assertEqual(pl_only_first["images"], [img_a])
+        self.assertNotIn("firstFrame", pl_only_first)
         self.assertNotIn("lastFrame", pl_only_first)
-        self.assertNotIn("images", pl_only_first)
 
         # Un-roled reference images => sends images list (R2V)
         pl_unroled = main.build_grsai_video_payload(main.CanvasVideoRequest(
@@ -360,65 +362,22 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("violation", str(ctx.exception.detail))
 
     async def test_soonstudio_runware_task_builders(self):
-        # 1) Kling 4.5 Preview: T2V ALWAYS uses width/height (NO resolution), including 480p and 1080p
-        t_kling_480 = await main.build_soonstudio_runware_video_task(
-            main.CanvasVideoRequest(
-                prompt="fast camera orbit",
-                provider_id="soonstudio",
-                model="klingai:kling-video@4.5-preview",
-                resolution="480p",
-                aspect_ratio="16:9",
-                duration=50,
-            ),
-            "klingai:kling-video@4.5-preview",
-            "uuid-kling-480",
-        )
-        self.assertEqual(t_kling_480["taskType"], "videoInference")
-        self.assertEqual(t_kling_480["taskUUID"], "uuid-kling-480")
-        self.assertEqual(t_kling_480["model"], "klingai:kling-video@4.5-preview")
-        self.assertEqual(t_kling_480["duration"], 45)
-        self.assertEqual((t_kling_480["width"], t_kling_480["height"]), (848, 480))
-        self.assertNotIn("resolution", t_kling_480)
-
-        t_kling_1080 = await main.build_soonstudio_runware_video_task(
-            main.CanvasVideoRequest(
-                prompt="studio shot",
-                provider_id="soonstudio",
-                model="klingai:kling-video@4.5-preview",
-                resolution="1080p",
-                aspect_ratio="9:16",
-                duration=1,
-            ),
-            "klingai:kling-video@4.5-preview",
-            "uuid-kling-1080",
-        )
-        self.assertEqual(t_kling_1080["duration"], 3)
-        self.assertNotIn("resolution", t_kling_1080)
-        self.assertEqual((t_kling_1080["width"], t_kling_1080["height"]), (1072, 1888))
-
-        # Kling I2V with frameImages (even without explicit roles) => resolution only, no width/height
-        t_kling_i2v = await main.build_soonstudio_runware_video_task(
-            main.CanvasVideoRequest(
-                prompt="animate product",
-                provider_id="soonstudio",
-                model="klingai:kling-video@4.5-preview",
-                resolution="1080p",
-                aspect_ratio="16:9",
-                images=[{"url": "https://cdn.example.test/start.png"}, {"url": "https://cdn.example.test/end.png"}],
-            ),
-            "klingai:kling-video@4.5-preview",
-            "uuid-kling-i2v",
-        )
-        self.assertEqual(t_kling_i2v["resolution"], "1080p")
-        self.assertNotIn("width", t_kling_i2v)
-        self.assertNotIn("height", t_kling_i2v)
-        self.assertEqual(
-            t_kling_i2v["inputs"]["frameImages"],
-            [
-                {"image": "https://cdn.example.test/start.png", "frame": "first"},
-                {"image": "https://cdn.example.test/end.png", "frame": "last"},
-            ],
-        )
+        # 1) Unlaunched Kling 4.5 Preview is blocked with HTTP 400
+        with self.assertRaises(HTTPException) as ctx_45:
+            await main.build_soonstudio_runware_video_task(
+                main.CanvasVideoRequest(
+                    prompt="fast camera orbit",
+                    provider_id="soonstudio",
+                    model="klingai:kling-video@4.5-preview",
+                    resolution="480p",
+                    aspect_ratio="16:9",
+                    duration=10,
+                ),
+                "klingai:kling-video@4.5-preview",
+                "uuid-kling-45-blocked",
+            )
+        self.assertEqual(ctx_45.exception.status_code, 400)
+        self.assertIn("coming-soon", ctx_45.exception.detail)
 
         # 2) HappyWan (alibaba:happywan@0): exact OpenAPI dimensions & default 720p
         t_hw_480 = await main.build_soonstudio_runware_video_task(
@@ -907,12 +866,12 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t_k4f_ref["inputs"]["referenceVideos"], ["https://cdn.example.test/ref.mp4"])
         self.assertNotIn("video", t_k4f_ref["inputs"])
 
-        # Kling 3-omni / 3-pro: 3..15s, NEVER send resolution or settings.audio; T2V uses official width/height
+        # Kling o3-pro / 3-pro: 3..15s, NEVER send resolution or settings.audio; T2V uses official width/height
         t_k3_ref = await main.build_soonstudio_runware_video_task(
             main.CanvasVideoRequest(
-                prompt="kling 3 omni ref",
+                prompt="kling o3 pro ref",
                 provider_id="soonstudio",
-                model="klingai:kling-video@3-omni",
+                model="klingai:kling-video@o3-pro",
                 resolution="720p",
                 duration=20,
                 generate_audio=True,
@@ -920,7 +879,7 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
                 videos=["https://cdn.example.test/ref.mp4"],
                 audios=["https://cdn.example.test/ref.mp3"],
             ),
-            "klingai:kling-video@3-omni",
+            "klingai:kling-video@o3-pro",
             "uuid-k3-ref",
         )
         self.assertEqual(t_k3_ref["duration"], 15)
@@ -1390,17 +1349,17 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(t_k4_auto_fallback["duration"], 5)
 
-        t_k45_auto_fallback = await main.build_soonstudio_runware_video_task(
+        t_k3_auto_fallback = await main.build_soonstudio_runware_video_task(
             main.CanvasVideoRequest(
-                prompt="kling 4.5 auto fallback",
+                prompt="kling o3 auto fallback",
                 provider_id="soonstudio",
-                model="klingai:kling-video@4.5-preview",
+                model="klingai:kling-video@o3-pro",
                 duration="auto",
             ),
-            "klingai:kling-video@4.5-preview",
-            "uuid-k45-auto",
+            "klingai:kling-video@o3-pro",
+            "uuid-k3-auto",
         )
-        self.assertEqual(t_k45_auto_fallback["duration"], 10)
+        self.assertEqual(t_k3_auto_fallback["duration"], 5)
 
         p_or_auto = await main.build_soonstudio_openrouter_video_payload(
             main.CanvasVideoRequest(

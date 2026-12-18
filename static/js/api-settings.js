@@ -3587,6 +3587,7 @@ const SOONSTUDIO_CHAT_ROUTE_OPTIONS = [
     ['gemini', 'Gemini Native'],
 ];
 const SOONSTUDIO_VIDEO_ROUTE_OPTIONS = [
+    ['soonstudio-v1', 'Kling 4.0 / 通用 (/v1/videos)'],
     ['soonstudio-v2', '通用 (/v2/videos)'],
     ['soonstudio-kling', '可灵官方 (/kling/v1)'],
     ['soonstudio-vidu', 'Vidu 官方 (/vidu/v2)'],
@@ -3601,7 +3602,7 @@ const SOONSTUDIO_VIDEO_ROUTE_OPTIONS = [
 ];
 const SOONSTUDIO_ALLOWED_MODEL_PROTOCOLS = new Set([
     'openai', 'gemini',
-    'soonstudio-v2', 'soonstudio-kling', 'soonstudio-vidu',
+    'soonstudio-v1', 'soonstudio-v2', 'soonstudio-kling', 'soonstudio-vidu',
     'soonstudio-minimax-v2', 'soonstudio-minimax-v1', 'soonstudio-seedance',
     'soonstudio-qwen', 'soonstudio-higgsfield', 'soonstudio-fal',
     'soonstudio-runware', 'soonstudio-openrouter', 'soonstudio-responses',
