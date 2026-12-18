@@ -25,9 +25,8 @@ def _connect(db_path: str) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
 
 
@@ -40,6 +39,7 @@ def ensure_schema(db_path: str) -> None:
             return
         conn = _connect(abs_path)
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS canvas_meta (
@@ -188,78 +188,82 @@ def sync_canvas_dir_index(
         existing_rows = conn.execute(
             "SELECT id, filename, mtime_ns, file_size, deleted_at, record_json FROM canvas_meta"
         ).fetchall()
-        by_filename = {row["filename"]: row for row in existing_rows}
-
-        removed_filenames = [fn for fn in by_filename.keys() if fn not in disk_entries]
-        if removed_filenames:
-            conn.executemany(
-                "DELETE FROM canvas_meta WHERE filename = ?",
-                [(fn,) for fn in removed_filenames],
-            )
-
-        results: List[Dict[str, Any]] = []
-        upserts: List[Tuple[Any, ...]] = []
-        for filename, (path, mtime_ns, file_size) in disk_entries.items():
-            cached = by_filename.get(filename)
-            if (
-                cached is not None
-                and int(cached["mtime_ns"]) == mtime_ns
-                and int(cached["file_size"]) == file_size
-            ):
-                try:
-                    rec = json.loads(cached["record_json"])
-                    if not isinstance(rec, dict) or "preview_url" not in rec:
-                        rec = None
-                except Exception:
-                    rec = None
-            else:
-                rec = None
-
-            if rec is None:
-                rec = parse_file_fn(path)
-                if not rec or not rec.get("id"):
-                    continue
-                upserts.append(
-                    (
-                        str(rec["id"]),
-                        filename,
-                        mtime_ns,
-                        file_size,
-                        int(rec.get("deleted_at") or 0),
-                        1 if rec.get("pinned") else 0,
-                        str(rec.get("project") or "default"),
-                        int(rec.get("updated_at") or rec.get("created_at") or 0),
-                        json.dumps(rec, ensure_ascii=False),
-                    )
-                )
-
-            is_deleted = bool(rec.get("deleted_at"))
-            if include_deleted == is_deleted:
-                results.append(rec)
-
-        if upserts:
-            conn.executemany(
-                """
-                INSERT INTO canvas_meta (
-                    id, filename, mtime_ns, file_size, deleted_at, pinned, project, updated_at, record_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    filename=excluded.filename,
-                    mtime_ns=excluded.mtime_ns,
-                    file_size=excluded.file_size,
-                    deleted_at=excluded.deleted_at,
-                    pinned=excluded.pinned,
-                    project=excluded.project,
-                    updated_at=excluded.updated_at,
-                    record_json=excluded.record_json
-                """,
-                upserts,
-            )
-        if removed_filenames or upserts:
-            conn.commit()
-        return results
     finally:
         conn.close()
+
+    by_filename = {row["filename"]: row for row in existing_rows}
+    removed_filenames = [fn for fn in by_filename.keys() if fn not in disk_entries]
+
+    results: List[Dict[str, Any]] = []
+    upserts: List[Tuple[Any, ...]] = []
+    for filename, (path, mtime_ns, file_size) in disk_entries.items():
+        cached = by_filename.get(filename)
+        if (
+            cached is not None
+            and int(cached["mtime_ns"]) == mtime_ns
+            and int(cached["file_size"]) == file_size
+        ):
+            try:
+                rec = json.loads(cached["record_json"])
+                if not isinstance(rec, dict) or "preview_url" not in rec:
+                    rec = None
+            except Exception:
+                rec = None
+        else:
+            rec = None
+
+        if rec is None:
+            rec = parse_file_fn(path)
+            if not rec or not rec.get("id"):
+                continue
+            upserts.append(
+                (
+                    str(rec["id"]),
+                    filename,
+                    mtime_ns,
+                    file_size,
+                    int(rec.get("deleted_at") or 0),
+                    1 if rec.get("pinned") else 0,
+                    str(rec.get("project") or "default"),
+                    int(rec.get("updated_at") or rec.get("created_at") or 0),
+                    json.dumps(rec, ensure_ascii=False),
+                )
+            )
+
+        is_deleted = bool(rec.get("deleted_at"))
+        if include_deleted == is_deleted:
+            results.append(rec)
+
+    if removed_filenames or upserts:
+        conn = _connect(db_path)
+        try:
+            if removed_filenames:
+                conn.executemany(
+                    "DELETE FROM canvas_meta WHERE filename = ?",
+                    [(fn,) for fn in removed_filenames],
+                )
+            if upserts:
+                conn.executemany(
+                    """
+                    INSERT INTO canvas_meta (
+                        id, filename, mtime_ns, file_size, deleted_at, pinned, project, updated_at, record_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        filename=excluded.filename,
+                        mtime_ns=excluded.mtime_ns,
+                        file_size=excluded.file_size,
+                        deleted_at=excluded.deleted_at,
+                        pinned=excluded.pinned,
+                        project=excluded.project,
+                        updated_at=excluded.updated_at,
+                        record_json=excluded.record_json
+                    """,
+                    upserts,
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    return results
 
 
 def upsert_task(db_path: str, task: Dict[str, Any]) -> None:
@@ -386,9 +390,14 @@ def prune_tasks(db_path: str, cutoff_ts: float, max_items: int = 1000) -> int:
     ensure_schema(db_path)
     conn = _connect(db_path)
     try:
+        stale_active_cutoff = min(float(cutoff_ts), time.time() - 7 * 86400.0)
         cur = conn.execute(
-            "DELETE FROM canvas_tasks WHERE status IN ('succeeded', 'failed', 'jimeng_pending') AND updated_at < ?",
-            (float(cutoff_ts),),
+            """
+            DELETE FROM canvas_tasks
+            WHERE (status IN ('succeeded', 'failed', 'cancelled', 'canceled', 'jimeng_pending') AND updated_at < ?)
+               OR (status IN ('running', 'queued') AND updated_at < ?)
+            """,
+            (float(cutoff_ts), stale_active_cutoff),
         )
         removed = cur.rowcount or 0
         total = conn.execute("SELECT COUNT(*) FROM canvas_tasks").fetchone()[0]
@@ -398,7 +407,7 @@ def prune_tasks(db_path: str, cutoff_ts: float, max_items: int = 1000) -> int:
                 """
                 DELETE FROM canvas_tasks WHERE id IN (
                     SELECT id FROM canvas_tasks
-                    WHERE status IN ('succeeded', 'failed', 'jimeng_pending')
+                    WHERE status IN ('succeeded', 'failed', 'cancelled', 'canceled', 'jimeng_pending')
                     ORDER BY updated_at ASC LIMIT ?
                 )
                 """,
@@ -411,7 +420,12 @@ def prune_tasks(db_path: str, cutoff_ts: float, max_items: int = 1000) -> int:
         conn.close()
 
 
-def lookup_media_blob(db_path: str, sha256_hex: str, mount_key: str) -> Optional[Dict[str, Any]]:
+def lookup_media_blob(
+    db_path: str,
+    sha256_hex: str,
+    mount_key: str,
+    expected_dir: str = "",
+) -> Optional[Dict[str, Any]]:
     if not sha256_hex or not mount_key:
         return None
     ensure_schema(db_path)
@@ -432,6 +446,14 @@ def lookup_media_blob(db_path: str, sha256_hex: str, mount_key: str) -> Optional
             )
             conn.commit()
             return None
+        if expected_dir:
+            try:
+                base_dir = os.path.realpath(expected_dir)
+                real_path = os.path.realpath(abs_path)
+                if os.path.commonpath([base_dir, real_path]) != base_dir:
+                    return None
+            except ValueError:
+                return None
         if expected_size > 0:
             try:
                 if os.path.getsize(abs_path) != expected_size:

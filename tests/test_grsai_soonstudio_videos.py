@@ -173,16 +173,27 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("images", pl_fl)
         self.assertNotIn("audios", pl_fl)
 
-        # Only first_frame (missing last_frame) => falls back to images (no partial firstFrame)
+        # Single first_frame (missing last_frame) without audio => sends firstFrame for I2V (no images/lastFrame)
         pl_only_first = main.build_grsai_video_payload(main.CanvasVideoRequest(
             prompt="only start frame",
             provider_id="grsai",
             model="minimax-h3",
             images=[{"url": img_a, "role": "first_frame"}],
         ), "minimax-h3")
-        self.assertEqual(pl_only_first["images"], [img_a])
-        self.assertNotIn("firstFrame", pl_only_first)
+        self.assertEqual(pl_only_first["firstFrame"], img_a)
         self.assertNotIn("lastFrame", pl_only_first)
+        self.assertNotIn("images", pl_only_first)
+
+        # Un-roled reference images => sends images list (R2V)
+        pl_unroled = main.build_grsai_video_payload(main.CanvasVideoRequest(
+            prompt="reference style",
+            provider_id="grsai",
+            model="minimax-h3",
+            images=[{"url": img_a}],
+        ), "minimax-h3")
+        self.assertEqual(pl_unroled["images"], [img_a])
+        self.assertNotIn("firstFrame", pl_unroled)
+        self.assertNotIn("lastFrame", pl_unroled)
 
         # With audio => switches to images + audios (cannot mix firstFrame/lastFrame)
         pl_ref = main.build_grsai_video_payload(main.CanvasVideoRequest(
@@ -1720,24 +1731,27 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
     async def test_video_task_query_cancel_auth_download_grsai_and_preview_fallback(self):
         # 1) /api/video-task-query across Runware, OpenRouter (/content?index=0), and Grsai
         def query_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/runware/requests/rw-ok-uuid":
+            rw_ok_id = "11111111-1111-4111-8111-000000000001"
+            rw_fail_id = "11111111-1111-4111-8111-000000000002"
+            rw_run_id = "11111111-1111-4111-8111-000000000003"
+            if request.url.path == f"/runware/requests/{rw_ok_id}":
                 self.assertEqual(request.headers.get("x-studio-channel-group"), "runware")
                 return httpx.Response(200, json={
                     "data": [{
                         "taskType": "videoInference",
-                        "taskUUID": "rw-ok-uuid",
+                        "taskUUID": rw_ok_id,
                         "status": "success",
                         "videoURL": "https://cdn.example.test/rw_recovered.mp4",
                     }]
                 })
-            if request.url.path == "/runware/requests/rw-fail-uuid":
+            if request.url.path == f"/runware/requests/{rw_fail_id}":
                 return httpx.Response(200, json={
-                    "data": [{"taskUUID": "rw-fail-uuid", "status": "failed"}],
+                    "data": [{"taskUUID": rw_fail_id, "status": "failed"}],
                     "errors": [{"message": "runware render error"}],
                 })
-            if request.url.path == "/runware/requests/rw-run-uuid":
+            if request.url.path == f"/runware/requests/{rw_run_id}":
                 return httpx.Response(200, json={
-                    "data": [{"taskUUID": "rw-run-uuid", "status": "processing"}],
+                    "data": [{"taskUUID": rw_run_id, "status": "processing"}],
                 })
             if request.url.path == "/openrouter/v1/videos/gen-vid-or-ok":
                 self.assertEqual(request.headers.get("x-studio-channel-group"), "openrouter")
@@ -1778,16 +1792,16 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(main, "get_api_provider", side_effect=get_provider_side_effect), \
                  patch.object(main, "provider_env_key_value", return_value="sk-soon-test"), \
                  patch.object(main.httpx, "AsyncClient", side_effect=lambda **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(query_handler), **kw)):
-                r_rw_ok = await api_client.post("/api/video-task-query", json={"provider_id": "soonstudio", "task_id": "rw-ok-uuid"})
+                r_rw_ok = await api_client.post("/api/video-task-query", json={"provider_id": "soonstudio", "task_id": "11111111-1111-4111-8111-000000000001"})
                 self.assertEqual(r_rw_ok.status_code, 200)
                 self.assertEqual(r_rw_ok.json()["status"], "succeeded")
                 self.assertTrue(r_rw_ok.json()["videos"][0].startswith("/assets/output/soon_rw_"))
 
-                r_rw_run = await api_client.post("/api/video-task-query", json={"provider_id": "soonstudio", "task_id": "rw-run-uuid"})
+                r_rw_run = await api_client.post("/api/video-task-query", json={"provider_id": "soonstudio", "task_id": "11111111-1111-4111-8111-000000000003"})
                 self.assertEqual(r_rw_run.status_code, 200)
                 self.assertEqual(r_rw_run.json()["status"], "running")
 
-                r_rw_fail = await api_client.post("/api/video-task-query", json={"provider_id": "soonstudio", "task_id": "rw-fail-uuid"})
+                r_rw_fail = await api_client.post("/api/video-task-query", json={"provider_id": "soonstudio", "task_id": "11111111-1111-4111-8111-000000000002"})
                 self.assertEqual(r_rw_fail.status_code, 200)
                 self.assertEqual(r_rw_fail.json()["status"], "failed")
                 self.assertIn("runware render error", r_rw_fail.json()["error"])

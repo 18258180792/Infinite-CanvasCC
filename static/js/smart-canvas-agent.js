@@ -2918,7 +2918,11 @@
         els.downloadStarredBtn.onclick = () => downloadAllStarredNodesZip();
 
         window.addEventListener('keydown', e => {
-            if ((e.metaKey || e.ctrlKey) && String(e.key || '').toLowerCase() === 'f') {
+            if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'f') {
+                const activeEl = document.activeElement;
+                const tag = String(activeEl?.tagName || '').toUpperCase();
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl?.isContentEditable) return;
+                if (document.querySelector('#imageEditModal.open, #abCompareModal.open, .modal.open')) return;
                 e.preventDefault();
                 toggleOutlinePanel(true);
             }
@@ -3825,7 +3829,14 @@
             };
             return;
         }
-        const pxPreview = (typeof SIZE_MAP !== 'undefined' && SIZE_MAP[state.ratioKey]?.[state.resTier]) || '1024x1024';
+        const allowedTiers = (typeof smartApiResolutionOptions === 'function' && state.imageProvider && state.imageModel)
+            ? smartApiResolutionOptions(state.imageProvider, state.imageModel)
+            : ['1k', '1.5k', '2k', '3k', '4k', '8k'];
+        const tiers = Array.from(new Set([...allowedTiers, ...(allowedTiers.includes('2k') ? [] : ['2k'])]));
+        if (!tiers.includes(state.resTier)) state.resTier = tiers.includes('2k') ? '2k' : (tiers[0] || '2k');
+        const pxPreview = (typeof SIZE_MAP !== 'undefined' && SIZE_MAP[state.ratioKey]?.[state.resTier])
+            || (typeof apiImageSize === 'function' ? apiImageSize(state.ratioKey, state.resTier, '', '') : '')
+            || '2048x2048';
         els.sizeBody.innerHTML = `
             <div class="sa-ratio-grid">
                 ${Object.entries(RATIO_KEY_TO_LABEL).map(([key, label]) => `
@@ -3833,7 +3844,7 @@
                 `).join('')}
             </div>
             <div class="sa-tier-row">
-                ${['1k', '2k', '4k'].map(tier => `
+                ${tiers.map(tier => `
                     <button type="button" class="sa-tier-btn ${state.resTier === tier ? 'active' : ''}" data-res-tier="${tier}">${tier.toUpperCase()}</button>
                 `).join('')}
             </div>
@@ -4277,23 +4288,34 @@
                     (node.inputNodeIds || []).forEach(id => { if (!originIds.includes(id)) originIds.push(id); });
                     if (!originIds.includes(node.id)) originIds.unshift(node.id);
                     const prevAuto = state.autoRun;
+                    let created = [];
                     state.autoRun = true;
-                    const created = applyPlanTasksToCanvas({
-                        action: 'create_generation_node',
-                        reply: '已按视觉质检结果发起修正重绘',
-                        tasks: [{
-                            title: `${(node.title || '微调').slice(0, 10)}·修正`,
-                            source_node_ids: originIds,
-                            prompt: data.refined_prompt || ct.prompt,
-                            aspect_ratio: data.aspect_ratio || ''
-                        }]
-                    });
-                    state.autoRun = prevAuto;
-                    if (created.length && els.messages) {
-                        const msgBody = line.closest('.sa-created-list');
-                        if (msgBody) {
-                            created.forEach(item => msgBody.appendChild(buildMinimalCreatedLine(item)));
-                            scrollMessagesBottom();
+                    try {
+                        created = applyPlanTasksToCanvas({
+                            action: 'create_generation_node',
+                            reply: '已按视觉质检结果发起修正重绘',
+                            tasks: [{
+                                title: `${(node.title || '微调').slice(0, 10)}·修正`,
+                                source_node_ids: originIds,
+                                prompt: data.refined_prompt || ct.prompt,
+                                aspect_ratio: data.aspect_ratio || ''
+                            }]
+                        });
+                    } finally {
+                        state.autoRun = prevAuto;
+                    }
+                    if (created.length) {
+                        const targetMsg = currentThread()?.messages?.find(m => Array.isArray(m.createdTasks) && m.createdTasks.some(item => item.targetNodeId === ct.targetNodeId));
+                        if (targetMsg) {
+                            targetMsg.createdTasks.push(...created);
+                            saveThreads();
+                        }
+                        if (els.messages) {
+                            const msgBody = line.closest('.sa-created-list');
+                            if (msgBody) {
+                                created.forEach(item => msgBody.appendChild(buildMinimalCreatedLine(item)));
+                                scrollMessagesBottom();
+                            }
                         }
                     }
                 };
@@ -4631,7 +4653,12 @@
                 const dimItem = sourceDetails.find(d => d.width > 0 && d.height > 0);
                 if (dimItem) ratio = closestRatioKeyForDimensions(dimItem.width, dimItem.height);
             }
-            resolution = typeof defaultSmartApiResolution === 'function' ? defaultSmartApiResolution(mdl) : '1k';
+            resolution = typeof defaultSmartApiResolution === 'function'
+                ? defaultSmartApiResolution(mdl)
+                : (typeof smartWorkspaceDefaultResolution === 'function' ? smartWorkspaceDefaultResolution() : '2k');
+            if (resolution === 'auto' && !(typeof isGptImageAutoSizeModel === 'function' && isGptImageAutoSizeModel(mdl))) {
+                resolution = typeof smartWorkspaceDefaultResolution === 'function' ? smartWorkspaceDefaultResolution() : '2k';
+            }
         }
 
         if (pid === 'modelscope') {
@@ -4774,8 +4801,9 @@
 
         const prevGlobalSettings = typeof cloneSmartSettings === 'function' ? cloneSmartSettings(settings) : null;
         settings = { ...settings, ...(typeof cloneSmartSettings === 'function' ? cloneSmartSettings(nodeRunSettings) : nodeRunSettings) };
+        const taskKind = nodeRunSettings.apiKind === 'video' ? 'video' : 'image';
         const runLog = typeof smartRunSnapshot === 'function'
-            ? smartRunSnapshot(genNode, promptText, refs, 'image')
+            ? smartRunSnapshot(genNode, promptText, refs, taskKind)
             : null;
         if (prevGlobalSettings) settings = prevGlobalSettings;
 
@@ -4798,6 +4826,33 @@
         if (typeof render === 'function') render();
 
         try {
+            if (taskKind === 'video' && typeof submitApiVideoTask === 'function') {
+                const videoTask = await submitApiVideoTask(modelPrompt, refs, nodeRunSettings);
+                if (!videoTask?.taskId) throw new Error('未获取到视频生成任务 ID');
+                genNode.pendingTasks = [{
+                    taskId: videoTask.taskId,
+                    kind: 'video',
+                    providerId: videoTask.providerId,
+                    model: videoTask.model
+                }];
+                genNode.pending = 1;
+                genNode.running = false;
+                if (typeof render === 'function') render();
+                if (typeof scheduleSave === 'function') scheduleSave();
+                if (typeof saveCanvas === 'function') await saveCanvas();
+                if (typeof resumeSmartPendingNode === 'function') {
+                    await resumeSmartPendingNode(genNode, { run: runLog, runLogStart });
+                }
+                if (genNode.jimengPending || (typeof smartRecoverableImageTask === 'function' && smartRecoverableImageTask(genNode))) {
+                    if (typeof scheduleSave === 'function') scheduleSave();
+                    return;
+                }
+                if (runLog && (genNode.images || []).length && typeof addSmartGenerationLog === 'function') {
+                    addSmartGenerationLog({ run: runLog, outputs: genNode.images || [], runMs: Date.now() - runLogStart });
+                }
+                if (typeof scheduleSave === 'function') scheduleSave();
+                return;
+            }
             if (nodeRunSettings.engine === 'modelscope' && typeof runModelscopeGeneration === 'function') {
                 genNode.running = true;
                 if (typeof render === 'function') render();
@@ -4850,19 +4905,27 @@
         }
     }
 
-    function executeOrganizeOperations(organize) {
+    function executeOrganizeOperations(organize, stepIdToNodeId=null) {
         if (!organize || typeof organize !== 'object') return false;
+        const resolveNodeRef = raw => {
+            const key = String(raw || '').split('#')[0].trim();
+            if (!key) return '';
+            return (stepIdToNodeId && stepIdToNodeId.get(key)) || key;
+        };
+        const mapIdList = list => Array.isArray(list) ? list.map(resolveNodeRef).filter(Boolean) : [];
         let touched = false;
         if (Array.isArray(organize.renames)) {
             organize.renames.forEach(item => {
-                if (item?.node_id && item?.title && window.SmartCanvasOps?.renameNode(item.node_id, item.title, { skipUndo: true, silent: true })) {
+                const nid = resolveNodeRef(item?.node_id);
+                if (nid && item?.title && window.SmartCanvasOps?.renameNode(nid, item.title, { skipUndo: true, silent: true })) {
                     touched = true;
                 }
             });
         }
         if (Array.isArray(organize.stars)) {
             organize.stars.forEach(item => {
-                if (item?.node_id && window.SmartCanvasOps?.setNodeStarred(item.node_id, item.starred !== false, { skipUndo: true, silent: true })) {
+                const nid = resolveNodeRef(item?.node_id);
+                if (nid && window.SmartCanvasOps?.setNodeStarred(nid, item.starred !== false, { skipUndo: true, silent: true })) {
                     touched = true;
                 }
             });
@@ -4877,32 +4940,33 @@
             });
         }
         groupsList.forEach(grp => {
-            if (window.SmartCanvasOps?.createGroupFromIds(grp.node_ids, grp.title || '智能分组', { skipUndo: true, silent: true })) {
+            const ids = mapIdList(grp.node_ids);
+            if (ids.length && window.SmartCanvasOps?.createGroupFromIds(ids, grp.title || '智能分组', { skipUndo: true, silent: true })) {
                 touched = true;
             }
         });
         if (organize.align && window.SmartCanvasOps?.alignNodes) {
-            const ids = Array.isArray(organize.target_node_ids) && organize.target_node_ids.length
-                ? organize.target_node_ids
+            const mappedTargets = mapIdList(organize.target_node_ids);
+            const ids = mappedTargets.length
+                ? mappedTargets
                 : (typeof selectedNodeIds === 'function' ? selectedNodeIds() : []);
             if (window.SmartCanvasOps.alignNodes(organize.align, { ids, silent: true })) {
                 touched = true;
             }
         } else if (organize.arrange && window.SmartCanvasOps?.arrangeNodes) {
-            const ids = Array.isArray(organize.target_node_ids) && organize.target_node_ids.length
-                ? organize.target_node_ids
-                : [];
+            const ids = mapIdList(organize.target_node_ids);
             if (window.SmartCanvasOps.arrangeNodes({ ids, silent: true })) {
                 touched = true;
             }
         }
-        const hasSelectIds = Array.isArray(organize.select_node_ids) && organize.select_node_ids.length > 0;
+        const selectIds = mapIdList(organize.select_node_ids);
+        const hasSelectIds = selectIds.length > 0;
         if (hasSelectIds && window.SmartCanvasOps?.selectNodes) {
-            if (window.SmartCanvasOps.selectNodes(organize.select_node_ids, { silent: true })) {
+            if (window.SmartCanvasOps.selectNodes(selectIds, { silent: true })) {
                 touched = true;
             }
         }
-        const focusTargetId = organize.focus_node_id || (hasSelectIds ? organize.select_node_ids[0] : '');
+        const focusTargetId = resolveNodeRef(organize.focus_node_id) || (hasSelectIds ? selectIds[0] : '');
         if (focusTargetId) {
             focusCanvasNodeById(focusTargetId, !hasSelectIds);
             touched = true;
@@ -5052,7 +5116,7 @@
 
         // 3. Apply any canvas organization/grouping/renaming/starring/selection operations
         if (hasOrganize) {
-            executeOrganizeOperations(plan.organize);
+            executeOrganizeOperations(plan.organize, stepIdToNodeId);
         }
 
         if (firstCreatedNode) {
@@ -5237,7 +5301,9 @@
             const processSse = block => {
                 const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n');
                 if (!data || data === '[DONE]') return;
-                const evt = JSON.parse(data);
+                let evt = null;
+                try { evt = JSON.parse(data); } catch (_) { return; }
+                if (!evt || typeof evt !== 'object') return;
                 if (evt.type === 'delta' && evt.delta) {
                     fullRaw += evt.delta;
                     emitVisible();
@@ -5479,7 +5545,9 @@
                             .map(l => l.slice(5).trimStart())
                             .join('\n');
                         if (!dataLine || dataLine === '[DONE]') return;
-                        const evt = JSON.parse(dataLine);
+                        let evt = null;
+                        try { evt = JSON.parse(dataLine); } catch (_) { return; }
+                        if (!evt || typeof evt !== 'object') return;
                         if (evt.type === 'status') {
                             stageText = evt.message || '正在处理…';
                             renderLiveStatus();

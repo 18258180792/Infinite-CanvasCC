@@ -294,7 +294,17 @@ function sortCanvases(list){
     });
 }
 
-async function loadAll(){
+let deferredLoadAllTimer = 0;
+async function loadAll(options={}){
+    if(!options?.force && typeof document !== 'undefined' && document.querySelector?.('.ws-project-name-input, .ws-card-title-input, .ws-create-input')){
+        if(!deferredLoadAllTimer){
+            deferredLoadAllTimer = setTimeout(() => {
+                deferredLoadAllTimer = 0;
+                loadAll(options);
+            }, 400);
+        }
+        return;
+    }
     try {
         const [pRes, cRes] = await Promise.all([
             fetch('/api/projects'),
@@ -1086,7 +1096,13 @@ function exportResourceName(url, index, used){
     return finalName;
 }
 async function fetchResourceBytes(url){
-    const res = await fetch(url);
+    const raw = String(url || '').trim();
+    let res = null;
+    if(!raw.startsWith('/')){
+        res = await fetch(`/api/download-output?url=${encodeURIComponent(raw)}`);
+    } else {
+        res = await fetch(raw);
+    }
     if(!res.ok) throw new Error(`HTTP ${res.status}`);
     return new Uint8Array(await res.arrayBuffer());
 }

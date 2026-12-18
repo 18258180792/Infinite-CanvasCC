@@ -1,18 +1,18 @@
 {
-  "version": "2026.12.17.1",
-  "updated_at": "2026-12-17T11:50:00+08:00",
+  "version": "2026.12.18.1",
+  "updated_at": "2026-12-18T20:20:00+08:00",
   "items": [
     {
       "type": "feat",
-      "text": "SoonStudio 全通道接口对齐：新增 Fal 通用通道（生图/视频）及可灵、Vidu、MiniMax V2/V1、Seedance、万相、Higgsfield 与通用 /v2/videos/generations 兜底路由，新增 GPT-5+ /v1/responses 对话/流式通道，并补齐目录分组、余额查询、任务对账（X-Studio-Task-Id）与单模型路由覆盖。"
-    },
-    {
-      "type": "feat",
-      "text": "视频前端界面改为按平台与模型能力动态显隐：自动隐藏不支持的分辨率、画面比例（含图生视频自适应）、离散时长自定义框及开关，并在连接不支持的参考视频/音频时显示忽略提示。"
+      "text": "智能画布设计流程提速：工作区默认锁定 2K 分辨率并记忆偏好；单图生成视频默认首帧图生视频（I2V）、多参考自动切换全能参考（R2V）；新增同参考一键切换伴随模型对比生成、双图 A/B 卷帘对比（快捷键 C）、多选一键打包 ZIP 导出，以及局部遮罩橡皮擦与撤回重做记录。"
     },
     {
       "type": "fix",
-      "text": "修复 SoonStudio 异步生图 pollUrl 优先轮询与 language=zh 传参、Runware/Fal 手动恢复分支、Kling data.task_result.videos 结果提取、HTTP 402 余额不足提示及设置页线路列表清理。"
+      "text": "后端与同步稳定性全面加固：修复 SQLite WAL 锁竞争与画布并发写入冲突、无基线 PATCH 删除墓碑丢失及解组/合组卡片复活问题；修正 OpenAI Responses Pre-send 重试边界（ReadTimeout 不再二次重发）、Cloud R2 私密上传与 24MB 限制、MiniMax H3 单帧 I2V 与 SoonStudio Fal/Qwen/OpenRouter/Vidu 路由及资产库损坏 409 保护。"
+    },
+    {
+      "type": "fix",
+      "text": "修复前端渐进同步日志前置覆盖、Agent 自动排版与 video 分发、资产上传 accept 残留、Midjourney 输入法 Enter 误提交与焦点丢失；修复 macOS 即梦 CLI 安装/登录脚本路径与引号问题，并清理遗留冗余 JS 备份文件。"
     }
   ]
 }

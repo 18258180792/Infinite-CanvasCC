@@ -427,6 +427,7 @@
             this.hasBaseline = false;
             this.nodeStrings = new Map();
             this.nodeOrder = [];
+            this.nodeOrderStr = '[]';
             this.connectionsStr = '';
             this.viewportStr = '';
             this.settingsStr = '';
@@ -434,9 +435,25 @@
             this.icon = '';
             this.logsStr = '';
             this.logsCount = 0;
+            this._lastSnapshot = null;
         }
 
-        setBaseline(corePayload) {
+        setBaseline(corePayload, snapshot=null) {
+            if (snapshot && snapshot.nodeStrings instanceof Map) {
+                this.nodeStrings = new Map(snapshot.nodeStrings);
+                this.nodeOrder = Array.isArray(snapshot.nodeOrder) ? snapshot.nodeOrder.slice() : [];
+                this.nodeOrderStr = snapshot.nodeOrderStr || JSON.stringify(this.nodeOrder);
+                this.connectionsStr = snapshot.connectionsStr ?? JSON.stringify(corePayload?.connections || []);
+                this.viewportStr = snapshot.viewportStr ?? JSON.stringify(corePayload?.viewport || { x: 0, y: 0, scale: 1 });
+                this.settingsStr = snapshot.settingsStr ?? JSON.stringify(corePayload?.settings || {});
+                this.title = String(snapshot.title ?? corePayload?.title ?? '');
+                this.icon = String(snapshot.icon ?? corePayload?.icon ?? '');
+                this.logsCount = Number(snapshot.logsCount ?? 0);
+                this.logsStr = snapshot.logsStr ?? '[]';
+                this._lastSnapshot = null;
+                this.hasBaseline = true;
+                return;
+            }
             this.nodeStrings = new Map();
             this.nodeOrder = [];
             (corePayload?.nodes || []).forEach(n => {
@@ -444,6 +461,7 @@
                 this.nodeOrder.push(n.id);
                 this.nodeStrings.set(n.id, JSON.stringify(n));
             });
+            this.nodeOrderStr = JSON.stringify(this.nodeOrder);
             this.connectionsStr = JSON.stringify(corePayload?.connections || []);
             this.viewportStr = JSON.stringify(corePayload?.viewport || { x: 0, y: 0, scale: 1 });
             this.settingsStr = JSON.stringify(corePayload?.settings || {});
@@ -452,6 +470,7 @@
             const logs = Array.isArray(corePayload?.logs) ? corePayload.logs : [];
             this.logsCount = logs.length;
             this.logsStr = JSON.stringify(logs);
+            this._lastSnapshot = null;
             this.hasBaseline = true;
         }
 
@@ -496,7 +515,8 @@
                 patchBody.delete_node_ids = deleteNodeIds;
                 hasChanges = true;
             }
-            if (JSON.stringify(curOrder) !== JSON.stringify(this.nodeOrder)) {
+            const curOrderStr = JSON.stringify(curOrder);
+            if (curOrderStr !== this.nodeOrderStr) {
                 patchBody.node_order = curOrder;
                 hasChanges = true;
             }
@@ -534,18 +554,30 @@
             const curLogs = Array.isArray(corePayload?.logs) ? corePayload.logs : [];
             const curLogsStr = JSON.stringify(curLogs);
             if (curLogsStr !== this.logsStr) {
-                if (curLogs.length > this.logsCount && this.logsCount > 0 && curLogs.length < 500) {
-                    const prevPrefix = JSON.stringify(curLogs.slice(0, this.logsCount));
-                    if (prevPrefix === this.logsStr) {
-                        patchBody.append_logs = curLogs.slice(this.logsCount);
-                    } else {
-                        patchBody.logs = curLogs;
-                    }
+                // Only emit tail-only append_logs when the exact baseline prefix sits at [0..logsCount)
+                // Prepended logs (newest-first, e.g. addSmartGenerationLog) must send full patchBody.logs.
+                const canCheckAppend = curLogs.length > this.logsCount && this.logsCount > 0 && curLogs.length < 500;
+                const matchesBaselinePrefix = canCheckAppend && JSON.stringify(curLogs.slice(0, this.logsCount)) === this.logsStr;
+                if (matchesBaselinePrefix) {
+                    patchBody.append_logs = curLogs.slice(this.logsCount);
                 } else {
                     patchBody.logs = curLogs;
                 }
                 hasChanges = true;
             }
+
+            this._lastSnapshot = {
+                nodeStrings: curMap,
+                nodeOrder: curOrder,
+                nodeOrderStr: curOrderStr,
+                connectionsStr: curConnsStr,
+                viewportStr: curViewportStr,
+                settingsStr: curSettingsStr,
+                title: curTitle,
+                icon: curIcon,
+                logsCount: curLogs.length,
+                logsStr: curLogsStr,
+            };
 
             if (!hasChanges) {
                 return { mode: 'noop', body: null };

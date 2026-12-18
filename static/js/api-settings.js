@@ -2057,6 +2057,7 @@ function rhEditorGraphFit(){
     g.y = (wrap.clientHeight - g.h * k) / 2;
     applyRhEditorGraphTransform();
 }
+let rhPanZoomWindowBound = false;
 function bindRhWorkflowEditorPanZoom(){
     const svg = rhWorkflowEditorGraphSvg;
     const wrap = rhWorkflowEditorGraphWrap;
@@ -2083,19 +2084,22 @@ function bindRhWorkflowEditorPanZoom(){
         rhWorkflowEditorState.pan = { sx:event.clientX, sy:event.clientY, ox:rhWorkflowEditorState.graph.x, oy:rhWorkflowEditorState.graph.y };
         wrap.classList.add('is-panning');
     });
-    window.addEventListener('mousemove', event => {
-        const pan = rhWorkflowEditorState.pan;
-        if(!pan) return;
-        rhWorkflowEditorState.graph.x = pan.ox + event.clientX - pan.sx;
-        rhWorkflowEditorState.graph.y = pan.oy + event.clientY - pan.sy;
-        applyRhEditorGraphTransform();
-    });
-    window.addEventListener('mouseup', () => {
-        if(rhWorkflowEditorState.pan){
-            rhWorkflowEditorState.pan = null;
-            wrap.classList.remove('is-panning');
-        }
-    });
+    if(!rhPanZoomWindowBound){
+        rhPanZoomWindowBound = true;
+        window.addEventListener('mousemove', event => {
+            const pan = rhWorkflowEditorState.pan;
+            if(!pan) return;
+            rhWorkflowEditorState.graph.x = pan.ox + event.clientX - pan.sx;
+            rhWorkflowEditorState.graph.y = pan.oy + event.clientY - pan.sy;
+            applyRhEditorGraphTransform();
+        });
+        window.addEventListener('mouseup', () => {
+            if(rhWorkflowEditorState.pan){
+                rhWorkflowEditorState.pan = null;
+                rhWorkflowEditorGraphWrap?.classList.remove('is-panning');
+            }
+        });
+    }
 }
 function renderRunningHubCards(){
     const item = provider();
@@ -2733,24 +2737,36 @@ async function startJimengLogin(){
         }
     }
 }
+let jimengLoginPollInFlight = false;
 async function pollJimengLogin(){
+    if(jimengLoginPollInFlight) return;
+    jimengLoginPollInFlight = true;
     try {
         const data = await fetch('/api/jimeng/login/status').then(r => r.json());
         renderJimengLoginBox(data);
         if(data.logged_in){
             clearInterval(jimengLoginTimer);
+            jimengLoginTimer = null;
             setJimengStatus('已登录', true);
             if(jimengCredit) jimengCredit.textContent = jimengCreditText(data.raw);
         } else if(data.running){
             setJimengStatus('等待扫码...');
         } else {
+            clearInterval(jimengLoginTimer);
+            jimengLoginTimer = null;
             setJimengStatus('未登录', false);
         }
     } catch(e){
         clearInterval(jimengLoginTimer);
+        jimengLoginTimer = null;
         setJimengStatus('登录检测失败', false);
+    } finally {
+        jimengLoginPollInFlight = false;
     }
 }
+window.addEventListener('beforeunload', () => {
+    if(jimengLoginTimer){ clearInterval(jimengLoginTimer); jimengLoginTimer = null; }
+});
 async function refreshJimengCredit(){
     setJimengStatus('查询余额...');
     try {
@@ -3820,7 +3836,8 @@ function removeMsLora(index){
     renderMsLoras();
 }
 function selectProvider(id){
-    if(isProviderTemporarilyHidden(providers.find(item => item.id === id))) return;
+    const target = providers.find(item => item.id === id);
+    if(!target || isProviderTemporarilyHidden(target)) return;
     recommendInlineOpen = false;
     syncRecommendView();
     renderRecommendApi();

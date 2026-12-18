@@ -183,12 +183,12 @@ test('videoModelDurationSpec & renderVideoDurationControl clamp duration limits 
 
 test('smart-canvas.html bumps smart-canvas.js cache version and runApiVideoGeneration uses durSpec & happywan 10 audios', () => {
     assert.match(smartCanvasHtml, /smart-canvas\.js\?v=[0-9.]+/);
-    assert.match(smartCanvasSrc, /videoModelDurationSpec\(runSettings\.videoModel,\s*runSettings\.videoResolution\)/);
+    assert.match(smartCanvasSrc, /videoModelDurationSpec\(runSettings\.videoModel,\s*runSettings\.videoResolution,\s*runSettings\.videoProvider\)/);
     assert.match(smartCanvasSrc, /happywan\/i\.test\(runSettings\.videoModel \|\| ''\) \? 10 : 3/);
     assert.match(smartCanvasSrc, /function renderApiVideoParams\(\)[\s\S]*?renderVideoCapabilityToggles\(settings\.videoProvider,\s*settings\.videoModel\)/);
     assert.match(smartCanvasSrc, /function renderVolcengineVideoParams\(\)[\s\S]*?renderVideoCapabilityToggles\('volcengine',\s*settings\.videoModel\)/);
     assert.match(smartCanvasSrc, /const caps = videoModelCapabilities\(runSettings\.videoProvider \|\| 'comfly',\s*runSettings\.videoModel \|\| 'veo3-fast'\)/);
-    assert.match(smartCanvasSrc, /generate_audio:\s*Boolean\(caps\.generateAudio && runSettings\.videoGenerateAudio\)/);
+    assert.match(smartCanvasSrc, /payload\.generate_audio = Boolean\(runSettings\.videoGenerateAudio\);/);
 });
 
 test('videoModelCapabilities and renderVideoCapabilityToggles adapt switches per provider and model', () => {
@@ -416,7 +416,7 @@ test('HappyWan supports auto duration, Kling 4.0 preserves 4k selection, and vid
     assert.match(smartCanvasSrc, /function renderApiVideoParams\(\)[\s\S]*?renderVideoInputModeControl\(settings\.videoProvider,\s*settings\.videoModel\)/);
     assert.match(smartCanvasSrc, /key === 'videoDuration' && String\(value \?\? ''\)\.trim\(\)\.toLowerCase\(\) === 'auto'\)\s*\?\s*'auto'/);
     assert.match(smartCanvasSrc, /video_input_mode:\s*videoInputMode/);
-    assert.match(smartCanvasSrc, /durSpec\.allowAuto && rawDurStr === 'auto'\)\s*\?\s*'auto'/);
+    assert.match(smartCanvasSrc, /scopedDurSpec\.allowAuto && rawDurStr === 'auto'\)\s*\?\s*'auto'/);
 
     // 5) Async video task submission, recovery, cancellation, stages, & cascade assertions
     assert.match(smartCanvasSrc, /async function submitApiVideoTask\(/);

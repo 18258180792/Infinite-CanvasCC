@@ -265,7 +265,8 @@ class CloudVideoUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok_resp.status_code, 200)
 
         all_timeout_modes = []
-        with patch.dict(os.environ, {}, clear=False):
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(main.urllib.request, "getproxies", return_value={}):
             for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
                 os.environ.pop(k, None)
             with patch.object(main.httpx, "AsyncClient", side_effect=lambda **kw: HangingAsyncClient(mode_log=all_timeout_modes, succeed_on_second=False, **kw)):
@@ -279,6 +280,23 @@ class CloudVideoUploadTests(unittest.IsolatedAsyncioTestCase):
                         total_timeout=0.05,
                     )
         self.assertEqual(all_timeout_modes, [False])
+
+        sys_proxy_modes = []
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(main.urllib.request, "getproxies", return_value={"https": "http://127.0.0.1:10808"}):
+            for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+                os.environ.pop(k, None)
+            with patch.object(main.httpx, "AsyncClient", side_effect=lambda **kw: HangingAsyncClient(mode_log=sys_proxy_modes, succeed_on_second=True, **kw)):
+                ok_sys = await main._cloud_upload_post(
+                    "https://tmpfile.link/api/upload",
+                    file_field="file",
+                    path=str(video_path),
+                    content_type="video/mp4",
+                    prefer_direct=True,
+                    total_timeout=0.05,
+                )
+        self.assertEqual(sys_proxy_modes, [False, True])
+        self.assertEqual(ok_sys.status_code, 200)
 
     async def test_private_cloud_unconfigured_503_and_auto_omits_private_cloud(self):
         video_path = self._write_output_file("unconfigured_clip.mp4")

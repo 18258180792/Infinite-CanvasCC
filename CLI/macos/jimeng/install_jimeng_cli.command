@@ -27,10 +27,9 @@ LOG_PATH="$LOG_DIR/jimeng-cli-install-$(date +%Y%m%d-%H%M%S).log"
 
     # 确保 ~/.local/bin 在 PATH 中
     export PATH="$HOME/.local/bin:$PATH"
-    # 重新加载 profile
+    # 重新加载 bash profile
     . ~/.profile 2>/dev/null || true
     . ~/.bashrc 2>/dev/null || true
-    . ~/.zshrc 2>/dev/null || true
 
     DREAMINA_BIN=$(command -v dreamina || find "$HOME" -maxdepth 4 -type f -name dreamina 2>/dev/null | head -n 1)
     if [ -z "$DREAMINA_BIN" ]; then
@@ -43,7 +42,7 @@ LOG_PATH="$LOG_DIR/jimeng-cli-install-$(date +%Y%m%d-%H%M%S).log"
     fi
 
     echo "dreamina 已安装: $DREAMINA_BIN"
-    $DREAMINA_BIN -h >/dev/null 2>&1 || true
+    "$DREAMINA_BIN" -h >/dev/null 2>&1 || true
     echo ""
 
     API_DIR="$PWD/API"
@@ -55,6 +54,9 @@ LOG_PATH="$LOG_DIR/jimeng-cli-install-$(date +%Y%m%d-%H%M%S).log"
     if grep -q '^DREAMINA_BIN' "$ENV_PATH" 2>/dev/null; then
         sed -i '' '/^DREAMINA_BIN/d' "$ENV_PATH"
     fi
+    if [ -s "$ENV_PATH" ] && [ -n "$(tail -c 1 "$ENV_PATH" 2>/dev/null)" ]; then
+        printf '\n' >> "$ENV_PATH"
+    fi
     echo "JIMENG_USE_WSL=0" >> "$ENV_PATH"
     echo "DREAMINA_BIN=$DREAMINA_BIN" >> "$ENV_PATH"
     echo "已更新 API/.env: JIMENG_USE_WSL=0, DREAMINA_BIN=$DREAMINA_BIN"
@@ -63,6 +65,7 @@ LOG_PATH="$LOG_DIR/jimeng-cli-install-$(date +%Y%m%d-%H%M%S).log"
     echo "是否立即登录？(y/N): "
     read -r ANSWER
     if [ "$ANSWER" = "y" ] || [ "$ANSWER" = "Y" ]; then
+        chmod +x "$SCRIPT_DIR/login_jimeng_cli.command" 2>/dev/null || true
         open "$SCRIPT_DIR/login_jimeng_cli.command"
     fi
 

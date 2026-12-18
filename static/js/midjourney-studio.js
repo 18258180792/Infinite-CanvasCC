@@ -939,12 +939,19 @@
 
     function startPollingTask(taskId){
         stopPollingTask(taskId);
+        let transientErrors = 0;
         const tick = async () => {
             if(!appState?.activeTasks?.some(t => t.taskId === taskId)) return;
             try {
                 const done = await pollTaskOnce(taskId);
+                transientErrors = 0;
                 if(done) return;
             } catch(err){
+                transientErrors += 1;
+                if(transientErrors < 5 && appState?.activeTasks?.some(t => t.taskId === taskId)){
+                    pollTimers.set(taskId, setTimeout(tick, Math.min(8000, 2400 * transientErrors)));
+                    return;
+                }
                 appState.activeTasks = appState.activeTasks.filter(t => t.taskId !== taskId);
                 appState.lastError = err.message || 'Midjourney 轮询失败';
                 persistState();
@@ -1226,7 +1233,7 @@
             const fullLib = libData.library || {};
             const libs = Array.isArray(fullLib.libraries) ? fullLib.libraries : [fullLib];
             const targetLib = libs.find(l => l.id === fullLib.active_library_id) || libs[0];
-            const cat = (targetLib?.categories || []).find(c => c.type === 'image');
+            const cat = (targetLib?.categories || []).find(c => c.type === 'image' || !c.type);
             if(!cat){
                 showToast('素材库中未找到图片分类，请先前往素材库创建分类');
                 return;
@@ -1252,9 +1259,12 @@
 
     function downloadImage(url){
         if(!url) return;
+        const name = (String(url).split('/').pop()?.split('?')[0]) || 'midjourney.png';
         const a = document.createElement('a');
-        a.href = displayMediaUrl(url);
-        a.download = (url.split('/').pop()?.split('?')[0]) || 'midjourney.png';
+        a.href = /^(https?:\/\/|\/output\/|\/assets\/|\/api\/storage-files\/)/i.test(String(url))
+            ? `/api/download-output?url=${encodeURIComponent(url)}&name=${encodeURIComponent(name)}`
+            : displayMediaUrl(url);
+        a.download = name;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -1444,7 +1454,7 @@
                 });
                 if(field.tagName === 'TEXTAREA' && key === 'prompt'){
                     field.addEventListener('keydown', e => {
-                        if(e.key === 'Enter' && !e.shiftKey){
+                        if(e.key === 'Enter' && !e.shiftKey && !e.isComposing){
                             e.preventDefault();
                             submitMainTask();
                         }
@@ -1704,8 +1714,21 @@
     function render(){
         const root = global.document?.getElementById('mjStudioApp');
         if(!root || !appState) return;
+        const active = global.document?.activeElement;
+        const fieldKey = active?.closest?.('#mjStudioApp') ? active?.dataset?.mjField : '';
+        const selStart = typeof active?.selectionStart === 'number' ? active.selectionStart : null;
+        const selEnd = typeof active?.selectionEnd === 'number' ? active.selectionEnd : null;
         root.innerHTML = renderAppHtml(appState, providersCache);
         bindEvents(root);
+        if(fieldKey){
+            const nextField = root.querySelector(`[data-mj-field="${fieldKey}"]`);
+            if(nextField && !nextField.disabled){
+                nextField.focus();
+                if(selStart !== null && selEnd !== null){
+                    try { nextField.setSelectionRange(selStart, selEnd); } catch(e) {}
+                }
+            }
+        }
     }
 
     async function init(){

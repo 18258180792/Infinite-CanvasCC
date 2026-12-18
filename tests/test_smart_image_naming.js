@@ -41,7 +41,7 @@ test('API generation submits the captured canvas ID for every image task', async
     const requests = [];
     const ctx = context({
         canvas:{id:'project-current'}, canvasId:'project-url', settings:{}, API_RATIO_VALUES:{},
-        SMART_REFERENCE_IMAGE_MAX:8, sizeForRun:() => '1024x1024', imageRefsOnly:refs => refs,
+        SMART_REFERENCE_IMAGE_MAX:8, sizeForRun:() => '1024x1024', imageRefsOnly:refs => refs, smartApiOutputFormatProfile:() => null,
         fetch:async (url, options) => {
             requests.push({url, payload:JSON.parse(options.body)});
             return {ok:true, json:async () => ({task_id:'task-' + requests.length})};

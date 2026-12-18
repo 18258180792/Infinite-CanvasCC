@@ -141,12 +141,19 @@ class ConnectionManager:
         print(f"WS Connected. Total: {len(self.active_connections)}, Online: {self.online_count()}")
         await self.broadcast_count()
 
-    async def disconnect(self, websocket: WebSocket, client_id: str = None):
-        if websocket in self.active_connections:
+    def _drop_connection(self, websocket: WebSocket):
+        while websocket in self.active_connections:
             self.active_connections.remove(websocket)
-        self.connection_clients.pop(websocket, None)
+        client_id = self.connection_clients.pop(websocket, None)
         if client_id and self.user_connections.get(client_id) is websocket:
-            del self.user_connections[client_id]
+            self.user_connections.pop(client_id, None)
+        return client_id
+
+    async def disconnect(self, websocket: WebSocket, client_id: str = None):
+        dropped_id = self._drop_connection(websocket)
+        eff_id = client_id or dropped_id
+        if eff_id and self.user_connections.get(eff_id) is websocket:
+            self.user_connections.pop(eff_id, None)
         print(f"WS Disconnected. Total: {len(self.active_connections)}, Online: {self.online_count()}")
         await self.broadcast_count()
 
@@ -157,24 +164,23 @@ class ConnectionManager:
         }
         return len(visible_clients)
 
+    async def _broadcast_text(self, data: str, label: str = ""):
+        dead: List[WebSocket] = []
+        for connection in self.active_connections[:]:
+            try:
+                await connection.send_text(data)
+            except Exception as e:
+                print(f"Broadcast {label}error: {e}".replace("  ", " "))
+                dead.append(connection)
+        for conn in dead:
+            self._drop_connection(conn)
+
     async def broadcast_count(self):
         count = self.online_count()
-        data = json.dumps({"type": "stats", "online_count": count})
-        for connection in self.active_connections[:]:
-            try:
-                await connection.send_text(data)
-            except Exception as e:
-                print(f"Broadcast error: {e}")
-                self.active_connections.remove(connection)
+        await self._broadcast_text(json.dumps({"type": "stats", "online_count": count}))
 
     async def broadcast_new_image(self, image_data: dict):
-        data = json.dumps({"type": "new_image", "data": image_data})
-        for connection in self.active_connections[:]:
-            try:
-                await connection.send_text(data)
-            except Exception as e:
-                print(f"Broadcast image error: {e}")
-                self.active_connections.remove(connection)
+        await self._broadcast_text(json.dumps({"type": "new_image", "data": image_data}), "image ")
 
     async def broadcast_canvas_updated(self, canvas_id: str, updated_at: int, client_id: str = ""):
         data = json.dumps({
@@ -183,24 +189,14 @@ class ConnectionManager:
             "updated_at": updated_at,
             "client_id": client_id or "",
         })
-        for connection in self.active_connections[:]:
-            try:
-                await connection.send_text(data)
-            except Exception as e:
-                print(f"Broadcast canvas error: {e}")
-                self.active_connections.remove(connection)
+        await self._broadcast_text(data, "canvas ")
 
     async def broadcast_asset_library_updated(self, updated_at: int = 0):
         data = json.dumps({
             "type": "asset_library_updated",
             "updated_at": updated_at or now_ms(),
         })
-        for connection in self.active_connections[:]:
-            try:
-                await connection.send_text(data)
-            except Exception as e:
-                print(f"Broadcast asset library error: {e}")
-                self.active_connections.remove(connection)
+        await self._broadcast_text(data, "asset library ")
 
     async def broadcast_node_clipboard_updated(self, clipboard: Optional[Dict[str, Any]] = None):
         data = json.dumps({
@@ -212,24 +208,14 @@ class ConnectionManager:
             "client_id": str((clipboard or {}).get("source_client_id") or ""),
             "cleared": not bool(clipboard and (clipboard.get("nodes") or [])),
         }, ensure_ascii=False)
-        for connection in self.active_connections[:]:
-            try:
-                await connection.send_text(data)
-            except Exception as e:
-                print(f"Broadcast node clipboard error: {e}")
-                self.active_connections.remove(connection)
+        await self._broadcast_text(data, "node clipboard ")
 
     async def broadcast_canvas_task_updated(self, task_payload: dict):
         data = json.dumps({
             "type": "canvas_task_updated",
             **task_payload,
         }, ensure_ascii=False)
-        for connection in self.active_connections[:]:
-            try:
-                await connection.send_text(data)
-            except Exception as e:
-                print(f"Broadcast canvas task error: {e}")
-                self.active_connections.remove(connection)
+        await self._broadcast_text(data, "canvas task ")
 
     async def send_personal_message(self, message: dict, client_id: str):
         ws = self.user_connections.get(client_id)
@@ -241,7 +227,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.17.1"
+APP_VERSION = "2026.12.18.1"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -283,6 +269,19 @@ async def startup_event():
         await asyncio.to_thread(restore_canvas_tasks_from_db)
     except Exception as exc:
         print(f"恢复画布任务队列失败: {exc}")
+    # 定期后台瘦身：清理超期 SQLite 任务记录、过期回收站画布与超出配额的缩略图缓存
+    try:
+        await asyncio.to_thread(storage_db.prune_tasks, _studio_db_path(), time.time() - 30 * 86400.0, 1000)
+    except Exception as exc:
+        print(f"清理任务历史失败: {exc}")
+    try:
+        await asyncio.to_thread(cleanup_expired_canvas_trash, True)
+    except Exception as exc:
+        print(f"清理过期回收站画布失败: {exc}")
+    try:
+        await asyncio.to_thread(_prune_media_previews)
+    except Exception as exc:
+        print(f"清理缩略图缓存失败: {exc}")
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -343,27 +342,26 @@ NODE_CLIPBOARD_PATH = os.path.join(DATA_DIR, "node_clipboard.json")
 
 # 持久化应用日志：控制台适合实时看，文件日志用于重启后追查具体请求和上游错误。
 os.makedirs(LOG_DIR, exist_ok=True)
+_request_id = contextvars.ContextVar("request_id", default="-")
+
+class _RequestIdLogFilter(logging.Filter):
+    def filter(self, record):
+        if not hasattr(record, "request_id"):
+            record.request_id = _request_id.get()
+        return True
+
 APP_LOGGER = logging.getLogger("infinite_canvas")
 APP_LOGGER.setLevel(logging.INFO)
-APP_LOGGER.propagate = False
-if not any(isinstance(handler, logging.handlers.RotatingFileHandler) for handler in APP_LOGGER.handlers):
-    _file_handler = logging.handlers.RotatingFileHandler(
-        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
-    )
-    _file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s [%(request_id)s] %(message)s"))
-    APP_LOGGER.addHandler(_file_handler)
-_root_file_handler = next(
-    (handler for handler in logging.getLogger().handlers if isinstance(handler, logging.handlers.RotatingFileHandler)),
-    None,
-)
-if _root_file_handler is None:
+APP_LOGGER.propagate = True
+_root_logger = logging.getLogger()
+_root_logger.setLevel(logging.INFO)
+if not any(isinstance(handler, logging.handlers.RotatingFileHandler) for handler in _root_logger.handlers):
     _root_file_handler = logging.handlers.RotatingFileHandler(
         LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
     )
-    _root_file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-    logging.getLogger().addHandler(_root_file_handler)
-logging.getLogger().setLevel(logging.INFO)
-_request_id = contextvars.ContextVar("request_id", default="-")
+    _root_file_handler.addFilter(_RequestIdLogFilter())
+    _root_file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s [%(request_id)s] %(message)s"))
+    _root_logger.addHandler(_root_file_handler)
 
 class _RequestLogAdapter(logging.LoggerAdapter):
     def process(self, msg, kwargs):
@@ -374,19 +372,46 @@ class _RequestLogAdapter(logging.LoggerAdapter):
 LOG = _RequestLogAdapter(APP_LOGGER, {})
 
 class _TeeStream:
-    """保留终端输出，同时把旧代码/第三方 CLI 的 print 输出持久化。"""
-    def __init__(self, stream, path):
+    """保留终端输出，同时把旧代码/第三方 CLI 的 print 输出持久化并限制单文件体积。"""
+    def __init__(self, stream, path, max_bytes: int = 10 * 1024 * 1024):
         self._stream = stream
+        self._path = path
+        self._max_bytes = max(1024 * 1024, int(max_bytes or 10 * 1024 * 1024))
+        self._lock = Lock()
         self._file = open(path, "a", encoding="utf-8", buffering=1)
+        try:
+            self._written = os.path.getsize(path)
+        except OSError:
+            self._written = 0
+
+    def _rotate_if_needed(self):
+        if self._written < self._max_bytes:
+            return
+        try:
+            self._file.close()
+        except Exception:
+            pass
+        bak = f"{self._path}.1"
+        try:
+            if os.path.exists(self._path):
+                os.replace(self._path, bak)
+        except OSError:
+            pass
+        self._file = open(self._path, "a", encoding="utf-8", buffering=1)
+        self._written = 0
 
     def write(self, value):
         self._stream.write(value)
-        self._file.write(value)
+        with self._lock:
+            self._rotate_if_needed()
+            self._file.write(value)
+            self._written += len(value.encode("utf-8", errors="ignore")) if isinstance(value, str) else len(value)
         return len(value)
 
     def flush(self):
         self._stream.flush()
-        self._file.flush()
+        with self._lock:
+            self._file.flush()
 
     def isatty(self):
         return self._stream.isatty()
@@ -456,12 +481,44 @@ HISTORY_LOCK = Lock()
 GLOBAL_CONFIG_LOCK = Lock()
 CONVERSATION_LOCK = Lock()
 CANVAS_LOCK = Lock()
+_CANVAS_MUTATE_LOCKS: Dict[str, Lock] = {}
+_CANVAS_MUTATE_LOCKS_GUARD = Lock()
+ASSET_LIBRARY_LOCK = Lock()
+PROMPT_LIBRARY_LOCK = Lock()
 NODE_CLIPBOARD_LOCK = Lock()
 _NODE_CLIPBOARD_CACHE: Optional[Dict[str, Any]] = None
 LOAD_LOCK = Lock()
 RUNNINGHUB_WORKFLOW_LOCK = Lock()
 NEXT_TASK_ID = 1
 UPDATE_LOCK = Lock()
+
+def _get_canvas_lock(canvas_id: str) -> Lock:
+    cid = str(canvas_id or "").strip() or "_default"
+    with _CANVAS_MUTATE_LOCKS_GUARD:
+        lock = _CANVAS_MUTATE_LOCKS.get(cid)
+        if lock is None:
+            if len(_CANVAS_MUTATE_LOCKS) > 512:
+                _CANVAS_MUTATE_LOCKS.clear()
+            lock = Lock()
+            _CANVAS_MUTATE_LOCKS[cid] = lock
+        return lock
+
+def _atomic_write_json(path: str, data: Any, indent: Optional[int] = 2):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            if indent is None:
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            else:
+                json.dump(data, f, ensure_ascii=False, indent=indent)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 JIMENG_LOGIN_SESSION = {
     "proc": None,
     "stdout": "",
@@ -1891,8 +1948,7 @@ def load_api_providers():
 def save_api_providers(providers):
     os.makedirs(DATA_DIR, exist_ok=True)
     with GLOBAL_CONFIG_LOCK:
-        with open(API_PROVIDERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(providers, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(API_PROVIDERS_FILE, providers, indent=2)
 
 def default_runninghub_static_provider():
     return {
@@ -3635,6 +3691,7 @@ class ApiProviderPayload(BaseModel):
     rh_workflows: List[Dict[str, Any]] = []
     volcengine_project_name: str = VOLCENGINE_DEFAULT_PROJECT_NAME
     volcengine_region: str = VOLCENGINE_DEFAULT_REGION
+    proxy_mode: Optional[str] = None
     volcengine_access_key_id: Optional[str] = None
     volcengine_secret_access_key: Optional[str] = None
     api_key: Optional[str] = None
@@ -4419,6 +4476,12 @@ def sanitize_history_value(value: Any, depth: int = 0) -> Any:
 
 def _read_history_unlocked(target_path: str) -> List[dict]:
     if not os.path.exists(target_path):
+        if (
+            _HISTORY_MEM_CACHE["items"] is not None
+            and _HISTORY_MEM_CACHE["path"] == target_path
+            and (_HISTORY_FLUSH_PENDING or _HISTORY_MEM_CACHE["mtime_ns"] == -1)
+        ):
+            return _HISTORY_MEM_CACHE["items"]
         _HISTORY_MEM_CACHE.update({"path": target_path, "mtime_ns": -1, "size": -1, "items": []})
         return []
     try:
@@ -4728,8 +4791,7 @@ def load_projects():
 
 def save_projects(projects):
     with CANVAS_LOCK:
-        with open(PROJECTS_PATH, 'w', encoding='utf-8') as f:
-            json.dump({"projects": projects}, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(PROJECTS_PATH, {"projects": projects}, indent=2)
 
 def project_record(p):
     return {
@@ -4915,21 +4977,68 @@ def canvas_record(data):
         "preview_url": extract_canvas_preview_url(data),
     }
 
-def cleanup_expired_canvas_trash():
-    cutoff = now_ms() - CANVAS_TRASH_RETENTION_MS
-    with CANVAS_LOCK:
-        for filename in os.listdir(CANVAS_DIR):
-            if not filename.endswith(".json"):
-                continue
-            path = os.path.join(CANVAS_DIR, filename)
+_LAST_TRASH_CLEANUP_TS = 0.0
+_TRASH_CLEANUP_INTERVAL_SEC = 300.0
+_TRASH_CLEANUP_LOCK = Lock()
+
+def cleanup_expired_canvas_trash(force: bool = False):
+    global _LAST_TRASH_CLEANUP_TS
+    now_sec = time.monotonic()
+    if not force and (now_sec - _LAST_TRASH_CLEANUP_TS) < _TRASH_CLEANUP_INTERVAL_SEC:
+        return
+    if not _TRASH_CLEANUP_LOCK.acquire(blocking=force):
+        return
+    try:
+        if not force and (time.monotonic() - _LAST_TRASH_CLEANUP_TS) < _TRASH_CLEANUP_INTERVAL_SEC:
+            return
+        _LAST_TRASH_CLEANUP_TS = time.monotonic()
+        cutoff = now_ms() - CANVAS_TRASH_RETENTION_MS
+        if not os.path.isdir(CANVAS_DIR):
+            return
+        try:
+            trashed = storage_db.sync_canvas_dir_index(
+                _studio_db_path(),
+                CANVAS_DIR,
+                _parse_canvas_record_file,
+                include_deleted=True,
+            )
+            expired_ids = [
+                str(rec.get("id") or "").strip()
+                for rec in trashed
+                if int(rec.get("deleted_at") or 0) and int(rec.get("deleted_at") or 0) < cutoff and rec.get("id")
+            ]
+        except Exception:
+            expired_ids = []
+            for filename in os.listdir(CANVAS_DIR):
+                if not filename.endswith(".json"):
+                    continue
+                path = os.path.join(CANVAS_DIR, filename)
+                try:
+                    with open(path, 'r', encoding='utf-8') as f:
+                        data = json.load(f)
+                    deleted_at = int(data.get("deleted_at") or 0)
+                    if deleted_at and deleted_at < cutoff:
+                        expired_ids.append(str(data.get("id") or filename[:-5]))
+                except Exception:
+                    continue
+        for cid in expired_ids:
+            path = canvas_path(cid)
+            with CANVAS_LOCK:
+                try:
+                    if os.path.isfile(path):
+                        with open(path, 'r', encoding='utf-8') as f:
+                            data = json.load(f)
+                        deleted_at = int(data.get("deleted_at") or 0)
+                        if deleted_at and deleted_at < cutoff:
+                            os.remove(path)
+                except Exception:
+                    continue
             try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                deleted_at = int(data.get("deleted_at") or 0)
-                if deleted_at and deleted_at < cutoff:
-                    os.remove(path)
+                storage_db.delete_canvas_meta(_studio_db_path(), cid)
             except Exception:
-                continue
+                pass
+    finally:
+        _TRASH_CLEANUP_LOCK.release()
 
 def _parse_canvas_record_file(path: str):
     try:
@@ -5113,7 +5222,7 @@ def canvas_assets_index():
     items.sort(key=lambda item: int(item.get("canvas_updated_at") or item.get("created_at") or 0), reverse=True)
     categories = [
         {"id": "all", "name": "全部画布", "count": item_counts.get("all", 0), "canvas_count": canvas_counts.get("all", 0)},
-        {"id": "smart", "name": "智能画布", "count": item_counts.get("all", 0), "canvas_count": canvas_counts.get("all", 0)},
+        {"id": "smart", "name": "智能画布", "count": item_counts.get("smart", 0), "canvas_count": canvas_counts.get("smart", 0)},
     ]
     return {"categories": categories, "canvases": canvases, "items": items}
 
@@ -5742,6 +5851,12 @@ IMAGE_CONTAINER_KEY_HINTS = (
 )
 IMAGE_BASE64_KEY_HINTS = ("b64_json", "base64", "image_base64", "imageBase64", "imageBase64Data", "imageDataURI")
 
+SOONSTUDIO_MEDIA_HOSTS = {"soonstudio.ai", "api.soonstudio.ai", "api-hk.soonstudio.ai", "api-us.soonstudio.ai"}
+
+def _is_soonstudio_media_url(parsed) -> bool:
+    host = (parsed.hostname or "").lower()
+    return host in SOONSTUDIO_MEDIA_HOSTS and parsed.path.startswith("/api/media/")
+
 def looks_like_generated_image_url(value):
     text = str(value or "").strip()
     if not text:
@@ -5750,7 +5865,7 @@ def looks_like_generated_image_url(value):
         return True
     clean = text.split("?", 1)[0].split("#", 1)[0].lower()
     parsed = urllib.parse.urlsplit(text)
-    if parsed.scheme == "https" and parsed.hostname == "soonstudio.ai" and parsed.path.startswith("/api/media/"):
+    if parsed.scheme in {"http", "https"} and _is_soonstudio_media_url(parsed):
         return True
     return text.startswith(("http://", "https://", "/output/", "/assets/")) and re.search(r"\.(png|jpe?g|webp|gif|svg|bmp|tiff?)$", clean)
 
@@ -6195,9 +6310,11 @@ async def post_openai_responses(client, url, headers, body, provider=None):
     bg_body["background"] = True
     try:
         resp = await post_with_safe_proxy_fallback(client, url, provider=provider, headers=headers, json=bg_body)
-    except httpx.HTTPError as e:
-        print(f"RS background 请求传输失败，改走流式：{e}")
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as e:
+        print(f"RS background 请求连接失败（未送达上游），改走流式：{e}")
         return await post_openai_responses_stream(client, url, headers, body)
+    except httpx.HTTPError as e:
+        return _responses_wrap(url, 502, {"error": {"message": f"RS background 请求发送/读取中断（可能已受理，已停止自动重试以防重复扣费）：{e}"}})
     if resp.status_code in RESPONSES_REJECT_STATUSES:
         print(f"RS background 模式被拒（{resp.status_code}），改走流式：{resp.text[:200]}")
         return await post_openai_responses_stream(client, url, headers, body)
@@ -6354,9 +6471,11 @@ async def post_openai_responses_stream(client, url, headers, body):
             if completed is not None:
                 return wrap(200, completed)
             return wrap(502, error_payload or {"error": {"message": "RS 流式响应结束但没有 response.completed 事件"}})
-    except httpx.HTTPError as e:
-        print(f"RS 流式请求传输失败，回退非流式：{e}")
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as e:
+        print(f"RS 流式请求连接失败（未送达上游），回退非流式：{e}")
         return await client.post(url, headers=headers, json=body)
+    except httpx.HTTPError as e:
+        return wrap(502, {"error": {"message": f"RS 流式请求读取中断（可能已受理，已停止自动重试以防重复扣费）：{e}"}})
 
 def provider_protocol(provider):
     return str((provider or {}).get("protocol") or "openai").strip().lower()
@@ -6687,7 +6806,7 @@ def codex_decode_output(stdout, stderr):
 async def run_codex_cli(prompt, model="", image_paths=None, timeout=None, output_last_message=True):
     exe = codex_cli_executable()
     if not exe:
-        raise HTTPException(status_code=400, detail="未找到 OpenAI Codex CLI。请先运行 CLI/windows/openai/install_openai_codex_cli.bat，并完成 codex 登录。")
+        raise HTTPException(status_code=400, detail="未找到 OpenAI Codex CLI。请先运行 CLI/windows/openai/1-install_openai_codex_cli.bat，并完成 codex 登录。")
     image_paths = [str(path) for path in (image_paths or []) if path and os.path.isfile(str(path))]
     last_path = ""
     args = [
@@ -8765,8 +8884,17 @@ async def fetch_image_task_payload(client, task_id, provider=None, model="", pol
     if is_soonstudio_provider(provider):
         if not task_url.startswith(("http://", "https://")):
             task_url = resolve_soonstudio_url(soonstudio_origin(provider), task_url, image_task_url_for_provider(provider, task_id))
-        task_url = _append_query_param_if_missing(task_url, "language", "zh")
-    headers = api_headers(provider=provider, model=model)
+        parsed_poll = urllib.parse.urlsplit(task_url)
+        query_lower = (parsed_poll.query or "").lower()
+        is_presigned = any(tok in query_lower for tok in ("x-amz-signature=", "signature=", "expires=", "token="))
+        if not is_presigned:
+            task_url = _append_query_param_if_missing(task_url, "language", "zh")
+        origin_host = (urllib.parse.urlsplit(soonstudio_origin(provider)).hostname or "").lower()
+        poll_host = (parsed_poll.hostname or "").lower()
+        same_soon_host = (not origin_host) or poll_host == origin_host or poll_host == "soonstudio.ai" or poll_host.endswith(".soonstudio.ai")
+        headers = api_headers(provider=provider, model=model) if same_soon_host else {"Accept": "application/json"}
+    else:
+        headers = api_headers(provider=provider, model=model)
     response = await _poll_with_live_client_and_fallback(
         client,
         "GET",
@@ -8803,7 +8931,18 @@ async def wait_for_image_task(client, task_id, provider=None, response_validator
         try:
             last_payload = await fetch_image_task_payload(client, task_id, provider, model=model, poll_url=poll_url)
             consecutive_poll_errors = 0
-        except httpx.HTTPStatusError:
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {429, 500, 502, 503, 504} and is_live_client and consecutive_poll_errors < IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS:
+                consecutive_poll_errors += 1
+                LOG.warning(
+                    "image_task_poll_http_transient_retry task_id=%s status=%s consecutive=%s/%s",
+                    task_id,
+                    exc.response.status_code,
+                    consecutive_poll_errors,
+                    IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS,
+                )
+                await asyncio.sleep(min(2.0 * consecutive_poll_errors, max(0.0, deadline - time.monotonic())))
+                continue
             raise
         except httpx.HTTPError as exc:
             if is_live_client and consecutive_poll_errors < IMAGE_TASK_POLL_MAX_CONSECUTIVE_ERRORS:
@@ -8829,6 +8968,14 @@ async def wait_for_image_task(client, task_id, provider=None, response_validator
             except HTTPException:
                 pass
         if status in IMAGE_TASK_SUCCESS_STATUSES:
+            try:
+                if extract_image(last_payload):
+                    return last_payload
+            except HTTPException:
+                if not is_live_client or (deadline - time.monotonic()) <= 2.0:
+                    return last_payload
+                await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+                continue
             return last_payload
         if status in IMAGE_TASK_FAILED_STATUSES:
             raise HTTPException(status_code=502, detail=f"生图任务失败：{image_task_fail_reason(last_payload)}")
@@ -8961,20 +9108,33 @@ async def list_storage_files(kind: str = "generated", offset: int = 0, limit: in
     os.makedirs(root, exist_ok=True)
     offset = max(0, int(offset or 0))
     limit = max(20, min(200, int(limit or 80)))
-    items = []
-    for current, dirs, files in os.walk(root):
-        dirs[:] = sorted([d for d in dirs if not d.startswith(".") and not d.startswith("._")], key=str.lower)
-        for name in sorted(files, key=str.lower):
-            if name.startswith(".") or name.startswith("._"):
-                continue
-            if os.path.splitext(name)[1].lower() not in STORAGE_IMAGE_EXTS:
-                continue
-            item = storage_file_item(kind, root, os.path.join(current, name))
+
+    def _scan_page():
+        candidates: List[Tuple[float, str]] = []
+        for current, dirs, files in os.walk(root):
+            dirs[:] = sorted([d for d in dirs if not d.startswith(".") and not d.startswith("._")], key=str.lower)
+            for name in files:
+                if name.startswith(".") or name.startswith("._"):
+                    continue
+                if os.path.splitext(name)[1].lower() not in STORAGE_IMAGE_EXTS:
+                    continue
+                full_path = os.path.join(current, name)
+                try:
+                    mtime = os.path.getmtime(full_path)
+                except OSError:
+                    continue
+                candidates.append((mtime, full_path))
+        candidates.sort(key=lambda pair: (-pair[0], pair[1].lower()))
+        total_count = len(candidates)
+        page_paths = candidates[offset:offset + limit]
+        page_items = []
+        for _mtime, path in page_paths:
+            item = storage_file_item(kind, root, path)
             if item:
-                items.append(item)
-    items.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
-    total = len(items)
-    page_items = items[offset:offset + limit]
+                page_items.append(item)
+        return page_items, total_count
+
+    page_items, total = await asyncio.to_thread(_scan_page)
     return {
         "kind": kind,
         "root": root,
@@ -9103,12 +9263,59 @@ _PREVIEW_PREWARM_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thr
 _PREWARM_IN_FLIGHT: set = set()
 
 
+_PREVIEW_WIDTH_BUCKETS = (64, 128, 256, 384, 512, 768, 1024, 1536, 2048)
+
+def _quantize_preview_width(raw_w: Any) -> int:
+    val = max(64, min(2048, int(raw_w or 512)))
+    for bucket in _PREVIEW_WIDTH_BUCKETS:
+        if val <= bucket:
+            return bucket
+    return 2048
+
+def _prune_media_previews(max_bytes: int = 250 * 1024 * 1024) -> int:
+    if not os.path.isdir(MEDIA_PREVIEW_DIR):
+        return 0
+    entries: List[Tuple[float, int, str]] = []
+    total_size = 0
+    for dirpath, _, filenames in os.walk(MEDIA_PREVIEW_DIR):
+        for fn in filenames:
+            if fn.endswith(".tmp"):
+                try:
+                    os.remove(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
+                continue
+            p = os.path.join(dirpath, fn)
+            try:
+                st = os.stat(p)
+                total_size += st.st_size
+                entries.append((max(st.st_atime, st.st_mtime), st.st_size, p))
+            except OSError:
+                continue
+    if total_size <= max_bytes:
+        return 0
+    target_bytes = int(max_bytes * 0.8)
+    entries.sort(key=lambda x: x[0])
+    removed = 0
+    for _ts, sz, p in entries:
+        if total_size <= target_bytes:
+            break
+        try:
+            os.remove(p)
+            total_size -= sz
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
 def _get_preview_build_lock(target_key: str) -> Lock:
     with _PREVIEW_BUILD_META_LOCK:
         lock = _PREVIEW_BUILD_LOCKS.get(target_key)
         if lock is None:
             if len(_PREVIEW_BUILD_LOCKS) > 512:
-                _PREVIEW_BUILD_LOCKS.clear()
+                unlocked = [k for k, lk in _PREVIEW_BUILD_LOCKS.items() if not lk.locked()]
+                for k in unlocked[:256]:
+                    _PREVIEW_BUILD_LOCKS.pop(k, None)
             lock = Lock()
             _PREVIEW_BUILD_LOCKS[target_key] = lock
         return lock
@@ -9161,11 +9368,23 @@ def build_media_preview_file(path: str, width: int, cache_dir: str = "", cache_k
                 img = ImageOps.exif_transpose(source)
                 img.thumbnail((width, width), resample)
                 img = img.convert("RGBA" if image_has_alpha(img) else "RGB")
+        def _atomic_save_preview(target_path: str, fmt: str, **save_kwargs):
+            tmp_path = f"{target_path}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                img.save(tmp_path, format=fmt, **save_kwargs)
+                os.replace(tmp_path, target_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
         try:
-            img.save(webp_path, format="WEBP", quality=80, method=1)
+            _atomic_save_preview(webp_path, "WEBP", quality=80, method=1)
             return webp_path, "image/webp"
         except Exception:
-            img.save(png_path, format="PNG")
+            _atomic_save_preview(png_path, "PNG")
             return png_path, "image/png"
 
 @app.get("/api/media-preview")
@@ -9184,7 +9403,7 @@ async def media_preview(url: str, w: int = 512, request: Request = None):
         if lower_path.endswith(".gif") and _is_animated_gif_file(path):
             return _preview_file_response(request, path, "image/gif")
 
-    width = max(64, min(2048, int(w or 512)))
+    width = _quantize_preview_width(w)
     if remote_url:
         _remote_root, remote_key, _cached = remote_image_cache_location(remote_url)
         cache_source = f"remote:{remote_key}"
@@ -9306,19 +9525,32 @@ async def image_jpeg(url: str, w: int = 0):
         return FileResponse(cache_path, media_type="image/jpeg")
 
     def _build():
-        os.makedirs(MEDIA_PREVIEW_DIR, exist_ok=True)
-        with Image.open(path) as src:
-            img = ImageOps.exif_transpose(src)
-            if width:
-                img.thumbnail((width, width), Image.LANCZOS)
-            if img.mode in ("RGBA", "LA", "P"):
-                bg = Image.new("RGB", img.size, (255, 255, 255))
-                rgba = img.convert("RGBA")
-                bg.paste(rgba, mask=rgba.split()[-1])
-                img = bg
-            else:
-                img = img.convert("RGB")
-            img.save(cache_path, format="JPEG", quality=86)
+        lock = _get_preview_build_lock(os.path.abspath(cache_path))
+        with lock:
+            if os.path.isfile(cache_path):
+                return cache_path
+            os.makedirs(MEDIA_PREVIEW_DIR, exist_ok=True)
+            with Image.open(path) as src:
+                img = ImageOps.exif_transpose(src)
+                if width:
+                    img.thumbnail((width, width), Image.LANCZOS)
+                if img.mode in ("RGBA", "LA", "P"):
+                    bg = Image.new("RGB", img.size, (255, 255, 255))
+                    rgba = img.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    img = bg
+                else:
+                    img = img.convert("RGB")
+                tmp_path = f"{cache_path}.{uuid.uuid4().hex[:8]}.tmp"
+                try:
+                    img.save(tmp_path, format="JPEG", quality=86)
+                    os.replace(tmp_path, cache_path)
+                finally:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
         return cache_path
 
     try:
@@ -9353,6 +9585,7 @@ def filename_from_media_url(url: str, fallback: str = "download.bin") -> str:
 REMOTE_IMAGE_CACHE_MIME_EXTS = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
     "image/webp": ".webp",
     "image/gif": ".gif",
     "image/bmp": ".bmp",
@@ -9927,8 +10160,13 @@ def remove_asset_library_file(item) -> None:
     try:
         url = item.get("url") if isinstance(item, dict) else ""
         path = output_file_from_url(url)
-        if path and os.path.isfile(path):
-            os.remove(path)
+        if not path or not os.path.isfile(path):
+            return
+        lib_root = os.path.realpath(ASSET_LIBRARY_DIR)
+        real_path = os.path.realpath(path)
+        if os.path.commonpath([lib_root, real_path]) != lib_root:
+            return
+        os.remove(real_path)
     except Exception as exc:
         print(f"删除资产文件失败: {exc}")
 
@@ -10237,12 +10475,11 @@ def make_workflow_library_item_from_bytes(raw: bytes, filename: str, name: str =
     }
 
 def save_asset_library(lib):
-    lib = normalize_asset_library(lib)
-    sort_asset_library_items(lib)
-    lib["updated_at"] = now_ms()
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(ASSET_LIBRARY_PATH, "w", encoding="utf-8") as f:
-        json.dump(lib, f, ensure_ascii=False, indent=2)
+    with ASSET_LIBRARY_LOCK:
+        lib = normalize_asset_library(lib)
+        sort_asset_library_items(lib)
+        lib["updated_at"] = now_ms()
+        _atomic_write_json(ASSET_LIBRARY_PATH, lib, indent=2)
     if GLOBAL_LOOP:
         asyncio.run_coroutine_threadsafe(manager.broadcast_asset_library_updated(int(lib["updated_at"])), GLOBAL_LOOP)
 
@@ -10301,9 +10538,8 @@ def shared_folders_load():
     return {"folders": [f for f in folders if isinstance(f, dict)]}
 
 def shared_folders_save(data):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(SHARED_FOLDERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    with SHARED_FOLDERS_LOCK:
+        _atomic_write_json(SHARED_FOLDERS_FILE, data, indent=2)
 
 def shared_folder_by_id(folder_id):
     for entry in shared_folders_load().get("folders", []):
@@ -10352,7 +10588,8 @@ def shared_child_abs(folder_abs, rel):
 def image_path_to_data_url(path, max_size=1024):
     if max_size:
         try:
-            with Image.open(path) as img:
+            with Image.open(path) as src:
+                img = ImageOps.exif_transpose(src)
                 img.load()
                 if max(img.size) > max_size:
                     img.thumbnail((max_size, max_size), Image.LANCZOS)
@@ -10569,12 +10806,11 @@ def load_prompt_libraries():
     return normalized
 
 def save_prompt_libraries(data):
-    data = normalize_prompt_libraries(data)
-    data["updated_at"] = now_ms()
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(PROMPT_LIBRARY_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    return data
+    with PROMPT_LIBRARY_LOCK:
+        data = normalize_prompt_libraries(data)
+        data["updated_at"] = now_ms()
+        _atomic_write_json(PROMPT_LIBRARY_PATH, data, indent=2)
+        return data
 
 def public_prompt_libraries(data=None):
     data = normalize_prompt_libraries(data or load_prompt_libraries())
@@ -11263,7 +11499,7 @@ def media_reference_to_url(value, max_image_size=None):
     if clean.startswith(("http://", "https://")):
         parsed = urllib.parse.urlsplit(clean)
         # 对易过期或需鉴权/跨境的临时媒体链接（如 soonstudio.ai/api/media/），先尝试本地缓存转换；失效则优雅跳过而非炸掉整个 LLM 请求
-        if parsed.hostname == "soonstudio.ai" and parsed.path.startswith("/api/media/"):
+        if _is_soonstudio_media_url(parsed):
             try:
                 cached_path = persist_public_canvas_image(clean)
                 if cached_path and os.path.isfile(cached_path):
@@ -11449,7 +11685,7 @@ def compress_data_url_image(value, max_size=1536, jpeg_quality=88, raise_on_inva
         with Image.open(BytesIO(raw)) as src:
             is_anim = bool(getattr(src, "is_animated", False) or int(getattr(src, "n_frames", 1) or 1) > 1)
             if is_anim:
-                frames = _extract_composited_frames(src, max_frames=1)
+                frames = _extract_composited_frames(src, [0])
                 img = frames[0] if frames else ImageOps.exif_transpose(src).copy()
             else:
                 img = ImageOps.exif_transpose(src)
@@ -11497,7 +11733,7 @@ def soonstudio_seedream_reference_url(ref, max_size=1536):
     value = str((ref or {}).get("url") or "").strip()
     if value.startswith(("http://", "https://")):
         parsed = urllib.parse.urlsplit(value)
-        if parsed.hostname == "soonstudio.ai" and parsed.path.startswith("/api/media/"):
+        if _is_soonstudio_media_url(parsed):
             _root, _key, cached_path = remote_image_cache_location(value)
             if cached_path and os.path.isfile(cached_path):
                 return _encode_path_to_data_url(cached_path, max_size=max_size, jpeg_quality=85)
@@ -12209,7 +12445,7 @@ def local_media_path_for_cloud_upload(ref_url: str, allowed_prefixes=("image/", 
         raise HTTPException(status_code=400, detail="没有可上传的媒体文件")
     if ref_url.startswith("http://") or ref_url.startswith("https://"):
         return ""
-    if not (ref_url.startswith("/output/") or ref_url.startswith("/assets/")):
+    if not (ref_url.startswith("/output/") or ref_url.startswith("/assets/") or ref_url.startswith("/api/storage-files/")):
         raise HTTPException(status_code=400, detail="云端上传只支持画布里的本地图片、视频或音频文件")
     path = output_file_from_url(ref_url)
     if not path:
@@ -12242,7 +12478,8 @@ def _private_cloud_upload_token() -> str:
     return _cloud_upload_env_value("CLOUD_VIDEO_PRIVATE_UPLOAD_TOKEN")
 
 def _private_cloud_upload_max_bytes() -> int:
-    default_bytes = 95 * 1024 * 1024
+    service = _cloud_upload_env_value("CLOUD_VIDEO_UPLOAD_SERVICE").lower()
+    default_bytes = 95 * 1024 * 1024 if "r2" in service else 24 * 1024 * 1024
     raw = _cloud_upload_env_value("CLOUD_VIDEO_PRIVATE_MAX_BYTES")
     if not raw:
         return default_bytes
@@ -12251,6 +12488,21 @@ def _private_cloud_upload_max_bytes() -> int:
         return parsed if parsed > 0 else default_bytes
     except (TypeError, ValueError):
         return default_bytes
+
+def _cloud_upload_has_proxy() -> bool:
+    if any(
+        str(os.getenv(k) or "").strip()
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    ):
+        return True
+    try:
+        sys_proxies = urllib.request.getproxies() or {}
+    except Exception:
+        sys_proxies = {}
+    return any(
+        str(k).lower() != "no" and str(v or "").strip()
+        for k, v in sys_proxies.items()
+    )
 
 def _private_cloud_prefer_direct() -> bool:
     return _cloud_upload_env_value("CLOUD_VIDEO_PRIVATE_PREFER_DIRECT").lower() in {"1", "true", "yes", "on"}
@@ -12302,10 +12554,7 @@ async def _cloud_upload_post(
         })
     if extra_headers:
         headers.update(extra_headers)
-    has_proxy = any(
-        str(os.getenv(k) or "").strip()
-        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
-    )
+    has_proxy = _cloud_upload_has_proxy()
     if has_proxy:
         trust_env_order: Tuple[bool, ...] = (False, True) if prefer_direct else (True, False)
     else:
@@ -12362,7 +12611,7 @@ async def upload_video_to_private_cloud(path: str, source_url: str) -> Dict[str,
         raise HTTPException(status_code=413, detail=f"私有云端上传单文件上限 {max(1, int(round(max_bytes / (1024 * 1024))))}MB")
     ct = content_type_for_path(path)
     token = _private_cloud_upload_token()
-    extra_headers = {"Authorization": f"Bearer {token}"} if token else None
+    extra_headers = {"Authorization": bearer_auth_value(token)} if token else None
     try:
         response = await _cloud_upload_post(
             upload_url,
@@ -12660,6 +12909,7 @@ async def save_ai_image_to_output(image_data, prefix="online_", category="output
             httpx.ProxyError,
             httpx.RemoteProtocolError,
             httpx.ReadError,
+            asyncio.TimeoutError,
         ):
             if prefer_proxy and httpx.AsyncClient is _ORIGINAL_HTTPX_ASYNC_CLIENT:
                 async with shared_async_http_client(timeout=timeout, follow_redirects=True, trust_env=False) as direct_client:
@@ -13706,7 +13956,7 @@ async def generate_gemini_provider_image(prompt, size, model, reference_images=N
         },
     }
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0)) as client:
-        response = await client.post(endpoint, headers=api_headers(provider=provider), json=body)
+        response = await client.post(endpoint, headers=api_headers(provider=provider, model=model), json=body)
         response.raise_for_status()
         # APIMart wraps the native Gemini body in {code, data}; unwrap it before
         # image extraction so candidates[].content.parts[].inlineData is visible.
@@ -13736,7 +13986,7 @@ async def generate_volcengine_provider_image(prompt, size, model, reference_imag
     if images:
         body["image"] = images
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0)) as client:
-        response = await client.post(endpoint, headers=api_headers(provider=provider), json=body)
+        response = await client.post(endpoint, headers=api_headers(provider=provider, model=model), json=body)
         response.raise_for_status()
         raw = response.json()
         return extract_image(raw), raw
@@ -14810,7 +15060,7 @@ async def generate_runninghub_entry_image(prompt, size, model, reference_images,
                         retry_delay=0.8,
                         hard_timeout=IMAGE_TASK_POLL_HARD_TIMEOUT,
                         timeout=IMAGE_TASK_POLL_REQUEST_TIMEOUT,
-                        headers=runninghub_app_headers(True, provider=provider),
+                        headers=runninghub_app_headers(True, use_wallet, provider=provider),
                         json={"apiKey": api_key, "taskId": task_id},
                     )
                     consecutive_poll_errors = 0
@@ -15115,7 +15365,7 @@ def supported_image_output_formats(provider, model=""):
             return ("png", "gif")
         return ()
     if is_soonstudio_provider(provider):
-        if is_soonstudio_runware_image_model(model):
+        if is_soonstudio_runware_image_model(model, provider) or is_soonstudio_fal_model(model, provider):
             return ("png", "jpeg", "webp")
         if ml in {"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"}:
             return ("png", "jpeg", "webp", "gif", "svg")
@@ -15699,7 +15949,7 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                         client,
                         "POST",
                         video_url,
-                        attempts=2,
+                        attempts=1,
                         headers=api_headers(provider=provider, model=model),
                         json=body,
                     )
@@ -15861,9 +16111,15 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                     mask_url = str(mask_refs[0].get("url") or "").strip()
                     if mask_url.startswith("data:"):
                         files.append(("mask", await asyncio.to_thread(_prepare_inline_multipart, mask_refs[0], True)))
-                    mask_path = output_file_from_url(mask_url) or resolve_reference_local_path(mask_url)
-                    if mask_path and os.path.isfile(mask_path):
-                        files.append(("mask", await asyncio.to_thread(_prepare_local_multipart, mask_path, True)))
+                    else:
+                        mask_path = output_file_from_url(mask_url) or resolve_reference_local_path(mask_url)
+                        if not mask_path and mask_url.startswith(("http://", "https://")):
+                            try:
+                                mask_path = await asyncio.to_thread(persist_public_canvas_image, mask_url)
+                            except Exception:
+                                mask_path = None
+                        if mask_path and os.path.isfile(mask_path):
+                            files.append(("mask", await asyncio.to_thread(_prepare_local_multipart, mask_path, True)))
                 try:
                     if not files:
                         edit_failed_status = 400
@@ -15885,26 +16141,34 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
                     fh.close()
             # 2) edits 失败 → 非 GPT-Image 系列可回退到 /images/generations + JSON image:[urls/base64]（grsai 风格）
             if response is None:
-                if is_soonstudio and edit_failed_status == -1:
-                    if isinstance(edit_failed_exc, (httpx.ProxyError, httpx.ConnectError)):
+                if edit_failed_status in {401, 402, 429}:
+                    friendly = friendly_image_error_detail(edit_failed_text, size, model, status_code=edit_failed_status)
+                    raise HTTPException(
+                        status_code=edit_failed_status,
+                        detail=friendly or f"编辑接口 /images/edits 调用失败（HTTP {edit_failed_status}）：{edit_failed_text[:300]}",
+                    )
+                if edit_failed_status == -1:
+                    if isinstance(edit_failed_exc, (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout)):
                         raise HTTPException(
                             status_code=502,
-                            detail="SoonStudio 无法建立连接（请求未送达上游，可检查网络或代理后重试）。",
+                            detail="无法建立连接（请求未送达上游，可检查网络或代理后重试）。",
                         ) from edit_failed_exc
                     raise HTTPException(
                         status_code=502,
-                        detail="SoonStudio 图片编辑连接中断，任务是否已受理无法确认；请先检查上游任务记录，避免直接重复提交。",
+                        detail="图片编辑连接中断，任务是否已受理无法确认；请先检查上游任务记录，避免直接重复提交。",
                     ) from edit_failed_exc
                 if is_soonstudio_nano_banana_3:
+                    friendly = friendly_image_error_detail(edit_failed_text, size, model, status_code=edit_failed_status)
                     raise HTTPException(
-                        status_code=502,
-                        detail=f"SoonStudio gemini-nano-banana-3 编辑接口 /images/edits 调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重试，避免上游可能已扣费后再次请求。"
+                        status_code=edit_failed_status if isinstance(edit_failed_status, int) and edit_failed_status >= 400 else 502,
+                        detail=friendly or f"SoonStudio gemini-nano-banana-3 编辑接口 /images/edits 调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重试，避免上游可能已扣费后再次请求。",
                     )
                 if is_gpt_family:
                     model_label = "GPT-Image-2" if is_gpt2 else "GPT-Image-1"
+                    friendly = friendly_image_error_detail(edit_failed_text, size, model, status_code=edit_failed_status)
                     raise HTTPException(
-                        status_code=502,
-                        detail=f"{model_label} 编辑接口 /images/edits 调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重试，避免上游可能已扣费后再次请求。"
+                        status_code=edit_failed_status if isinstance(edit_failed_status, int) and edit_failed_status >= 400 else 502,
+                        detail=friendly or f"{model_label} 编辑接口 /images/edits 调用失败：{edit_failed_text[:300] or edit_failed_status}。已停止自动重试，避免上游可能已扣费后再次请求。",
                     )
                 print(f"/images/edits failed ({edit_failed_status}): {edit_failed_text[:200]} → 回退到 /images/generations + image:[] JSON")
                 image_payload = [reference_to_data_url(ref, max_size=1536) for ref in image_refs[:ONLINE_IMAGE_REFERENCE_MAX]]
@@ -17005,9 +17269,10 @@ async def upload_ai_reference(files: List[UploadFile] = File(...)):
             if not ext:
                 ext = ".bin"
         digest = hashlib.sha256(content).hexdigest()
+        input_dir = os.path.dirname(output_path_for("x", "input"))
         dedup_hit = None
         try:
-            dedup_hit = storage_db.lookup_media_blob(_studio_db_path(), digest, "input")
+            dedup_hit = storage_db.lookup_media_blob(_studio_db_path(), digest, "input", expected_dir=input_dir)
         except Exception:
             dedup_hit = None
         if dedup_hit and dedup_hit.get("rel_url"):
@@ -17016,8 +17281,17 @@ async def upload_ai_reference(files: List[UploadFile] = File(...)):
         filename = f"ai_ref_{digest[:12]}{ext}"
         path = output_path_for(filename, "input")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(content)
+        tmp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(content)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
         rel_url = output_url_for(filename, "input")
         try:
             storage_db.record_media_blob(_studio_db_path(), digest, "input", rel_url, path, len(content))
@@ -17053,8 +17327,9 @@ async def upload_ai_base64(payload: Base64UploadRequest):
     if kind is None:
         kind, ext = "image", ".png"
     digest = hashlib.sha256(content).hexdigest()
+    input_dir = os.path.dirname(output_path_for("x", "input"))
     try:
-        dedup_hit = storage_db.lookup_media_blob(_studio_db_path(), digest, "input")
+        dedup_hit = storage_db.lookup_media_blob(_studio_db_path(), digest, "input", expected_dir=input_dir)
     except Exception:
         dedup_hit = None
     if dedup_hit and dedup_hit.get("rel_url"):
@@ -17062,8 +17337,17 @@ async def upload_ai_base64(payload: Base64UploadRequest):
     filename = f"ai_ref_{digest[:12]}{ext}"
     path = output_path_for(filename, "input")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(content)
+    tmp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     rel_url = output_url_for(filename, "input")
     try:
         storage_db.record_media_blob(_studio_db_path(), digest, "input", rel_url, path, len(content))
@@ -20245,8 +20529,17 @@ async def generate_soonstudio_midjourney_image(prompt, size, reference_images=No
         if st == "failed":
             raise HTTPException(status_code=502, detail=res.get("error") or "Midjourney 生图失败")
         if st == "succeeded" and res.get("images"):
-            img_url = res["images"][0]
-            return {"type": "url", "value": img_url}, res.get("raw") or res
+            local_imgs = [str(u).strip() for u in (res.get("images") or []) if str(u).strip()]
+            raw_mj = res.get("raw") if isinstance(res.get("raw"), dict) else {}
+            clean_raw = {
+                "id": res.get("task_id") or raw_mj.get("id") or "",
+                "task_id": res.get("task_id") or "",
+                "status": "SUCCESS",
+                "data": [{"url": u} for u in local_imgs],
+            }
+            if raw_mj.get("properties") is not None:
+                clean_raw["properties"] = raw_mj.get("properties")
+            return {"type": "url", "value": local_imgs[0]}, clean_raw
     raise HTTPException(status_code=504, detail=f"SoonStudio Midjourney 生图超时，task_id={task_id}")
 
 def apimart_midjourney_provider(provider_id: str):
@@ -20767,9 +21060,15 @@ async def _finalize_recovered_image_query(
             meta = image_output_meta(local_url, item)
             if name_stem:
                 extension = os.path.splitext(urllib.parse.urlparse(local_url).path)[1].lower()
-                if extension not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"):
+                if extension not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"):
                     mime_type = str((item or {}).get("mime_type") or "").lower()
-                    extension = ".jpg" if "jpeg" in mime_type else ".webp" if "webp" in mime_type else ".png"
+                    extension = (
+                        ".svg" if "svg" in mime_type
+                        else ".gif" if "gif" in mime_type
+                        else ".jpg" if ("jpeg" in mime_type or "jpg" in mime_type)
+                        else ".webp" if "webp" in mime_type
+                        else ".png"
+                    )
                 meta["name"] = name_stem + extension
             local_items.append(meta)
     result = {
@@ -21049,7 +21348,8 @@ async def query_image_task(payload: ImageTaskQueryRequest):
         is_rw = (
             saved_route == "runware"
             or is_soonstudio_runware_provider(provider)
-            or is_soonstudio_runware_image_model(model_val, provider)
+            or (bool(model_val) and is_soonstudio_runware_image_model(model_val, provider))
+            or (not model_val and bool(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", task_id, re.I)))
         )
         is_fal = (saved_route == "fal") or (not is_rw and bool(model_val) and is_soonstudio_fal_model(model_val, provider))
         timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
@@ -21189,6 +21489,15 @@ async def query_image_task(payload: ImageTaskQueryRequest):
                 return await _finalize_recovered_image_query(
                     image_items, provider=provider, task_id=task_id, payload=payload, raw=final_raw
                 )
+            if st == "COMPLETED":
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": f"SoonStudio Fal 生图已完成但未返回图片地址：{final_raw}",
+                    "raw": final_raw,
+                }
             return {
                 "status": "running",
                 "task_id": task_id,
@@ -21276,7 +21585,6 @@ async def query_video_task(payload: ImageTaskQueryRequest):
         elif (
             is_soonstudio_runware_provider(provider)
             or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", task_id, re.I)
-            or not model_val
         ):
             route = "runware"
         else:
@@ -21329,7 +21637,7 @@ async def query_video_task(payload: ImageTaskQueryRequest):
 
         if route == "openrouter":
             poll_headers = {
-                "Authorization": f"Bearer {api_key}",
+                "Authorization": bearer_auth_value(api_key),
                 "x-studio-channel-group": "openrouter",
             }
             poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/openrouter/v1/videos/{urllib.parse.quote(task_id, safe='')}"
@@ -21363,7 +21671,7 @@ async def query_video_task(payload: ImageTaskQueryRequest):
 
         if route == "runware":
             poll_headers = {
-                "Authorization": f"Bearer {api_key}",
+                "Authorization": bearer_auth_value(api_key),
                 "x-studio-channel-group": "runware",
             }
             poll_url = str(saved_meta.get("poll_url") or "").strip() or f"{origin}/runware/requests/{urllib.parse.quote(task_id, safe='')}"
@@ -21394,7 +21702,14 @@ async def query_video_task(payload: ImageTaskQueryRequest):
             if urls:
                 return await _finish_video_recovery(urls, "soon_rw_", poll_headers, raw)
             if st in {"success", "partial", "completed", "succeeded"}:
-                raise HTTPException(status_code=502, detail=f"SoonStudio Runware 视频已完成但未返回视频地址：{raw}")
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": f"SoonStudio Runware 视频已完成但未返回视频地址：{raw}",
+                    "raw": raw,
+                }
             return {
                 "status": "running",
                 "task_id": task_id,
@@ -21435,6 +21750,15 @@ async def query_video_task(payload: ImageTaskQueryRequest):
                     urls = _extract_soonstudio_video_urls(final_raw, origin)
             if urls:
                 return await _finish_video_recovery(urls, "soon_fal_", poll_headers, final_raw)
+            if st == "COMPLETED":
+                return {
+                    "status": "failed",
+                    "task_id": task_id,
+                    "provider_id": provider["id"],
+                    "provider_name": provider_name,
+                    "error": f"SoonStudio Fal 视频已完成但未返回视频地址：{final_raw}",
+                    "raw": final_raw,
+                }
             return {
                 "status": "running",
                 "task_id": task_id,
@@ -21447,14 +21771,16 @@ async def query_video_task(payload: ImageTaskQueryRequest):
         poll_headers = soonstudio_channel_headers(provider, model_val, json_body=(route == "higgsfield"))
         if route == "kling":
             kling_kind = str(saved_meta.get("kling_kind") or "").strip()
-            candidate_urls = (
-                [str(saved_meta.get("poll_url") or "").strip() or f"{origin}/kling/v1/videos/{kling_kind}/{urllib.parse.quote(task_id, safe='')}"]
-                if kling_kind
-                else [
+            saved_poll_url = str(saved_meta.get("poll_url") or "").strip()
+            if saved_poll_url:
+                candidate_urls = [saved_poll_url]
+            elif kling_kind:
+                candidate_urls = [f"{origin}/kling/v1/videos/{kling_kind}/{urllib.parse.quote(task_id, safe='')}"]
+            else:
+                candidate_urls = [
                     f"{origin}/kling/v1/videos/image2video/{urllib.parse.quote(task_id, safe='')}",
                     f"{origin}/kling/v1/videos/text2video/{urllib.parse.quote(task_id, safe='')}",
                 ]
-            )
             raw = None
             last_404 = None
             for cand in candidate_urls:
@@ -22142,8 +22468,7 @@ async def image_params(provider_id: str = "", model: str = ""):
 VIDEO_URL_KEYS = (
     "url", "video_url", "videoUrl", "videoURL", "mp4_url", "mp4Url",
     "output", "output_url", "outputUrl", "download_url", "downloadUrl",
-    "video", "src", "uri", "preview_url", "previewUrl", "path",
-    "last_frame_url", "lastFrameUrl", "remixed_from_video_id",
+    "video", "src", "uri", "path",
 )
 
 def _collect_video_url(value, urls):
@@ -23058,9 +23383,10 @@ def build_grsai_video_payload(payload: CanvasVideoRequest, requested_model: str)
     if lower == "minimax-h3":
         if payload.enhance_prompt:
             body["promptSkill"] = True
-        if first_frame and last_frame and not audio_urls:
+        if first_frame and not audio_urls:
             body["firstFrame"] = first_frame
-            body["lastFrame"] = last_frame
+            if last_frame:
+                body["lastFrame"] = last_frame
         else:
             if image_urls:
                 body["images"] = image_urls[:9]
@@ -23346,7 +23672,7 @@ def _extract_soonstudio_video_urls(raw: Any, origin: str) -> List[str]:
                 val = node.get(k)
                 if isinstance(val, str):
                     s = val.strip()
-                    if s.startswith(("/openrouter/", "/runware/", "http://", "https://")):
+                    if s.startswith(("/", "http://", "https://")) and not s.startswith(("/assets/", "/output/", "/api/storage-files/")):
                         _add(s)
             for container_key in (
                 "videos", "outputs", "output", "data", "detail", "result", "results",
@@ -23452,7 +23778,7 @@ def is_soonstudio_fal_model(model: str, provider: Optional[dict] = None) -> bool
         return False
     if lower.startswith(SOONSTUDIO_FAL_AUTHOR_PREFIXES):
         return True
-    if raw.count("/") >= 2 and not lower.startswith(("openrouter/", "seedream-")):
+    if raw.count("/") >= 2 and not lower.startswith(("openrouter/", "seedream-", "bytedance/", "google/", "openai/")):
         return True
     return False
 
@@ -23503,7 +23829,7 @@ def resolve_soonstudio_video_route(provider: Optional[dict], model: str) -> str:
         return "minimax_v1"
     if re.search(r"doubao-seedance|seedance", lower) and not re.search(r"seedream|seed-audio|seed-tts|seededit", lower):
         return "seedance"
-    if (re.match(r"^(?:wanx?|wan)\d", lower) or re.search(r"wanx2|wan2\.\d|-t2v|-i2v|-kf2v|-r2v|-s2v", lower)) and not re.search(r"wan\d.*image", lower):
+    if (re.match(r"^(?:wanx?|wan|qwen)\d", lower) or re.search(r"wanx\d|wan2\.\d|wan-2\.\d", lower)) and not re.search(r"wan\d.*image", lower):
         return "qwen"
     return "v2_generic"
 
@@ -23775,7 +24101,12 @@ async def generate_soonstudio_fal_image(
             local_urls.append(saved)
     if not local_urls:
         raise HTTPException(status_code=502, detail="SoonStudio Fal 生图未返回有效图片地址")
-    return {"type": "url", "value": local_urls[0]}, result
+    clean_raw: Dict[str, Any] = {"images": [{"url": u} for u in local_urls]}
+    if isinstance(result, dict):
+        for meta_k in ("seed", "timings", "has_nsfw_concepts", "prompt"):
+            if result.get(meta_k) is not None:
+                clean_raw[meta_k] = result.get(meta_k)
+    return {"type": "url", "value": local_urls[0]}, clean_raw
 
 async def soonstudio_video_media_url(value: str, is_image: bool = False) -> str:
     raw = str(value or "").strip()
@@ -24530,7 +24861,7 @@ async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provide
     api_key = provider_env_key_value(provider["id"])
     studio_task_id = new_soonstudio_task_id("rw-vid")
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": bearer_auth_value(api_key),
         "x-studio-channel-group": "runware",
         "x-studio-request-model": "runware/*",
         "X-Studio-Task-Id": studio_task_id,
@@ -24564,6 +24895,8 @@ async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provide
                 if submit_attempt == 0 and "resolution" in task_body and _is_runware_unsupported_resolution_error(resp.text):
                     prev_uuid = task_uuid
                     task_uuid = str(uuid.uuid4())
+                    studio_task_id = new_soonstudio_task_id("rw-vid")
+                    headers["X-Studio-Task-Id"] = studio_task_id
                     LOG.warning("soonstudio_runware_retry_without_resolution model=%s prev_task_uuid=%s new_task_uuid=%s", requested_model, prev_uuid, task_uuid)
                     task_body = _retry_runware_task_without_resolution(task_body, payload, requested_model, task_uuid)
                     continue
@@ -24574,6 +24907,8 @@ async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provide
                 if submit_attempt == 0 and "resolution" in task_body and _is_runware_unsupported_resolution_error(err_msg):
                     prev_uuid = task_uuid
                     task_uuid = str(uuid.uuid4())
+                    studio_task_id = new_soonstudio_task_id("rw-vid")
+                    headers["X-Studio-Task-Id"] = studio_task_id
                     LOG.warning("soonstudio_runware_retry_without_resolution model=%s prev_task_uuid=%s new_task_uuid=%s", requested_model, prev_uuid, task_uuid)
                     task_body = _retry_runware_task_without_resolution(task_body, payload, requested_model, task_uuid)
                     continue
@@ -24588,7 +24923,7 @@ async def generate_soonstudio_runware_video(payload: CanvasVideoRequest, provide
             task_uuid = str(first.get("taskUUID") or raw.get("task_uuid") or raw.get("taskUUID") or task_uuid).strip()
             status_url = str(first.get("status_url") or raw.get("status_url") or "").strip()
         poll_headers = {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": bearer_auth_value(api_key),
             "x-studio-channel-group": "runware",
         }
         result = raw
@@ -24735,9 +25070,13 @@ async def build_soonstudio_openrouter_video_payload(payload: CanvasVideoRequest,
         dur = max(4, min(30, raw_dur))
 
     req_res = str(payload.resolution or "").strip().lower()
-    if req_res in {"768p", "1080p"}:
-        req_res = "720p"
-    resolution = req_res if req_res in {"480p", "720p"} else "720p"
+    is_seedance_flash = "seedance-2.5-flash" in model_val.lower()
+    if is_seedance_flash:
+        if req_res in {"768p", "1080p"}:
+            req_res = "720p"
+        resolution = req_res if req_res in {"480p", "720p"} else "720p"
+    else:
+        resolution = req_res if req_res in {"480p", "720p", "1080p", "4k"} else "720p"
 
     body = {
         "model": model_val,
@@ -24802,14 +25141,14 @@ async def generate_soonstudio_openrouter_video(payload: CanvasVideoRequest, prov
     api_key = provider_env_key_value(provider["id"])
     studio_task_id = new_soonstudio_task_id("or-vid")
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": bearer_auth_value(api_key),
         "x-studio-channel-group": "openrouter",
         "x-studio-request-model": requested_model,
         "X-Studio-Task-Id": studio_task_id,
         "Content-Type": "application/json",
     }
     poll_headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": bearer_auth_value(api_key),
         "x-studio-channel-group": "openrouter",
     }
     if any(str(u or "").strip().startswith(("/assets/", "/output/")) for u in list(payload.videos or []) + list(payload.audios or [])):
@@ -24839,6 +25178,8 @@ async def generate_soonstudio_openrouter_video(payload: CanvasVideoRequest, prov
             if resp.status_code >= 400:
                 if attempt == 0 and is_seedance and body.get("duration") != -1 and _is_seedance_video_edit_duration_error(resp.text):
                     LOG.warning("soonstudio_openrouter_seedance_edit_retry model=%s prev_job_id=%s", requested_model, job_id)
+                    studio_task_id = new_soonstudio_task_id("or-vid")
+                    headers["X-Studio-Task-Id"] = studio_task_id
                     body = dict(body)
                     body["duration"] = -1
                     body.pop("aspect_ratio", None)
@@ -24916,6 +25257,8 @@ async def generate_soonstudio_openrouter_video(payload: CanvasVideoRequest, prov
                         err_detail = last.get("error") or last.get("message") or st
                         if attempt == 0 and is_seedance and body.get("duration") != -1 and _is_seedance_video_edit_duration_error(err_detail):
                             LOG.warning("soonstudio_openrouter_seedance_edit_retry model=%s prev_job_id=%s", requested_model, job_id)
+                            studio_task_id = new_soonstudio_task_id("or-vid")
+                            headers["X-Studio-Task-Id"] = studio_task_id
                             body = dict(body)
                             body["duration"] = -1
                             body.pop("aspect_ratio", None)
@@ -25377,7 +25720,7 @@ async def generate_soonstudio_vidu_video(payload: CanvasVideoRequest, provider: 
     dur_int = safe_video_duration_int(payload.duration, 5)
     dur = 8 if dur_int >= 7 else (4 if dur_int <= 4 else 5)
     req_res = str(payload.resolution or "").strip().lower()
-    resolution = req_res if req_res in {"360p", "720p", "1080p"} else "720p"
+    resolution = req_res if req_res in {"360p", "540p", "720p", "1080p"} else "720p"
     body: Dict[str, Any] = {
         "model": requested_model,
         "prompt": str(payload.prompt or "").strip(),
@@ -25388,7 +25731,13 @@ async def generate_soonstudio_vidu_video(payload: CanvasVideoRequest, provider: 
     if payload.seed is not None:
         body["seed"] = int(payload.seed)
     if images:
-        body["images"] = [u for u, _ in images]
+        first_img, last_img = _soonstudio_ordered_frame_urls(images)
+        if first_img and last_img and len(images) <= 2:
+            body["images"] = [first_img, last_img]
+        elif first_img and len(images) <= 2:
+            body["images"] = [first_img]
+        else:
+            body["images"] = [u for u, _ in images]
         submit_url = f"{origin}/vidu/v2/img2video"
     else:
         ar = _soonstudio_valid_ratio(payload.aspect_ratio, ("16:9", "9:16", "1:1"))
@@ -25483,7 +25832,8 @@ async def generate_soonstudio_minimax_v2_video(payload: CanvasVideoRequest, prov
         content.append({"type": "audio_url", "audio_url": {"url": a_url}})
 
     req_res = str(payload.resolution or "").strip().lower()
-    res_val = "2K" if req_res == "2k" else ("768P" if req_res == "768p" else ("1080P" if req_res == "1080p" else "1080P"))
+    res_map = {"480p": "480P", "720p": "768P", "768p": "768P", "1080p": "1080P", "2k": "2K"}
+    res_val = res_map.get(req_res, "768P")
     dur = max(5, min(15, safe_video_duration_int(payload.duration, 5)))
     ar = str(payload.aspect_ratio or "").strip()
     if (images or videos) and ar.lower() in {"", "adaptive", "keep_ratio"}:
@@ -25815,7 +26165,7 @@ async def generate_soonstudio_qwen_video(payload: CanvasVideoRequest, provider: 
     dur_int = safe_video_duration_int(payload.duration, 5)
     req_res = str(payload.resolution or "").strip().lower()
     params_obj: Dict[str, Any] = {
-        "prompt_extend": True if payload.enhance_prompt else True,
+        "prompt_extend": bool(payload.enhance_prompt),
         "duration": 10 if dur_int >= 8 else 5,
     }
     if payload.generate_audio:
@@ -26823,43 +27173,47 @@ async def delete_conversation(conversation_id: str, request: Request, x_user_id:
 
 @app.get("/api/canvases")
 async def canvases():
-    return {"canvases": list_canvases()}
+    return {"canvases": await asyncio.to_thread(list_canvases)}
 
 @app.get("/api/projects")
 async def get_projects():
-    return {"projects": list_projects()}
+    return {"projects": await asyncio.to_thread(list_projects)}
 
 @app.post("/api/projects")
 async def create_project(payload: ProjectCreateRequest):
-    return {"project": project_record(new_project(payload.name))}
+    return {"project": project_record(await asyncio.to_thread(new_project, payload.name))}
 
 @app.post("/api/projects/{project_id}")
 async def update_project(project_id: str, payload: ProjectUpdateRequest):
-    projects = ensure_default_project()
-    target = next((p for p in projects if p.get("id") == project_id), None)
-    if not target:
-        raise HTTPException(status_code=404, detail="项目不存在")
-    if payload.name is not None:
-        target["name"] = (str(payload.name).strip() or target.get("name") or "未命名项目")[:60]
-    if payload.order is not None:
-        target["order"] = int(payload.order)
-    target["updated_at"] = now_ms()
-    save_projects(projects)
-    return {"project": project_record(target)}
+    def _update():
+        projects = ensure_default_project()
+        target = next((p for p in projects if p.get("id") == project_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if payload.name is not None:
+            target["name"] = (str(payload.name).strip() or target.get("name") or "未命名项目")[:60]
+        if payload.order is not None:
+            target["order"] = int(payload.order)
+        target["updated_at"] = now_ms()
+        save_projects(projects)
+        return project_record(target)
+    return {"project": await asyncio.to_thread(_update)}
 
 @app.delete("/api/projects/{project_id}")
 async def delete_project(project_id: str):
     """删除项目：默认项目不可删除；其余项目删除后，其下画布回归默认项目（不删画布）。"""
     if project_id == DEFAULT_PROJECT_ID:
         raise HTTPException(status_code=400, detail="默认项目不可删除")
-    projects = ensure_default_project()
-    if not any(p.get("id") == project_id for p in projects):
-        raise HTTPException(status_code=404, detail="项目不存在")
-    projects = [p for p in projects if p.get("id") != project_id]
-    save_projects(projects)
-    # 把该项目下的画布迁回默认项目
-    moved = 0
-    with CANVAS_LOCK:
+    def _delete():
+        projects = ensure_default_project()
+        if not any(p.get("id") == project_id for p in projects):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        projects = [p for p in projects if p.get("id") != project_id]
+        save_projects(projects)
+        moved = 0
+        if not os.path.isdir(CANVAS_DIR):
+            return moved
+        matching_ids: List[str] = []
         for filename in os.listdir(CANVAS_DIR):
             if not filename.endswith(".json"):
                 continue
@@ -26867,26 +27221,34 @@ async def delete_project(project_id: str):
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                if str(data.get("project") or "") == project_id:
+                    matching_ids.append(str(data.get("id") or filename[:-5]))
             except Exception:
                 continue
-            if str(data.get("project") or "") == project_id:
-                data["project"] = DEFAULT_PROJECT_ID
-                with open(path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                moved += 1
-    return {"ok": True, "moved": moved}
+        for cid in matching_ids:
+            with _get_canvas_lock(cid):
+                try:
+                    canvas = load_canvas_any(cid)
+                except Exception:
+                    continue
+                if str(canvas.get("project") or "") == project_id:
+                    canvas["project"] = DEFAULT_PROJECT_ID
+                    save_canvas(canvas)
+                    moved += 1
+        return moved
+    return {"ok": True, "moved": await asyncio.to_thread(_delete)}
 
 @app.get("/api/canvases/trash")
 async def trashed_canvases():
-    return {"canvases": list_deleted_canvases(), "retention_days": 30}
+    return {"canvases": await asyncio.to_thread(list_deleted_canvases), "retention_days": 30}
 
 @app.post("/api/canvases")
 async def create_canvas(payload: CanvasCreateRequest):
-    return {"canvas": new_canvas(payload.title, payload.icon, payload.kind, payload.project, payload.board_x, payload.board_y)}
+    return {"canvas": await asyncio.to_thread(new_canvas, payload.title, payload.icon, payload.kind, payload.project, payload.board_x, payload.board_y)}
 
 @app.get("/api/canvases/{canvas_id}/meta")
 async def get_canvas_meta(canvas_id: str):
-    canvas = load_canvas(canvas_id)
+    canvas = await asyncio.to_thread(load_canvas, canvas_id)
     return {
         "id": canvas.get("id"),
         "updated_at": canvas.get("updated_at", 0),
@@ -26898,34 +27260,51 @@ async def get_canvas_meta(canvas_id: str):
 @app.post("/api/canvases/{canvas_id}/meta")
 async def update_canvas_meta(canvas_id: str, payload: CanvasMetaUpdate):
     """更新画布的轻量元数据（标题/图标/负责人/颜色/置顶）。
-    刻意不走 save_canvas（它会刷新 updated_at），以免打标签/置顶把画布顶到列表最前。"""
-    canvas = load_canvas(canvas_id)
-    if payload.title is not None:
-        canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
-    if payload.icon is not None:
-        canvas["icon"] = (payload.icon or "layers")[:32]
-    if payload.owner is not None:
-        canvas["owner"] = str(payload.owner).strip()[:40]
-    if payload.color is not None:
-        canvas["color"] = normalize_canvas_color(payload.color)
-    if payload.pinned is not None:
-        canvas["pinned"] = bool(payload.pinned)
-    if payload.project is not None:
-        canvas["project"] = str(payload.project).strip() or DEFAULT_PROJECT_ID
-    if payload.board_x is not None:
-        canvas["board_x"] = float(payload.board_x)
-    if payload.board_y is not None:
-        canvas["board_y"] = float(payload.board_y)
-    with CANVAS_LOCK:
-        with open(canvas_path(canvas["id"]), 'w', encoding='utf-8') as f:
-            json.dump(canvas, f, ensure_ascii=False, indent=2)
-    return {"canvas": canvas_record(canvas)}
+    刻意不把画布顶到列表最前，同时在画布锁内原子写盘并更新 SQLite 索引，防止并发保存竞态。"""
+    def _update():
+        with _get_canvas_lock(canvas_id):
+            canvas = load_canvas(canvas_id)
+            if payload.title is not None:
+                canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
+            if payload.icon is not None:
+                canvas["icon"] = (payload.icon or "layers")[:32]
+            if payload.owner is not None:
+                canvas["owner"] = str(payload.owner).strip()[:40]
+            if payload.color is not None:
+                canvas["color"] = normalize_canvas_color(payload.color)
+            if payload.pinned is not None:
+                canvas["pinned"] = bool(payload.pinned)
+            if payload.project is not None:
+                canvas["project"] = str(payload.project).strip() or DEFAULT_PROJECT_ID
+            if payload.board_x is not None:
+                canvas["board_x"] = float(payload.board_x)
+            if payload.board_y is not None:
+                canvas["board_y"] = float(payload.board_y)
+            disk_canvas = slim_canvas_for_disk(canvas)
+            path = canvas_path(canvas["id"])
+            with CANVAS_LOCK:
+                _atomic_write_json(path, disk_canvas, indent=2)
+                st = os.stat(path)
+            try:
+                storage_db.upsert_canvas_meta(
+                    _studio_db_path(),
+                    os.path.basename(path),
+                    int(st.st_mtime_ns),
+                    int(st.st_size),
+                    canvas_record(canvas),
+                )
+            except Exception as exc:
+                LOG.warning("upsert_canvas_meta_failed id=%s error=%s", canvas.get("id"), exc)
+            return canvas_record(canvas)
+    return {"canvas": await asyncio.to_thread(_update)}
 
 @app.get("/api/canvases/{canvas_id}")
 async def get_canvas(canvas_id: str):
-    canvas = load_canvas(canvas_id)
-    canvas["project_name"] = generated_image_project_name(canvas_id)
-    return {"canvas": canvas}
+    def _get():
+        canvas = load_canvas(canvas_id)
+        canvas["project_name"] = generated_image_project_name(canvas_id)
+        return canvas
+    return {"canvas": await asyncio.to_thread(_get)}
 
 
 def _normalize_node_clipboard(raw: Any) -> Optional[Dict[str, Any]]:
@@ -29330,34 +29709,39 @@ def _merge_deleted_node_ids(
 
 @app.put("/api/canvases/{canvas_id}")
 async def update_canvas(canvas_id: str, payload: CanvasSaveRequest, compact: int = 0):
-    canvas = await asyncio.to_thread(load_canvas, canvas_id)
-    current_updated_at = int(canvas.get("updated_at") or 0)
-    if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
-        raise HTTPException(status_code=409, detail={
-            "message": "画布已被其他页面更新，已拒绝旧版本覆盖。",
-            "canvas": canvas,
-            "updated_at": current_updated_at,
-        })
-    prev_ids = {str(n.get("id")) for n in (canvas.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
-    next_ids = {str(n.get("id")) for n in (payload.nodes or []) if isinstance(n, dict) and n.get("id")}
-    canvas["deleted_node_ids"] = _merge_deleted_node_ids(
-        canvas.get("deleted_node_ids"),
-        payload.deleted_node_ids,
-        remove_ids=next_ids,
-        add_ids=(prev_ids - next_ids),
-    )
-    canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
-    canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
-    canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
-    canvas["nodes"] = payload.nodes
-    canvas["connections"] = payload.connections
-    if canvas["kind"] == "smart":
-        canvas["viewport"] = payload.viewport
-    else:
-        canvas["viewport"] = canvas.get("viewport") or {"x": 0, "y": 0, "scale": 1}
-    canvas["logs"] = payload.logs[-500:]
-    canvas["settings"] = payload.settings or {}
-    await asyncio.to_thread(save_canvas, canvas)
+    def _apply():
+        with _get_canvas_lock(canvas_id):
+            canvas = load_canvas(canvas_id)
+            current_updated_at = int(canvas.get("updated_at") or 0)
+            if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
+                raise HTTPException(status_code=409, detail={
+                    "message": "画布已被其他页面更新，已拒绝旧版本覆盖。",
+                    "canvas": canvas,
+                    "updated_at": current_updated_at,
+                })
+            prev_ids = {str(n.get("id")) for n in (canvas.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
+            next_ids = {str(n.get("id")) for n in (payload.nodes or []) if isinstance(n, dict) and n.get("id")}
+            canvas["deleted_node_ids"] = _merge_deleted_node_ids(
+                canvas.get("deleted_node_ids"),
+                payload.deleted_node_ids,
+                remove_ids=next_ids,
+                add_ids=(prev_ids - next_ids),
+            )
+            canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
+            canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
+            canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
+            canvas["nodes"] = payload.nodes
+            canvas["connections"] = payload.connections
+            if canvas["kind"] == "smart":
+                canvas["viewport"] = payload.viewport
+            else:
+                canvas["viewport"] = canvas.get("viewport") or {"x": 0, "y": 0, "scale": 1}
+            canvas["logs"] = payload.logs[-500:]
+            canvas["settings"] = payload.settings or {}
+            save_canvas(canvas)
+            return canvas
+
+    canvas = await asyncio.to_thread(_apply)
     updated_at = int(canvas.get("updated_at") or now_ms())
     await manager.broadcast_canvas_updated(canvas_id, updated_at, payload.client_id)
     if compact:
@@ -29367,85 +29751,94 @@ async def update_canvas(canvas_id: str, payload: CanvasSaveRequest, compact: int
 
 @app.patch("/api/canvases/{canvas_id}")
 async def patch_canvas(canvas_id: str, payload: CanvasPatchRequest, compact: int = 1):
-    canvas = await asyncio.to_thread(load_canvas, canvas_id)
-    current_updated_at = int(canvas.get("updated_at") or 0)
-    if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
-        raise HTTPException(status_code=409, detail={
-            "message": "画布已被其他页面更新，已拒绝旧版本覆盖。",
-            "canvas": canvas,
-            "updated_at": current_updated_at,
-        })
-    if payload.title is not None:
-        canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
-    if payload.icon is not None:
-        canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
-    canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
+    def _apply():
+        with _get_canvas_lock(canvas_id):
+            canvas = load_canvas(canvas_id)
+            current_updated_at = int(canvas.get("updated_at") or 0)
+            if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
+                raise HTTPException(status_code=409, detail={
+                    "message": "画布已被其他页面更新，已拒绝旧版本覆盖。",
+                    "canvas": canvas,
+                    "updated_at": current_updated_at,
+                })
+            if payload.title is not None:
+                canvas["title"] = (payload.title or canvas.get("title") or "未命名画布")[:80]
+            if payload.icon is not None:
+                canvas["icon"] = (payload.icon or canvas.get("icon") or "layers")[:32]
+            canvas["kind"] = normalize_canvas_kind(canvas.get("kind"))
 
-    existing_nodes = list(canvas.get("nodes") or [])
-    node_by_id: Dict[str, Dict[str, Any]] = {}
-    ordered_ids: List[str] = []
-    for item in existing_nodes:
-        if isinstance(item, dict) and item.get("id"):
-            nid = str(item["id"])
-            node_by_id[nid] = item
-            ordered_ids.append(nid)
+            existing_nodes = list(canvas.get("nodes") or [])
+            node_by_id: Dict[str, Dict[str, Any]] = {}
+            ordered_ids: List[str] = []
+            for item in existing_nodes:
+                if isinstance(item, dict) and item.get("id"):
+                    nid = str(item["id"])
+                    node_by_id[nid] = item
+                    ordered_ids.append(nid)
 
-    explicit_deleted = {str(nid) for nid in (payload.delete_node_ids or []) if nid}
-    if explicit_deleted:
-        for nid in explicit_deleted:
-            node_by_id.pop(nid, None)
-        ordered_ids = [nid for nid in ordered_ids if nid not in explicit_deleted]
+            explicit_deleted = {str(nid) for nid in (payload.delete_node_ids or []) if nid}
+            if explicit_deleted:
+                for nid in explicit_deleted:
+                    node_by_id.pop(nid, None)
+                ordered_ids = [nid for nid in ordered_ids if nid not in explicit_deleted]
 
-    if payload.upsert_nodes:
-        for item in payload.upsert_nodes:
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
-            nid = str(item["id"])
-            if nid not in node_by_id:
-                ordered_ids.append(nid)
-            node_by_id[nid] = item
+            server_deleted = set(_normalize_deleted_node_ids(canvas.get("deleted_node_ids")).keys())
+            if payload.upsert_nodes:
+                for item in payload.upsert_nodes:
+                    if not isinstance(item, dict) or not item.get("id"):
+                        continue
+                    nid = str(item["id"])
+                    # 无 base_updated_at 的非受控写入不得复活已被删除墓碑记录的节点
+                    if not payload.base_updated_at and nid in server_deleted and nid not in node_by_id:
+                        continue
+                    if nid not in node_by_id:
+                        ordered_ids.append(nid)
+                    node_by_id[nid] = item
 
-    if payload.node_order is not None:
-        seen_order = set()
-        reordered: List[str] = []
-        for raw_id in payload.node_order:
-            nid = str(raw_id or "")
-            if nid in node_by_id and nid not in seen_order:
-                reordered.append(nid)
-                seen_order.add(nid)
-        for nid in ordered_ids:
-            if nid in node_by_id and nid not in seen_order:
-                reordered.append(nid)
-                seen_order.add(nid)
-        ordered_ids = reordered
+            if payload.node_order is not None:
+                seen_order = set()
+                reordered: List[str] = []
+                for raw_id in payload.node_order:
+                    nid = str(raw_id or "")
+                    if nid in node_by_id and nid not in seen_order:
+                        reordered.append(nid)
+                        seen_order.add(nid)
+                for nid in ordered_ids:
+                    if nid in node_by_id and nid not in seen_order:
+                        reordered.append(nid)
+                        seen_order.add(nid)
+                ordered_ids = reordered
 
-    canvas["nodes"] = [node_by_id[nid] for nid in ordered_ids if nid in node_by_id]
-    live_ids = set(node_by_id.keys())
-    canvas["deleted_node_ids"] = _merge_deleted_node_ids(
-        canvas.get("deleted_node_ids"),
-        payload.deleted_node_ids,
-        remove_ids=live_ids,
-        add_ids=explicit_deleted,
-    )
+            canvas["nodes"] = [node_by_id[nid] for nid in ordered_ids if nid in node_by_id]
+            live_ids = set(node_by_id.keys())
+            canvas["deleted_node_ids"] = _merge_deleted_node_ids(
+                canvas.get("deleted_node_ids"),
+                payload.deleted_node_ids,
+                remove_ids=live_ids,
+                add_ids=explicit_deleted,
+            )
 
-    if payload.connections is not None:
-        canvas["connections"] = payload.connections
-    if payload.viewport is not None and canvas["kind"] == "smart":
-        canvas["viewport"] = payload.viewport
-    if payload.settings is not None:
-        canvas["settings"] = payload.settings or {}
-    if payload.logs is not None:
-        canvas["logs"] = payload.logs[-500:]
-    elif payload.append_logs:
-        merged_logs = list(canvas.get("logs") or [])
-        seen_log_ids = {str(item.get("id")) for item in merged_logs if isinstance(item, dict) and item.get("id")}
-        for item in payload.append_logs:
-            if isinstance(item, dict) and item.get("id") and str(item.get("id")) in seen_log_ids:
-                continue
-            merged_logs.append(item)
-        canvas["logs"] = merged_logs[-500:]
+            if payload.connections is not None:
+                canvas["connections"] = payload.connections
+            if payload.viewport is not None and canvas["kind"] == "smart":
+                canvas["viewport"] = payload.viewport
+            if payload.settings is not None:
+                canvas["settings"] = payload.settings or {}
+            if payload.logs is not None:
+                canvas["logs"] = payload.logs[-500:]
+            elif payload.append_logs:
+                merged_logs = list(canvas.get("logs") or [])
+                seen_log_ids = {str(item.get("id")) for item in merged_logs if isinstance(item, dict) and item.get("id")}
+                for item in payload.append_logs:
+                    if isinstance(item, dict) and item.get("id") and str(item.get("id")) in seen_log_ids:
+                        continue
+                    merged_logs.append(item)
+                canvas["logs"] = merged_logs[-500:]
 
-    await asyncio.to_thread(save_canvas, canvas)
+            save_canvas(canvas)
+            return canvas
+
+    canvas = await asyncio.to_thread(_apply)
     updated_at = int(canvas.get("updated_at") or now_ms())
     await manager.broadcast_canvas_updated(canvas_id, updated_at, payload.client_id)
     if compact:
@@ -29517,12 +29910,20 @@ def generated_media_path_from_url(url: str) -> Optional[str]:
 def _collect_all_referenced_media_paths(
     exclude_canvas_id: str = "",
     extra_canvases: Optional[Dict[str, Dict[str, Any]]] = None,
+    include_history: bool = True,
 ) -> Tuple[set, bool]:
-    """Scan all canvases and asset_library for referenced generated media paths.
+    """Scan canvases, asset_library, conversations, history, clipboard, prompt libraries,
+    and active tasks for referenced generated media paths.
     Returns (referenced_abs_paths, has_unreadable_json).
     """
     referenced: set = set()
     has_unreadable = False
+
+    def _add_urls_from(obj: Any) -> None:
+        for u in collect_local_media_urls(obj):
+            resolved = generated_media_path_from_url(u)
+            if resolved:
+                referenced.add(resolved)
 
     if os.path.isdir(CANVAS_DIR):
         for fn in os.listdir(CANVAS_DIR):
@@ -29538,26 +29939,77 @@ def _collect_all_referenced_media_paths(
             except Exception:
                 has_unreadable = True
                 continue
-            for u in collect_local_media_urls(data):
-                resolved = generated_media_path_from_url(u)
-                if resolved:
-                    referenced.add(resolved)
+            _add_urls_from(data)
 
     if extra_canvases:
         for data in extra_canvases.values():
-            for u in collect_local_media_urls(data):
-                resolved = generated_media_path_from_url(u)
-                if resolved:
-                    referenced.add(resolved)
+            _add_urls_from(data)
 
-    try:
-        lib = load_asset_library()
-        for u in collect_local_media_urls(lib):
-            resolved = generated_media_path_from_url(u)
-            if resolved:
-                referenced.add(resolved)
-    except Exception:
-        pass
+    if os.path.isfile(ASSET_LIBRARY_PATH):
+        try:
+            with ASSET_LIBRARY_LOCK:
+                with open(ASSET_LIBRARY_PATH, "r", encoding="utf-8") as f:
+                    raw_lib = json.load(f)
+            _add_urls_from(raw_lib)
+            lib = load_asset_library()
+            _add_urls_from(lib)
+        except Exception:
+            has_unreadable = True
+
+    default_data_dir = os.path.abspath(os.path.join(BASE_DIR, "data"))
+    cur_data_dir = os.path.abspath(DATA_DIR)
+    conv_dir = (
+        CONVERSATION_DIR
+        if os.path.abspath(CONVERSATION_DIR) != os.path.join(default_data_dir, "conversations") or cur_data_dir == default_data_dir
+        else os.path.join(cur_data_dir, "conversations")
+    )
+    if os.path.isdir(conv_dir):
+        for fn in os.listdir(conv_dir):
+            if not fn.endswith(".json"):
+                continue
+            p = os.path.join(conv_dir, fn)
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    _add_urls_from(json.load(f))
+            except Exception:
+                has_unreadable = True
+
+    if include_history:
+        try:
+            with HISTORY_LOCK:
+                if _HISTORY_MEM_CACHE.get("path") == HISTORY_FILE and _HISTORY_MEM_CACHE.get("items") is not None:
+                    _add_urls_from(_HISTORY_MEM_CACHE["items"])
+                if os.path.isfile(HISTORY_FILE):
+                    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                        _add_urls_from(json.load(f))
+        except Exception:
+            has_unreadable = True
+
+    for extra_json_path in (
+        NODE_CLIPBOARD_PATH if os.path.abspath(NODE_CLIPBOARD_PATH) != os.path.join(default_data_dir, "node_clipboard.json") or cur_data_dir == default_data_dir else os.path.join(cur_data_dir, "node_clipboard.json"),
+        PROMPT_LIBRARY_PATH if os.path.abspath(PROMPT_LIBRARY_PATH) != os.path.join(default_data_dir, "prompt_libraries.json") or cur_data_dir == default_data_dir else os.path.join(cur_data_dir, "prompt_libraries.json"),
+    ):
+        if os.path.isfile(extra_json_path):
+            try:
+                with open(extra_json_path, "r", encoding="utf-8") as f:
+                    _add_urls_from(json.load(f))
+            except Exception:
+                has_unreadable = True
+
+    if _using_default_canvas_tasks():
+        with CANVAS_TASK_LOCK:
+            for item in CANVAS_TASKS.values():
+                _add_urls_from(item)
+        with CHAT_TASK_LOCK:
+            for item in CHAT_TASKS.values():
+                _add_urls_from(item)
+        try:
+            db_p = _studio_db_path()
+            if os.path.isfile(db_p):
+                for item in storage_db.load_recent_tasks(db_p, max_age_sec=3600.0, limit=CANVAS_TASKS_MAX_ITEMS):
+                    _add_urls_from(item)
+        except Exception:
+            pass
 
     return referenced, has_unreadable
 
@@ -29615,211 +30067,220 @@ def _prune_history_urls(removed_urls: set) -> int:
 
 @app.post("/api/canvases/{canvas_id}/logs/delete")
 async def delete_canvas_log(canvas_id: str, payload: DeleteCanvasLogRequest):
-    canvas = await asyncio.to_thread(load_canvas, canvas_id)
-    current_updated_at = int(canvas.get("updated_at") or 0)
-    if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
-        raise HTTPException(status_code=409, detail={
-            "message": "画布已被其他页面更新，已拒绝旧版本日志删除。",
-            "canvas": canvas,
-            "updated_at": current_updated_at,
-        })
+    def _apply_delete_log():
+        with _get_canvas_lock(canvas_id):
+            canvas = load_canvas(canvas_id)
+            current_updated_at = int(canvas.get("updated_at") or 0)
+            if payload.base_updated_at and current_updated_at and int(payload.base_updated_at) < current_updated_at:
+                raise HTTPException(status_code=409, detail={
+                    "message": "画布已被其他页面更新，已拒绝旧版本日志删除。",
+                    "canvas": canvas,
+                    "updated_at": current_updated_at,
+                })
 
-    logs = list(canvas.get("logs") or [])
-    target_id = str(payload.log_id or "").strip()
-    target_logs = [entry for entry in logs if isinstance(entry, dict) and str(entry.get("id") or "") == target_id]
-    if not target_logs:
-        raise HTTPException(status_code=404, detail="未找到指定生成日志")
+            logs = list(canvas.get("logs") or [])
+            target_id = str(payload.log_id or "").strip()
+            target_logs = [entry for entry in logs if isinstance(entry, dict) and str(entry.get("id") or "") == target_id]
+            if not target_logs:
+                raise HTTPException(status_code=404, detail="未找到指定生成日志")
 
-    remaining_logs = [entry for entry in logs if not (isinstance(entry, dict) and str(entry.get("id") or "") == target_id)]
-    canvas["logs"] = remaining_logs
+            remaining_logs = [entry for entry in logs if not (isinstance(entry, dict) and str(entry.get("id") or "") == target_id)]
+            canvas["logs"] = remaining_logs
 
-    candidate_urls = collect_local_media_urls(target_logs)
-    candidate_paths_by_url: Dict[str, str] = {}
-    for u in candidate_urls:
-        p = generated_media_path_from_url(u)
-        if p:
-            candidate_paths_by_url[u] = p
-    target_paths = set(candidate_paths_by_url.values())
+            candidate_urls = collect_local_media_urls(target_logs)
+            candidate_paths_by_url: Dict[str, str] = {}
+            for u in candidate_urls:
+                p = generated_media_path_from_url(u)
+                if p:
+                    candidate_paths_by_url[u] = p
+            target_paths = set(candidate_paths_by_url.values())
 
-    reset_node_ids: List[str] = []
-    if payload.reset_referencing_nodes and target_paths:
-        for node in canvas.get("nodes") or []:
-            if not isinstance(node, dict):
-                continue
-            node_changed = False
-            # Classic generator node
-            if isinstance(node.get("generatedOutputs"), list):
-                kept_gen = [
-                    u for u in node["generatedOutputs"]
-                    if generated_media_path_from_url(canvas_asset_url_value(u)) not in target_paths
-                ]
-                if len(kept_gen) != len(node["generatedOutputs"]):
-                    node["generatedOutputs"] = kept_gen
-                    node_changed = True
-            # Classic output node
-            if node.get("type") == "output":
-                if isinstance(node.get("images"), list):
-                    kept_imgs = [
-                        img for img in node["images"]
-                        if generated_media_path_from_url(canvas_asset_url_value(img)) not in target_paths
-                    ]
-                    if len(kept_imgs) != len(node["images"]):
-                        node["images"] = kept_imgs
-                        node_changed = True
-                if isinstance(node.get("_pending"), list):
-                    kept_pend = [
-                        img for img in node["_pending"]
-                        if generated_media_path_from_url(canvas_asset_url_value(img)) not in target_paths
-                    ]
-                    if len(kept_pend) != len(node["_pending"]):
-                        node["_pending"] = kept_pend
-                        node_changed = True
-                if isinstance(node.get("imageComparisons"), dict):
-                    cleaned_cmp = {
-                        k: v for k, v in node["imageComparisons"].items()
-                        if generated_media_path_from_url(canvas_asset_url_value(v)) not in target_paths
-                    }
-                    if len(cleaned_cmp) != len(node["imageComparisons"]):
-                        node["imageComparisons"] = cleaned_cmp
-                        node_changed = True
-            # Smart image node
-            elif isinstance(node.get("images"), list):
-                has_generated_target = any(
-                    isinstance(img, dict)
-                    and not img.get("loopInputPreview")
-                    and generated_media_path_from_url(canvas_asset_url_value(img)) in target_paths
-                    for img in node["images"]
-                ) or any(
-                    isinstance(img, str) and generated_media_path_from_url(img) in target_paths
-                    for img in node["images"]
+            reset_node_ids: List[str] = []
+            if payload.reset_referencing_nodes and target_paths:
+                for node in canvas.get("nodes") or []:
+                    if not isinstance(node, dict):
+                        continue
+                    node_changed = False
+                    if isinstance(node.get("generatedOutputs"), list):
+                        kept_gen = [
+                            u for u in node["generatedOutputs"]
+                            if generated_media_path_from_url(canvas_asset_url_value(u)) not in target_paths
+                        ]
+                        if len(kept_gen) != len(node["generatedOutputs"]):
+                            node["generatedOutputs"] = kept_gen
+                            node_changed = True
+                    if node.get("type") == "output":
+                        if isinstance(node.get("images"), list):
+                            kept_imgs = [
+                                img for img in node["images"]
+                                if generated_media_path_from_url(canvas_asset_url_value(img)) not in target_paths
+                            ]
+                            if len(kept_imgs) != len(node["images"]):
+                                node["images"] = kept_imgs
+                                node_changed = True
+                        if isinstance(node.get("_pending"), list):
+                            kept_pend = [
+                                img for img in node["_pending"]
+                                if generated_media_path_from_url(canvas_asset_url_value(img)) not in target_paths
+                            ]
+                            if len(kept_pend) != len(node["_pending"]):
+                                node["_pending"] = kept_pend
+                                node_changed = True
+                        if isinstance(node.get("imageComparisons"), dict):
+                            cleaned_cmp = {
+                                k: v for k, v in node["imageComparisons"].items()
+                                if generated_media_path_from_url(canvas_asset_url_value(v)) not in target_paths
+                            }
+                            if len(cleaned_cmp) != len(node["imageComparisons"]):
+                                node["imageComparisons"] = cleaned_cmp
+                                node_changed = True
+                    elif isinstance(node.get("images"), list):
+                        has_generated_target = any(
+                            isinstance(img, dict)
+                            and not img.get("loopInputPreview")
+                            and generated_media_path_from_url(canvas_asset_url_value(img)) in target_paths
+                            for img in node["images"]
+                        ) or any(
+                            isinstance(img, str) and generated_media_path_from_url(img) in target_paths
+                            for img in node["images"]
+                        )
+                        if has_generated_target:
+                            kept_images = []
+                            for img in node["images"]:
+                                if isinstance(img, dict) and img.get("loopInputPreview"):
+                                    kept_images.append(img)
+                                    continue
+                                if isinstance(img, dict) and img.get("generatedResult"):
+                                    p = generated_media_path_from_url(canvas_asset_url_value(img))
+                                    if p:
+                                        target_paths.add(p)
+                                    node_changed = True
+                                    continue
+                                p = generated_media_path_from_url(canvas_asset_url_value(img))
+                                if p in target_paths:
+                                    node_changed = True
+                                    continue
+                                kept_images.append(img)
+                            node["images"] = kept_images
+                            node["pending"] = 0
+                            node["running"] = False
+                            node.pop("runFinishedAt", None)
+                            node.pop("runElapsedMs", None)
+                    if node_changed and node.get("id"):
+                        reset_node_ids.append(str(node["id"]))
+
+            removed_files: List[str] = []
+            skipped_referenced: List[str] = []
+            removed_previews = 0
+
+            if payload.delete_unreferenced_media and target_paths:
+                other_refs, has_unreadable = _collect_all_referenced_media_paths(
+                    canvas_id,
+                    {canvas_id: canvas},
+                    include_history=False,
                 )
-                if has_generated_target:
-                    kept_images = []
-                    for img in node["images"]:
-                        if isinstance(img, dict) and img.get("loopInputPreview"):
-                            kept_images.append(img)
-                            continue
-                        if isinstance(img, dict) and img.get("generatedResult"):
-                            p = generated_media_path_from_url(canvas_asset_url_value(img))
-                            if p:
-                                target_paths.add(p)
-                            node_changed = True
-                            continue
-                        p = generated_media_path_from_url(canvas_asset_url_value(img))
-                        if p in target_paths:
-                            node_changed = True
-                            continue
-                        kept_images.append(img)
-                    node["images"] = kept_images
-                    node["pending"] = 0
-                    node["running"] = False
-                    node.pop("runFinishedAt", None)
-                    node.pop("runElapsedMs", None)
-            if node_changed and node.get("id"):
-                reset_node_ids.append(str(node["id"]))
+                current_canvas_refs = {
+                    generated_media_path_from_url(u) for u in collect_local_media_urls(canvas)
+                }
+                current_canvas_refs.discard(None)
+                all_refs = other_refs | current_canvas_refs
 
-    removed_files: List[str] = []
-    skipped_referenced: List[str] = []
-    removed_previews = 0
+                removed_url_set: set = set()
+                for p in sorted(target_paths):
+                    if has_unreadable or p in all_refs:
+                        skipped_referenced.append(os.path.basename(p))
+                        continue
+                    removed_previews += _remove_previews_for_path(p)
+                    try:
+                        if os.path.isfile(p):
+                            os.remove(p)
+                            removed_files.append(os.path.basename(p))
+                            for u, mp in candidate_paths_by_url.items():
+                                if mp == p:
+                                    removed_url_set.add(u)
+                    except OSError:
+                        skipped_referenced.append(os.path.basename(p))
+                if removed_url_set:
+                    _prune_history_urls(removed_url_set)
 
-    if payload.delete_unreferenced_media and target_paths:
-        other_refs, has_unreadable = await asyncio.to_thread(
-            _collect_all_referenced_media_paths,
-            canvas_id,
-            {canvas_id: canvas},
-        )
-        # Also check remaining URLs inside the current canvas itself
-        current_canvas_refs = {
-            generated_media_path_from_url(u) for u in collect_local_media_urls(canvas)
-        }
-        current_canvas_refs.discard(None)
-        all_refs = other_refs | current_canvas_refs
+            save_canvas(canvas)
+            return {
+                "canvas": canvas,
+                "removed_files": removed_files,
+                "skipped_referenced": skipped_referenced,
+                "removed_previews": removed_previews,
+                "reset_node_ids": reset_node_ids,
+            }
 
-        removed_url_set: set = set()
-        for p in sorted(target_paths):
-            if has_unreadable or p in all_refs:
-                skipped_referenced.append(os.path.basename(p))
-                continue
-            removed_previews += _remove_previews_for_path(p)
-            try:
-                if os.path.isfile(p):
-                    os.remove(p)
-                    removed_files.append(os.path.basename(p))
-                    for u, mp in candidate_paths_by_url.items():
-                        if mp == p:
-                            removed_url_set.add(u)
-            except OSError:
-                skipped_referenced.append(os.path.basename(p))
-        if removed_url_set:
-            await asyncio.to_thread(_prune_history_urls, removed_url_set)
-
-    await asyncio.to_thread(save_canvas, canvas)
-    updated_at = int(canvas.get("updated_at") or now_ms())
+    res = await asyncio.to_thread(_apply_delete_log)
+    updated_at = int(res["canvas"].get("updated_at") or now_ms())
     await manager.broadcast_canvas_updated(canvas_id, updated_at, payload.client_id)
-    return {
-        "canvas": canvas,
-        "removed_files": removed_files,
-        "skipped_referenced": skipped_referenced,
-        "removed_previews": removed_previews,
-        "reset_node_ids": reset_node_ids,
-    }
+    return res
 
 
 @app.post("/api/storage/gc-orphans")
 async def gc_storage_orphans(payload: StorageGcOrphansRequest = StorageGcOrphansRequest()):
-    referenced, has_unreadable = await asyncio.to_thread(_collect_all_referenced_media_paths)
-    if has_unreadable and not payload.dry_run:
-        raise HTTPException(status_code=409, detail="检测到有画布文件正在写入或无法解析，已取消清理以保护媒体安全")
-    orphan_files: List[Dict[str, Any]] = []
-    reclaimed_bytes = 0
-    removed_previews = 0
-
-    for root in (OUTPUT_OUTPUT_DIR, OUTPUT_DIR):
-        if not os.path.isdir(root):
-            continue
-        for dirpath, _, filenames in os.walk(root):
-            for fn in filenames:
-                abs_path = os.path.realpath(os.path.join(dirpath, fn))
-                if abs_path in referenced:
-                    continue
-                try:
-                    sz = os.path.getsize(abs_path)
-                except OSError:
-                    sz = 0
-                orphan_files.append({"path": abs_path, "name": fn, "bytes": sz})
-                reclaimed_bytes += sz
-                if not payload.dry_run:
-                    if payload.include_previews:
-                        removed_previews += _remove_previews_for_path(abs_path)
+    def _run_gc():
+        referenced, has_unreadable = _collect_all_referenced_media_paths()
+        if has_unreadable and not payload.dry_run:
+            raise HTTPException(status_code=409, detail="检测到有画布/对话/历史或资产库文件正在写入或无法解析，已取消清理以保护媒体安全")
+        orphan_files: List[Dict[str, Any]] = []
+        reclaimed_bytes = 0
+        removed_previews = 0
+        seen_paths: set = set()
+        for root in (OUTPUT_OUTPUT_DIR, OUTPUT_DIR):
+            if not os.path.isdir(root):
+                continue
+            for dirpath, _, filenames in os.walk(root):
+                for fn in filenames:
+                    abs_path = os.path.realpath(os.path.join(dirpath, fn))
+                    if abs_path in seen_paths or abs_path in referenced:
+                        continue
+                    seen_paths.add(abs_path)
                     try:
-                        os.remove(abs_path)
+                        sz = os.path.getsize(abs_path)
                     except OSError:
-                        pass
-
-    return {
-        "dry_run": bool(payload.dry_run),
-        "has_unreadable_canvas": has_unreadable,
-        "orphan_count": len(orphan_files),
-        "reclaimed_bytes": reclaimed_bytes,
-        "removed_previews": removed_previews,
-        "sample_files": [item["name"] for item in orphan_files[:50]],
-    }
+                        sz = 0
+                    orphan_files.append({"path": abs_path, "name": fn, "bytes": sz})
+                    reclaimed_bytes += sz
+                    if not payload.dry_run:
+                        if payload.include_previews:
+                            removed_previews += _remove_previews_for_path(abs_path)
+                        try:
+                            os.remove(abs_path)
+                        except OSError:
+                            pass
+        return {
+            "dry_run": bool(payload.dry_run),
+            "has_unreadable_canvas": has_unreadable,
+            "orphan_count": len(orphan_files),
+            "reclaimed_bytes": reclaimed_bytes,
+            "removed_previews": removed_previews,
+            "sample_files": [item["name"] for item in orphan_files[:50]],
+        }
+    return await asyncio.to_thread(_run_gc)
 
 @app.delete("/api/canvases/{canvas_id}")
 async def delete_canvas(canvas_id: str):
-    canvas = load_canvas_any(canvas_id)
-    if not canvas.get("deleted_at"):
-        canvas["deleted_at"] = now_ms()
-        save_canvas(canvas)
+    def _del():
+        with _get_canvas_lock(canvas_id):
+            canvas = load_canvas_any(canvas_id)
+            if not canvas.get("deleted_at"):
+                canvas["deleted_at"] = now_ms()
+                save_canvas(canvas)
+    await asyncio.to_thread(_del)
     return {"ok": True}
 
 @app.post("/api/canvases/{canvas_id}/restore")
 async def restore_canvas(canvas_id: str):
-    canvas = load_canvas_any(canvas_id)
-    if canvas.get("deleted_at"):
-        canvas.pop("deleted_at", None)
-        save_canvas(canvas)
-    return {"canvas": canvas}
+    def _rest():
+        with _get_canvas_lock(canvas_id):
+            canvas = load_canvas_any(canvas_id)
+            if canvas.get("deleted_at"):
+                canvas.pop("deleted_at", None)
+                save_canvas(canvas)
+            return canvas
+    return {"canvas": await asyncio.to_thread(_rest)}
 
 @app.delete("/api/canvases/{canvas_id}/purge")
 async def purge_canvas(canvas_id: str):
@@ -30743,11 +31204,17 @@ async def delete_history(req: DeleteHistoryRequest):
     try:
         target_record = await asyncio.to_thread(_remove)
         if target_record:
-            for img_url in target_record.get("images", []):
-                file_path = output_file_from_url(img_url)
-                if file_path and os.path.exists(file_path):
+            referenced, has_unreadable = await asyncio.to_thread(_collect_all_referenced_media_paths, "", None, False)
+            if not has_unreadable:
+                for img_url in target_record.get("images", []):
+                    file_path = output_file_from_url(img_url)
+                    if not file_path or not os.path.exists(file_path):
+                        continue
+                    real_path = os.path.realpath(file_path)
+                    if real_path in referenced:
+                        continue
                     try:
-                        os.remove(file_path)
+                        os.remove(real_path)
                     except Exception as e:
                         print(f"Failed to delete file {file_path}: {e}")
             return {"success": True}
@@ -31167,8 +31634,12 @@ def generate(req: GenerateRequest):
                     except Exception as e:
                         print(f"Sync upload failed: {e}")
 
-        workflow_path = os.path.join(WORKFLOW_DIR, req.workflow_json)
-        if not os.path.exists(workflow_path) and req.workflow_json == "Z-Image.json":
+        wf_name = str(req.workflow_json or "").strip()
+        workflow_root = os.path.realpath(WORKFLOW_DIR)
+        workflow_path = os.path.realpath(os.path.join(workflow_root, wf_name))
+        if not wf_name or os.path.isabs(wf_name) or os.path.commonpath([workflow_root, workflow_path]) != workflow_root or not workflow_path.lower().endswith(".json"):
+            raise HTTPException(status_code=400, detail=f"非法工作流路径: {req.workflow_json}")
+        if not os.path.exists(workflow_path) and wf_name == "Z-Image.json":
             workflow_path = WORKFLOW_PATH
         if not os.path.exists(workflow_path):
             raise Exception(f"Workflow file not found: {req.workflow_json}")
@@ -31419,9 +31890,8 @@ def load_runninghub_workflow_store():
         return {}
 
 def save_runninghub_workflow_store(store):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(RUNNINGHUB_WORKFLOW_STORE_FILE, "w", encoding="utf-8") as f:
-        json.dump(store, f, ensure_ascii=False, indent=2)
+    with RUNNINGHUB_WORKFLOW_LOCK:
+        _atomic_write_json(RUNNINGHUB_WORKFLOW_STORE_FILE, store, indent=2)
 
 def prune_runninghub_workflow_store_for_provider(provider):
     if not isinstance(provider, dict) or provider.get("id") != "runninghub":
