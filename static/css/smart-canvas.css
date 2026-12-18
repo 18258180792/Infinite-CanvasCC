@@ -1,14 +1,14 @@
-@import url('/static/vendor/css/fonts.css?v=2026.05.22.1');
+@import url('/static/vendor/css/fonts.css?v=2026.12.18.3');
 :root {
-    --page:#f8fafc; --grid:#d9e1ea; --panel:rgba(255,255,255,.9); --card:#fff;
-    --text:#111827; --muted:#64748b; --faint:#94a3b8; --line:#e8edf3; --soft:#f8fafc;
-    --shadow:rgba(15,23,42,.08); --strong:#111827; --strong-text:#fff;
+    --page:var(--ds-bg, #f4f5f7); --grid:var(--ds-grid-dot, #d9e1ea); --panel:var(--ds-surface-panel, rgba(255,255,255,.94)); --card:var(--ds-surface, #fff);
+    --text:var(--ds-text, #111827); --muted:var(--ds-text-muted, #64748b); --faint:var(--ds-text-faint, #8e8e98); --line:var(--ds-border, #e5e7eb); --soft:var(--ds-surface-elevated, #f8fafc);
+    --shadow:var(--ds-shadow, rgba(15,23,42,.08)); --strong:var(--ds-cta-bg, #141519); --strong-text:var(--ds-cta-fg, #fff);
 }
 .theme-dark,
 html.studio-theme-dark {
-    --page:#1e1f23; --grid:rgba(255,255,255,.075); --panel:rgba(26,26,29,.96); --card:#191a1d;
-    --text:#ececee; --muted:#a1a1a8; --faint:#6e6e75; --line:rgba(255,255,255,.085); --soft:#222327;
-    --shadow:rgba(0,0,0,.48); --strong:#f2f2f3; --strong-text:#111113;
+    --page:var(--ds-bg, #0e0f12); --grid:var(--ds-grid-dot, rgba(255,255,255,.065)); --panel:var(--ds-surface-panel, rgba(22,24,29,.94)); --card:var(--ds-surface, #16181d);
+    --text:var(--ds-text, #f4f5f7); --muted:var(--ds-text-muted, #9aa0ae); --faint:var(--ds-text-faint, #717786); --line:var(--ds-border, rgba(255,255,255,.10)); --soft:var(--ds-surface-elevated, #1e2128);
+    --shadow:var(--ds-shadow, rgba(0,0,0,.46)); --strong:var(--ds-cta-bg, #f4f5f7); --strong-text:var(--ds-cta-fg, #0e0f12);
 }
 * { box-sizing:border-box; }
 body { margin:0; height:100vh; overflow:hidden; color:var(--text); font-family:'Inter',-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--page); }
@@ -638,26 +638,27 @@ html.studio-theme-dark .port-drop-menu-item { color:#e4e4e7; }
 html.studio-theme-dark .port-drop-menu-item:hover:not(:disabled) { background:rgba(255,255,255,.07); color:#ffffff; }
 
 /* --- 画布左侧悬浮胶囊工具条 & 添加节点弹卡 (#smartLeftDock / #smartLeftDockMenu) --- */
-.smart-left-dock { position:fixed; left:16px; top:44%; transform:translateY(-50%); z-index:42; width:44px; padding:6px; border-radius:999px; background:rgba(255,255,255,.94); border:1px solid rgba(15,23,42,.09); box-shadow:0 12px 32px rgba(15,23,42,.12); backdrop-filter:blur(18px); display:flex; flex-direction:column; align-items:center; gap:6px; }
+.smart-left-dock { position:fixed; left:14px; top:46%; transform:translateY(-50%); z-index:42; width:60px; padding:8px 5px; border-radius:var(--ds-radius-lg, 14px); background:var(--panel); border:1px solid var(--line); box-shadow:0 12px 32px var(--shadow); backdrop-filter:blur(18px); display:flex; flex-direction:column; align-items:center; gap:6px; }
 .theme-dark .smart-left-dock,
-html.studio-theme-dark .smart-left-dock { background:rgba(20,20,23,.92); border-color:rgba(255,255,255,.085); box-shadow:0 12px 32px rgba(0,0,0,.45); }
-.smart-left-dock-add { width:32px; height:32px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; background:#141519; color:#ffffff; box-shadow:0 4px 12px rgba(15,23,42,.18); transition:transform .16s ease, background .14s ease, box-shadow .14s ease; }
-.smart-left-dock-add:hover { transform:scale(1.04); }
+html.studio-theme-dark .smart-left-dock { background:rgba(22,24,29,.94); border-color:var(--line); box-shadow:0 12px 32px rgba(0,0,0,.46); }
+.smart-left-dock-add { width:48px; min-height:40px; padding:4px 2px; border-radius:var(--ds-radius-md, 10px); display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; background:var(--strong); color:var(--strong-text); font-size:11px; font-weight:700; line-height:1.1; white-space:nowrap; box-shadow:0 4px 12px rgba(15,23,42,.18); transition:transform .16s ease, background .14s ease, box-shadow .14s ease; }
+.smart-left-dock-add:hover { transform:scale(1.03); }
 .theme-dark .smart-left-dock-add,
-html.studio-theme-dark .smart-left-dock-add { background:#ffffff; color:#111113; box-shadow:0 4px 12px rgba(0,0,0,.34); }
-.smart-left-dock-add i,.smart-left-dock-add svg { width:16px; height:16px; stroke-width:2.3; transition:transform .2s cubic-bezier(.22,1,.36,1); }
+html.studio-theme-dark .smart-left-dock-add { background:var(--strong); color:var(--strong-text); box-shadow:0 4px 12px rgba(0,0,0,.34); }
+.smart-left-dock-add i,.smart-left-dock-add svg { width:14px; height:14px; stroke-width:2.3; transition:transform .2s cubic-bezier(.22,1,.36,1); }
 .smart-left-dock-add.open i,.smart-left-dock-add.open svg { transform:rotate(45deg); }
-.smart-left-dock-btn { width:32px; height:32px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; background:transparent; color:#52525b; transition:background .14s ease, color .14s ease; }
-.smart-left-dock-btn:hover { background:rgba(15,23,42,.07); color:#09090b; }
+.smart-left-dock-btn { width:48px; min-height:42px; padding:4px 2px; border-radius:var(--ds-radius-md, 10px); display:inline-flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; background:transparent; color:var(--muted); transition:background .14s ease, color .14s ease; }
+.smart-left-dock-btn:hover { background:var(--ds-surface-hover, rgba(15,23,42,.07)); color:var(--text); }
 .smart-left-dock-btn.active { background:var(--strong); color:var(--strong-text); }
 .theme-dark .smart-left-dock-btn,
-html.studio-theme-dark .smart-left-dock-btn { color:#9a9aa2; }
+html.studio-theme-dark .smart-left-dock-btn { color:var(--muted); }
 .theme-dark .smart-left-dock-btn:hover,
 html.studio-theme-dark .smart-left-dock-btn:hover { background:rgba(255,255,255,.08); color:#ffffff; }
 .theme-dark .smart-left-dock-btn.active,
-html.studio-theme-dark .smart-left-dock-btn.active { background:#ffffff; color:#111113; }
-.smart-left-dock-btn i,.smart-left-dock-btn svg { width:15px; height:15px; stroke-width:1.9; }
-.smart-left-dock-menu { position:fixed; left:68px; top:44%; transform:translateY(-50%) translateX(-4px); z-index:76; width:202px; padding:8px 6px; border-radius:14px; background:rgba(255,255,255,.97); border:1px solid rgba(15,23,42,.09); box-shadow:0 18px 42px rgba(15,23,42,.14); backdrop-filter:blur(18px); opacity:0; visibility:hidden; pointer-events:none; transition:opacity .16s ease, transform .18s cubic-bezier(.22,1,.36,1), visibility .16s ease; }
+html.studio-theme-dark .smart-left-dock-btn.active { background:var(--strong); color:var(--strong-text); }
+.smart-left-dock-btn i,.smart-left-dock-btn svg { width:15px; height:15px; stroke-width:1.9; flex:0 0 auto; }
+.smart-left-dock-label { font-size:11px; font-weight:600; line-height:1.1; white-space:nowrap; }
+.smart-left-dock-menu { position:fixed; left:82px; top:46%; transform:translateY(-50%) translateX(-4px); z-index:76; width:202px; padding:8px 6px; border-radius:14px; background:rgba(255,255,255,.97); border:1px solid rgba(15,23,42,.09); box-shadow:0 18px 42px rgba(15,23,42,.14); backdrop-filter:blur(18px); opacity:0; visibility:hidden; pointer-events:none; transition:opacity .16s ease, transform .18s cubic-bezier(.22,1,.36,1), visibility .16s ease; }
 .theme-dark .smart-left-dock-menu,
 html.studio-theme-dark .smart-left-dock-menu { background:rgba(24,25,29,.97); border-color:rgba(255,255,255,.09); box-shadow:0 18px 44px rgba(0,0,0,.56); }
 .smart-left-dock-menu.open { opacity:1; visibility:visible; pointer-events:auto; transform:translateY(-50%) translateX(0); }
@@ -2188,7 +2189,7 @@ html.studio-theme-dark .smart-menu-icon-box.tone-audio { color:#fda4af; backgrou
 
 .tone-upload .smart-menu-icon-box,
 .smart-menu-icon-box.tone-upload,
-.create-card-icon.tone-upload { color:#4f46e5; background:rgba(79,70,229,.09); border-color:rgba(79,70,229,.18); }
+.create-card-icon.tone-upload { color:var(--ds-accent, #0284c7); background:var(--ds-accent-soft, rgba(2,132,199,.12)); border-color:rgba(56,189,248,.24); }
 .theme-dark .smart-menu-icon-box.tone-upload,
 .theme-dark .create-card-icon.tone-upload,
 html.studio-theme-dark .smart-menu-icon-box.tone-upload,

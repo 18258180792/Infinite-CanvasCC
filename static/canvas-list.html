@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="/static/images/logo.png" type="image/png">
-    <title>项目工作台</title>
+    <title>画布列表 · 本地无限画布</title>
     <script>
         (function(){
             try {
@@ -16,14 +16,14 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.18.1.1794902612"></script>
     <script src="/static/vendor/js/lucide.js?v=2026.12.18.1.1794902611"></script>
     <script src="/static/js/theme.js?v=2026.12.18.1.1795234217"></script>
     <script src="/static/js/touch-mouse.js?v=2026.12.18.1.1794902574"></script>
     <script src="/static/js/i18n.js?v=2026.12.18.1.1797340602"></script>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.18.1.1795232862">
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.18.1.1797329550">
-    <link rel="stylesheet" href="/static/css/canvas-list.css?v=2026.12.18.1.1796802265">
+    <link rel="stylesheet" href="/static/css/tokens.css?v=2026.12.18.1.1797599865">
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.18.1.1797599912">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.18.1.1797599955">
+    <link rel="stylesheet" href="/static/css/canvas-list.css?v=2026.12.18.1.1797599912">
 </head>
 <body class="ws-body">
     <div id="workspace" class="workspace">
@@ -95,7 +95,7 @@
                         <div class="ws-toolbar">
                             <div class="ws-toolbar-left">
                                 <div class="ws-filter-tabs" role="tablist" aria-label="筛选标签">
-                                    <button class="ws-filter-tab active" type="button" data-filter="all" role="tab" aria-selected="true">画布</button>
+                                    <button class="ws-filter-tab active" type="button" data-filter="all" role="tab" aria-selected="true">全部</button>
                                     <button class="ws-filter-tab" type="button" data-filter="pinned" role="tab" aria-selected="false">已置顶</button>
                                 </div>
                                 <div class="ws-scope-pill" title="当前项目">
@@ -234,6 +234,6 @@
         </div>
     </div>
 
-    <script src="/static/js/canvas-list.js?v=2026.12.18.1.1797595696"></script>
+    <script src="/static/js/canvas-list.js?v=2026.12.18.1.1797599982"></script>
 </body>
 </html>

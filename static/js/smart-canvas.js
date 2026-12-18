@@ -1025,7 +1025,7 @@ function isGptImageAutoSizeModel(model){
         || compact.endsWith('gptimage2');
 }
 function defaultSmartApiResolution(model){
-    return isGptImageAutoSizeModel(model) ? '4k' : smartWorkspaceDefaultResolution();
+    return smartWorkspaceDefaultResolution();
 }
 function smartApiResolutionOptions(providerId, model){
     const ml = String(model || '').trim().toLowerCase();
@@ -10474,7 +10474,7 @@ function smartMinimaxCompactSegments(node){
     node.duration = Math.max(1, cursor);
     node.playhead = Math.min(Number(node.playhead || 0), node.duration);
 }
-function smartMinimaxLightMediaHtml(item, label = 'Reference'){
+function smartMinimaxLightMediaHtml(item, label = '参考'){
     const kind = mediaKindForItem(item);
     if(kind === 'image' && item?.url) return smartPreviewImgHtml(item, 512, 'draggable="false"');
     if(kind === 'video' && item?.url) return `<div class="minimax-light-media has-thumb is-video">${smartVideoPreviewHtml(item, 512, 'draggable="false" alt=""')}<span>${escapeHtml(item.name || label)}</span></div>`;
@@ -10484,9 +10484,9 @@ function smartMinimaxLightMediaHtml(item, label = 'Reference'){
 }
 function smartMinimaxPlayerHtml(seg){
     const result = seg?.result?.url ? seg.result : null;
-    if(!result) return `<div class="minimax-player-empty"><i data-lucide="clapperboard"></i><span>Current segment</span></div>`;
+    if(!result) return `<div class="minimax-player-empty"><i data-lucide="clapperboard"></i><span>当前片段</span></div>`;
     if(isVideoMediaItem(result)) return smartMinimaxVideoPlayerHtml(result.url);
-    if(isAudioMediaItem(result)) return `<div class="minimax-player-audio"><i data-lucide="file-audio"></i><span>${escapeHtml(result.name || 'Audio asset')}</span></div><audio src="${escapeHtml(displayMediaUrl(result))}" data-minimax-player="1" controls preload="metadata"></audio>`;
+    if(isAudioMediaItem(result)) return `<div class="minimax-player-audio"><i data-lucide="file-audio"></i><span>${escapeHtml(result.name || '音频素材')}</span></div><audio src="${escapeHtml(displayMediaUrl(result))}" data-minimax-player="1" controls preload="metadata"></audio>`;
     return `<div class="minimax-player-image">${smartPreviewImgHtml(result, 1024, 'draggable="false"')}</div>`;
 }
 function smartMinimaxPlayerStageHtml(seg){
@@ -10946,14 +10946,14 @@ function smartMinimaxBodyHtml(node){
         const trimIn = Math.max(0, Number(seg.trimIn) || 0);
         const trimOut = Math.min(duration, Math.max(trimIn + 0.1, Number(seg.trimOut || duration) || duration));
         const result = seg.result?.url ? seg.result : null;
-        const media = result ? smartMinimaxLightMediaHtml(result, `Clip ${index + 1}`) : `<div class="minimax-clip-empty"><i data-lucide="sparkles"></i></div>`;
+        const media = result ? smartMinimaxLightMediaHtml(result, `片段 ${index + 1}`) : `<div class="minimax-clip-empty"><i data-lucide="sparkles"></i></div>`;
         const refCount = (seg.refItems || []).filter(ref => ref?.url).length;
-        return `<div class="minimax-segment minimax-tl-clip ${active ? 'active' : ''} ${result ? 'has-result' : ''}" data-minimax-segment="${escapeAttr(seg.id)}" data-minimax-drop-segment="${escapeAttr(seg.id)}" style="left:${left}%;width:${Math.min(width, 100 - left)}%" title="Clip ${index + 1} · ${fmt(start)}s-${fmt(start + duration)}s">
+        return `<div class="minimax-segment minimax-tl-clip ${active ? 'active' : ''} ${result ? 'has-result' : ''}" data-minimax-segment="${escapeAttr(seg.id)}" data-minimax-drop-segment="${escapeAttr(seg.id)}" style="left:${left}%;width:${Math.min(width, 100 - left)}%" title="片段 ${index + 1} · ${fmt(start)}s-${fmt(start + duration)}s">
             <div class="minimax-clip-media">${media}</div>
-            <div class="minimax-clip-meta"><b>Clip ${index + 1}</b><span>${timeLabel(start)} - ${timeLabel(start + duration)}</span></div>
+            <div class="minimax-clip-meta"><b>片段 ${index + 1}</b><span>${timeLabel(start)} - ${timeLabel(start + duration)}</span></div>
             ${result ? `<span class="minimax-segment-result"><i data-lucide="video"></i></span>` : ''}
             ${refCount ? `<span class="minimax-clip-ref-count"><i data-lucide="paperclip"></i>${refCount}</span>` : ''}
-            ${node.segments.length > 1 ? `<button type="button" class="minimax-clip-delete" data-minimax-segment-delete="${escapeAttr(seg.id)}" title="Delete"><i data-lucide="trash-2"></i></button>` : ''}
+            ${node.segments.length > 1 ? `<button type="button" class="minimax-clip-delete" data-minimax-segment-delete="${escapeAttr(seg.id)}" title="删除"><i data-lucide="trash-2"></i></button>` : ''}
             <span class="minimax-trim minimax-trim-left" data-minimax-trim="left" data-minimax-trim-segment="${escapeAttr(seg.id)}" style="left:${(trimIn / duration) * 100}%"></span>
             <span class="minimax-trim minimax-trim-right" data-minimax-trim="right" data-minimax-trim-segment="${escapeAttr(seg.id)}" style="left:${(trimOut / duration) * 100}%"></span>
         </div>`;
@@ -10971,12 +10971,12 @@ function smartMinimaxBodyHtml(node){
             const width = total > 0 ? Math.max(5, (duration / total) * 100) : 100;
             const active = seg.id === node.selectedSegmentId;
             const ref = segmentRefLists.get(seg.id)?.[laneIndex] || null;
-            const media = ref ? smartMinimaxLightMediaHtml(ref, `Ref ${laneIndex + 1}`) : `<div class="minimax-clip-empty"><i data-lucide="paperclip"></i></div>`;
+            const media = ref ? smartMinimaxLightMediaHtml(ref, `参考 ${laneIndex + 1}`) : `<div class="minimax-clip-empty"><i data-lucide="paperclip"></i></div>`;
             const dragAttrs = ref ? ` draggable="true" data-minimax-ref-drag="${escapeAttr(`${seg.id}:${ref.__index}`)}"` : '';
             return `<div class="minimax-ref-clip ${active ? 'active' : ''} ${ref ? 'has-ref' : 'is-empty'}" data-minimax-segment="${escapeAttr(seg.id)}" data-minimax-drop-segment="${escapeAttr(seg.id)}"${dragAttrs} style="left:${left}%;width:${Math.min(width, 100 - left)}%">
                 <div class="minimax-ref-media">${media}</div>
-                ${ref ? `<button type="button" data-minimax-ref-thumb-delete="${escapeAttr(`${seg.id}:${ref.__index}`)}" title="Remove reference"><i data-lucide="x"></i></button>` : ''}
-                <span class="minimax-ref-counts">${ref ? escapeHtml(ref.name || `Ref ${laneIndex + 1}`) : `Ref ${laneIndex + 1}`}</span>
+                ${ref ? `<button type="button" data-minimax-ref-thumb-delete="${escapeAttr(`${seg.id}:${ref.__index}`)}" title="移除参考"><i data-lucide="x"></i></button>` : ''}
+                <span class="minimax-ref-counts">${ref ? escapeHtml(ref.name || `参考 ${laneIndex + 1}`) : `参考 ${laneIndex + 1}`}</span>
             </div>`;
         }).join('');
         return `<div class="minimax-ref-lane">${laneClips}</div>`;
@@ -10999,12 +10999,12 @@ function smartMinimaxBodyHtml(node){
     const assetHtml = refAssets.length ? refAssets.map((item, index) => `<div class="minimax-material-card minimax-asset-item" draggable="true" data-minimax-asset="${index}" title="${escapeAttr(item.name || smartMinimaxLabelForKind(mediaKindForItem(item)))}">
         ${smartMinimaxLightMediaHtml(item, smartMinimaxLabelForKind(mediaKindForItem(item)))}
         <span>${escapeHtml(smartMinimaxLabelForKind(mediaKindForItem(item)))}</span>
-    </div>`).join('') : `<div class="minimax-library-empty"><i data-lucide="database"></i><span>Assets</span></div>`;
-    const materialHtml = materials.length ? materials.map((item, index) => `<div class="minimax-material-card minimax-output-item" draggable="true" data-minimax-material="${index}" title="${escapeAttr(item.name || '??')}">
-        ${smartMinimaxLightMediaHtml(item, 'Output')}
-        <button type="button" data-minimax-download-material="${index}" title="Download"><i data-lucide="download"></i></button>
-        <button type="button" data-minimax-use-material="${index}" title="Use as current result"><i data-lucide="replace"></i></button>
-    </div>`).join('') : `<div class="minimax-library-empty"><i data-lucide="inbox"></i><span>Output</span></div>`;
+    </div>`).join('') : `<div class="minimax-library-empty"><i data-lucide="database"></i><span>素材</span></div>`;
+    const materialHtml = materials.length ? materials.map((item, index) => `<div class="minimax-material-card minimax-output-item" draggable="true" data-minimax-material="${index}" title="${escapeAttr(item.name || '输出')}">
+        ${smartMinimaxLightMediaHtml(item, '输出')}
+        <button type="button" data-minimax-download-material="${index}" title="下载"><i data-lucide="download"></i></button>
+        <button type="button" data-minimax-use-material="${index}" title="设为当前结果"><i data-lucide="replace"></i></button>
+    </div>`).join('') : `<div class="minimax-library-empty"><i data-lucide="inbox"></i><span>输出</span></div>`;
     const segDuration = Math.max(0.5, Number(selected?.duration || node.duration || 8) || 8);
     const aspectRatio = selected?.aspectRatio || node.aspectRatio || '16:9 (Widescreen)';
     const megapixels = Number(selected?.megapixels || node.megapixels || 0.4);
@@ -11023,16 +11023,16 @@ function smartMinimaxBodyHtml(node){
             </div>
             <div class="minimax-transport"></div>
             <div class="minimax-top-actions">
-                <button type="button" data-minimax-export-selected="1" ${selectedResult ? '' : 'disabled'} title="Export selected clip"><i data-lucide="download"></i></button>
-                <button type="button" data-minimax-export-full="1" title="Export timeline"><i data-lucide="file-down"></i></button>
+                <button type="button" data-minimax-export-selected="1" ${selectedResult ? '' : 'disabled'} title="导出选中片段"><i data-lucide="download"></i></button>
+                <button type="button" data-minimax-export-full="1" title="导出时间线"><i data-lucide="file-down"></i></button>
             </div>
         </div>
         <div class="minimax-wb-body" style="--minimax-library-w:${libraryW}px">
             <div class="minimax-library minimax-asset-bin" data-minimax-asset-library="1">
                 <span class="minimax-pane-resize minimax-library-resize" data-minimax-pane-resize="library"></span>
-                <div class="minimax-library-head"><i data-lucide="database"></i><span>Assets</span></div>
+                <div class="minimax-library-head"><i data-lucide="database"></i><span>素材</span></div>
                 <div class="minimax-library-list">${assetHtml}</div>
-                <div class="minimax-library-head minimax-output-head"><i data-lucide="folder-output"></i><span>Output</span></div>
+                <div class="minimax-library-head minimax-output-head"><i data-lucide="folder-output"></i><span>输出</span></div>
                 <div class="minimax-library-list minimax-output-list">${materialHtml}</div>
             </div>
             <div class="minimax-wb-main" style="--minimax-preview-h:${previewH}px;--minimax-video-h:${videoTrackH}px;--minimax-ref-h:${refTrackH}px;--minimax-ref-lane-h:${refLaneH}px">
@@ -11044,40 +11044,40 @@ function smartMinimaxBodyHtml(node){
                     <span class="minimax-pane-resize minimax-video-resize" data-minimax-pane-resize="video"></span>
                     <span class="minimax-pane-resize minimax-ref-resize" data-minimax-pane-resize="refs"></span>
                     <div class="minimax-timeline-controls">
-                        <button type="button" data-minimax-play-timeline="1" title="Play / pause"><i data-lucide="play"></i></button>
-                        <button type="button" data-minimax-toggle-mute="1" title="${node.minimaxMuted ? 'Unmute' : 'Mute'}"><i data-lucide="${node.minimaxMuted ? 'volume-x' : 'volume-2'}"></i></button>
+                        <button type="button" data-minimax-play-timeline="1" title="播放 / 暂停"><i data-lucide="play"></i></button>
+                        <button type="button" data-minimax-toggle-mute="1" title="${node.minimaxMuted ? '取消静音' : '静音'}"><i data-lucide="${node.minimaxMuted ? 'volume-x' : 'volume-2'}"></i></button>
                     </div>
                     <div class="minimax-ruler"><div class="minimax-track-content" style="width:${timelineWidth}">${ticks}<span class="minimax-playhead" data-minimax-playhead="1" style="left:${playheadPct}%"></span></div></div>
                     <div class="minimax-add-gutter minimax-ruler-gutter"></div>
-                    <div class="minimax-track-label minimax-video-label">Video</div>
+                    <div class="minimax-track-label minimax-video-label">视频</div>
                     <div class="minimax-track minimax-video-track"><div class="minimax-track-content" style="width:${timelineWidth}">${timeline}</div></div>
-                    <button type="button" class="minimax-video-add" data-minimax-add-segment="1" title="Add blank segment"><i data-lucide="plus"></i></button>
-                    <div class="minimax-track-label minimax-ref-label">Refs</div>
+                    <button type="button" class="minimax-video-add" data-minimax-add-segment="1" title="新增空白片段"><i data-lucide="plus"></i></button>
+                    <div class="minimax-track-label minimax-ref-label">参考</div>
                     <div class="minimax-ref-track" data-minimax-ref-track="1" data-minimax-active-segment="${escapeAttr(selected?.id || '')}" style="--ref-lanes:${refLaneCount}"><div class="minimax-ref-content" style="width:${timelineWidth}">${refTrack}</div></div>
                     <div class="minimax-add-gutter minimax-ref-gutter"></div>
                 </div>
                 <div class="minimax-current-panel">
                     <div class="minimax-current-head">
-                        <div class="minimax-current-title"><span class="minimax-current-dot"></span><b>Clip ${selectedIndex + 1}</b><span>${timeLabel(Number(selected?.start || 0))} - ${timeLabel(Number(selected?.start || 0) + segDuration)}</span></div>
+                        <div class="minimax-current-title"><span class="minimax-current-dot"></span><b>片段 ${selectedIndex + 1}</b><span>${timeLabel(Number(selected?.start || 0))} - ${timeLabel(Number(selected?.start || 0) + segDuration)}</span></div>
                         <div class="minimax-current-refs">
-                            ${selectedRefSummary.length ? selectedRefSummary.map(item => `<span><i data-lucide="${smartMinimaxIconForKind(item.kind)}"></i>${item.count}</span>`).join('') : '<span>No refs</span>'}
+                            ${selectedRefSummary.length ? selectedRefSummary.map(item => `<span><i data-lucide="${smartMinimaxIconForKind(item.kind)}"></i>${item.count}</span>`).join('') : '<span>暂无参考</span>'}
                         </div>
                     </div>
                     <label class="minimax-prompt-field">
-                        <span><i data-lucide="text-cursor-input"></i>Prompt</span>
-                        <textarea data-minimax-prompt="1" placeholder="Prompt for selected clip">${escapeHtml(selected?.prompt || '')}</textarea>
+                        <span><i data-lucide="text-cursor-input"></i>提示词</span>
+                        <textarea data-minimax-prompt="1" placeholder="为当前片段输入提示词">${escapeHtml(selected?.prompt || '')}</textarea>
                     </label>
                     <div class="minimax-clip-parameters">
-                        <div class="minimax-section-label"><i data-lucide="sliders-horizontal"></i><span>Clip settings</span></div>
+                        <div class="minimax-section-label"><i data-lucide="sliders-horizontal"></i><span>片段参数</span></div>
                         <div class="minimax-settings minimax-segment-fields">
-                            <label class="minimax-wide-setting minimax-engine-setting"><span>Engine</span><select class="minimax-engine-select" data-minimax-engine title="选择生成来源">
+                            <label class="minimax-wide-setting minimax-engine-setting"><span>引擎</span><select class="minimax-engine-select" data-minimax-engine title="选择生成来源">
                                 <option value="comfyui" ${minimaxEngine === 'comfyui' ? 'selected' : ''}>ComfyUI</option>
                                 <option value="runninghub" ${minimaxEngine === 'runninghub' ? 'selected' : ''}>RunningHub</option>
                             </select></label>
-                            <label><span>Duration</span><input type="number" min="0.5" max="60" step="0.1" data-minimax-seg-number="duration" value="${escapeAttr(segDuration)}"><b>s</b></label>
-                            <label><span>Megapixels</span><input type="number" min="0.1" max="2" step="0.1" data-minimax-seg-number="megapixels" value="${escapeAttr(megapixels)}"><b>MP</b></label>
-                            <label class="minimax-wide-setting"><span>Aspect ratio</span><select data-minimax-select="aspectRatio">${['16:9 (Widescreen)','9:16 (Portrait)','1:1 (Square)','4:3 (Standard)','3:4 (Portrait)','21:9 (Ultrawide)'].map(value => `<option value="${escapeAttr(value)}" ${value === aspectRatio ? 'selected' : ''}>${escapeHtml(value.split(' ')[0])}</option>`).join('')}</select></label>
-                            <button class="minimax-run ${node.running ? 'is-stop' : ''}" type="button" data-minimax-run="${escapeAttr(node.id)}" ${node.running ? 'disabled' : ''} title="Generate selected clip"><i data-lucide="${node.running ? 'loader-2' : 'sparkles'}"></i><span>${node.running ? 'Running' : 'Generate clip'}</span></button>
+                            <label><span>时长</span><input type="number" min="0.5" max="60" step="0.1" data-minimax-seg-number="duration" value="${escapeAttr(segDuration)}"><b>s</b></label>
+                            <label><span>分辨率像素</span><input type="number" min="0.1" max="2" step="0.1" data-minimax-seg-number="megapixels" value="${escapeAttr(megapixels)}"><b>MP</b></label>
+                            <label class="minimax-wide-setting"><span>画面比例</span><select data-minimax-select="aspectRatio">${['16:9 (Widescreen)','9:16 (Portrait)','1:1 (Square)','4:3 (Standard)','3:4 (Portrait)','21:9 (Ultrawide)'].map(value => `<option value="${escapeAttr(value)}" ${value === aspectRatio ? 'selected' : ''}>${escapeHtml(value.split(' ')[0])}</option>`).join('')}</select></label>
+                            <button class="minimax-run ${node.running ? 'is-stop' : ''}" type="button" data-minimax-run="${escapeAttr(node.id)}" ${node.running ? 'disabled' : ''} title="生成当前片段"><i data-lucide="${node.running ? 'loader-2' : 'sparkles'}"></i><span>${node.running ? '生成中' : '生成片段'}</span></button>
                         </div>
                     </div>
                 </div>
@@ -23175,7 +23175,7 @@ function syncSmartDragModeUi(){
         smartDragModeToggleBtn.title = isPan
             ? '当前：空白处拖动画布平移（按住 Ctrl/Cmd 或 R 框选），点击切回框选模式'
             : '当前：空白处拖动框选（按住空格/中键平移），点击切换为拖动画布';
-        smartDragModeToggleBtn.innerHTML = `<i data-lucide="${isPan ? 'hand' : 'mouse-pointer-2'}"></i>`;
+        smartDragModeToggleBtn.innerHTML = `<i data-lucide="${isPan ? 'hand' : 'mouse-pointer-2'}"></i><span class="smart-left-dock-label">${isPan ? '平移' : '框选'}</span>`;
         try { refreshIcons(); } catch {}
     }
 }

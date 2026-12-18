@@ -2016,7 +2016,7 @@
         orbWrap.className = 'sa-orb-wrap';
         orbWrap.innerHTML = `
             <div class="sa-orb-tip">创作 Agent</div>
-            <button type="button" class="sa-orb-btn" id="saOrbBtn" title="打开创作 Agent" aria-label="打开创作 Agent"></button>
+            <button type="button" class="sa-orb-btn" id="saOrbBtn" title="打开创作 Agent" aria-label="打开创作 Agent"><span class="sa-orb-label">创作助手</span></button>
         `;
 
         // 3. Magnetic Right-Edge Dock Snap Preview Overlay

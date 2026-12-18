@@ -628,10 +628,12 @@ function buildGridCard(c){
     const nodeNum = c.node_count != null ? c.node_count : 0;
     const pinIcon = c.pinned ? `<span class="ws-pin-dot" title="${L('已置顶', 'Pinned')}"><i data-lucide="pin" class="w-3 h-3"></i></span>` : '';
 
+    const pinBadge = c.pinned ? `<span class="ws-thumb-badge">${pinIcon}<span>${L('已置顶', 'Pinned')}</span></span>` : '';
+
     card.innerHTML = `
         <div class="ws-thumb">
             ${renderThumbInner(c, 480)}
-            <span class="ws-thumb-badge">${pinIcon}<span>${L('画布', 'Canvas')}</span></span>
+            ${pinBadge}
             <button class="ws-card-menu" type="button" title="${L('更多', 'More')}" aria-label="${L('更多', 'More')}"><i data-lucide="more-horizontal" class="w-4 h-4"></i></button>
         </div>
         <div class="ws-grid-body">
@@ -690,7 +692,6 @@ function buildListRow(c){
             <div class="ws-list-title-wrap">
                 ${pinBadge}
                 <span class="ws-card-title" title="${escapeAttr(titleText)}">${escapeHtml(titleText)}</span>
-                <span class="ws-list-tag">${L('画布', 'Canvas')}</span>
             </div>
         </div>
         <div class="ws-list-cell">${escapeHtml(projName)}</div>
@@ -754,10 +755,12 @@ function buildBoardCard(c){
     const dateStr = formatEditDate(c.updated_at || c.created_at);
     const nodeNum = c.node_count != null ? c.node_count : 0;
 
+    const pinBadge = c.pinned ? `<span class="ws-thumb-badge"><span class="ws-pin-dot" title="${L('已置顶', 'Pinned')}"><i data-lucide="pin" class="w-3 h-3"></i></span><span>${L('已置顶', 'Pinned')}</span></span>` : '';
+
     card.innerHTML = `
         <div class="ws-board-thumb">
             ${renderThumbInner(c, 360)}
-            <span class="ws-thumb-badge">${L('画布', 'Canvas')}</span>
+            ${pinBadge}
             <button class="ws-card-menu" type="button" title="${L('更多', 'More')}" aria-label="${L('更多', 'More')}"><i data-lucide="more-horizontal" class="w-4 h-4"></i></button>
         </div>
         <div class="ws-card-title" title="${escapeAttr(titleText)}">${escapeHtml(titleText)}</div>

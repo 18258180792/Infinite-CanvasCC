@@ -79,7 +79,7 @@ test('all 5 canvas optimizations are implemented across JS and CSS', () => {
     assert.ok(smartCanvasHtml.includes('id="promptCopyBtn"'));
     assert.ok(smartCanvasHtml.includes('/static/css/studio-unified.css'));
     assert.ok(indexHtml.includes('/static/css/studio-unified.css'));
-    assert.ok(unifiedCss.includes('--lib-bg-root: #0b0c0f'));
+    assert.ok(unifiedCss.includes('--lib-bg-root: var(--ds-bg, #0e0f12)'));
 });
 
 test('smartSemanticNodeTitle and buildGeneratedNodeComposerTokens produce expected semantic titles and inline tokens', () => {
@@ -273,7 +273,7 @@ test('GPT chat is renamed to Agent智能改图 and implements LibTV UI & popover
     assert.ok(commonJs.includes('"nav.gpt": { zh: "Agent智能改图", en: "Agent Image Edit" }'));
     assert.ok(studioJs.includes('"chat.title": { zh: "Agent智能改图", en: "Agent Image Edit" }'));
     assert.ok(indexHtml.includes('data-i18n="nav.gpt">Agent智能改图</span>'));
-    assert.ok(gptHtml.includes('<title>Agent智能改图</title>'));
+    assert.ok(gptHtml.includes('<title>Agent智能改图'));
 
     // Verify LibTV layout & upward floating popovers exist
     assert.ok(gptHtml.includes('id="titleHistoryBtn"'));

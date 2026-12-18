@@ -2,13 +2,7 @@
 body.studio-theme-dark, html.studio-theme-dark body, html.theme-dark body { --bg:#0e0f12; --panel:#16171c; --soft:#1e2026; --line:rgba(255,255,255,.08); --line-strong:rgba(255,255,255,.15); --text:#f3f4f6; --muted:#a1a1aa; --faint:#71717a; --accent:#f4f4f6; }
 * { box-sizing:border-box; }
 html { min-height:100%; overflow-y:auto; overscroll-behavior:auto; }
-body { margin:0; min-height:100vh; overflow-y:auto; background:var(--bg); color:var(--text); font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; -webkit-font-smoothing:antialiased; -webkit-overflow-scrolling:touch; overscroll-behavior:auto; }
-* { scrollbar-width:thin !important; scrollbar-color:rgba(148,163,184,.72) transparent !important; }
-*::-webkit-scrollbar { width:10px !important; height:10px !important; background:transparent !important; }
-*::-webkit-scrollbar-track { background:transparent !important; }
-*::-webkit-scrollbar-thumb { min-height:36px; background-color:rgba(148,163,184,.72) !important; border:3px solid transparent !important; border-right-width:3px !important; background-clip:padding-box !important; border-radius:999px !important; }
-*::-webkit-scrollbar-thumb:hover { background-color:rgba(100,116,139,.86) !important; }
-*::-webkit-scrollbar-corner { background:transparent !important; }
+body { margin:0; min-height:100vh; overflow-y:auto; background:var(--bg); color:var(--text); font-family:var(--ds-font-sans, Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif); -webkit-font-smoothing:antialiased; -webkit-overflow-scrolling:touch; overscroll-behavior:auto; }
 button { font-family:inherit; cursor:pointer; border:0; background:transparent; color:inherit; }
 .page { min-height:100vh; padding:40px 32px 80px; }
 .wrap { max-width:1100px; margin:0 auto; }
@@ -67,7 +61,7 @@ html.studio-theme-dark body .api-link-btn:hover { background:#ffffff; border-col
     border-radius:8px;
     background:var(--soft);
     color:var(--muted);
-    font-size:9.5px;
+    font-size:11px;
     line-height:1.45;
     font-weight:650;
 }

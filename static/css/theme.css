@@ -2,8 +2,8 @@ html.studio-theme-dark,
 html.studio-theme-dark body,
 body.studio-theme-dark {
     color-scheme: dark;
-    background: #0e0f12 !important;
-    color: #f3f4f6 !important;
+    background: var(--ds-bg, #0e0f12);
+    color: var(--ds-text, #f4f5f7);
 }
 
 html,
@@ -11,44 +11,22 @@ body {
     overscroll-behavior: auto;
 }
 
-* {
-    scrollbar-width: thin !important;
-    scrollbar-color: rgba(148, 163, 184, .72) transparent !important;
-}
-
-*::-webkit-scrollbar {
-    width: 10px !important;
-    height: 10px !important;
-    background: transparent !important;
-}
-
-*::-webkit-scrollbar-track {
-    background: transparent !important;
-}
-
-*::-webkit-scrollbar-thumb {
-    min-height: 36px;
-    background-color: rgba(148, 163, 184, .72) !important;
-    border: 3px solid transparent !important;
-    border-right-width: 3px !important;
-    background-clip: padding-box !important;
-    border-radius: 999px !important;
-}
-
-*::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(100, 116, 139, .86) !important;
-}
-
-*::-webkit-scrollbar-corner {
-    background: transparent !important;
+button.nav-item {
+    border: 0;
+    background: transparent;
+    text-align: left;
+    font: inherit;
+    padding-top: 0;
+    padding-bottom: 0;
+    padding-right: 0;
 }
 
 body.studio-theme-dark {
-    --accent: #f3f4f6;
-    --bg: #0e0f12;
-    --bg-base: #0e0f12;
-    --card: #16171c;
-    --text-main: #f3f4f6;
+    --accent: var(--ds-accent, #38bdf8);
+    --bg: var(--ds-bg, #0e0f12);
+    --bg-base: var(--ds-bg, #0e0f12);
+    --card: var(--ds-surface, #16181d);
+    --text-main: var(--ds-text, #f4f5f7);
 }
 
 html.studio-theme-dark body .app-shell,

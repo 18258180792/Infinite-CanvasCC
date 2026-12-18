@@ -7,71 +7,54 @@
    ========================================================================== */
 
 :root {
-    --lib-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Inter", "Microsoft YaHei", sans-serif;
-    --lib-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --lib-font-sans: var(--ds-font-sans, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    --lib-ease: var(--ds-ease, cubic-bezier(0.22, 1, 0.36, 1));
 
-    /* Daylight Studio Tokens */
-    --lib-bg-root: #f4f5f7;
-    --lib-bg-rail: #f8f9fb;
-    --lib-bg-panel: rgba(255, 255, 255, 0.94);
-    --lib-bg-card: #ffffff;
-    --lib-bg-soft: #f1f3f6;
-    --lib-bg-hover: rgba(15, 23, 42, 0.055);
-    --lib-border: rgba(15, 23, 42, 0.08);
-    --lib-border-strong: rgba(15, 23, 42, 0.16);
-    --lib-text: #141519;
-    --lib-text-sub: #52525b;
-    --lib-text-muted: #8e8e98;
-    --lib-cta-bg: #141519;
-    --lib-cta-fg: #ffffff;
-    --lib-accent: #0284c7;
-    --lib-grid-dot: rgba(15, 23, 42, 0.09);
+    /* Daylight Studio Tokens (bound to tokens.css) */
+    --lib-bg-root: var(--ds-bg, #f4f5f7);
+    --lib-bg-rail: var(--ds-bg-rail, #f8f9fb);
+    --lib-bg-panel: var(--ds-surface-panel, rgba(255, 255, 255, 0.94));
+    --lib-bg-card: var(--ds-surface, #ffffff);
+    --lib-bg-soft: var(--ds-surface-elevated, #f1f3f6);
+    --lib-bg-hover: var(--ds-surface-hover, rgba(15, 23, 42, 0.055));
+    --lib-border: var(--ds-border, rgba(15, 23, 42, 0.08));
+    --lib-border-strong: var(--ds-border-strong, rgba(15, 23, 42, 0.16));
+    --lib-text: var(--ds-text, #111827);
+    --lib-text-sub: var(--ds-text-sub, #52525b);
+    --lib-text-muted: var(--ds-text-muted, #6b7280);
+    --lib-cta-bg: var(--ds-cta-bg, #141519);
+    --lib-cta-fg: var(--ds-cta-fg, #ffffff);
+    --lib-accent: var(--ds-accent, #0284c7);
+    --lib-grid-dot: var(--ds-grid-dot, rgba(15, 23, 42, 0.09));
 }
 
 html.theme-dark,
 html.studio-theme-dark,
 body.theme-dark,
 body.studio-theme-dark {
-    /* LibTV Obsidian Studio Tokens */
-    --lib-bg-root: #0b0c0f;
-    --lib-bg-rail: #0a0b0d;
-    --lib-bg-panel: rgba(21, 22, 27, 0.94);
-    --lib-bg-card: #16171c;
-    --lib-bg-soft: #1e2026;
-    --lib-bg-hover: rgba(255, 255, 255, 0.065);
-    --lib-border: rgba(255, 255, 255, 0.07);
-    --lib-border-strong: rgba(255, 255, 255, 0.15);
-    --lib-text: #f3f4f6;
-    --lib-text-sub: #a1a1aa;
-    --lib-text-muted: #71717a;
-    --lib-cta-bg: #f4f4f6;
-    --lib-cta-fg: #0e0f12;
-    --lib-accent: #38bdf8;
-    --lib-grid-dot: rgba(255, 255, 255, 0.055);
+    /* Unified Obsidian Studio Tokens (bound to tokens.css) */
+    --lib-bg-root: var(--ds-bg, #0e0f12);
+    --lib-bg-rail: var(--ds-bg-rail, #0e0f12);
+    --lib-bg-panel: var(--ds-surface-panel, rgba(22, 24, 29, 0.94));
+    --lib-bg-card: var(--ds-surface, #16181d);
+    --lib-bg-soft: var(--ds-surface-elevated, #1e2128);
+    --lib-bg-hover: var(--ds-surface-hover, rgba(255, 255, 255, 0.065));
+    --lib-border: var(--ds-border, rgba(255, 255, 255, 0.10));
+    --lib-border-strong: var(--ds-border-strong, rgba(255, 255, 255, 0.18));
+    --lib-text: var(--ds-text, #f4f5f7);
+    --lib-text-sub: var(--ds-text-muted, #9aa0ae);
+    --lib-text-muted: var(--ds-text-faint, #717786);
+    --lib-cta-bg: var(--ds-cta-bg, #f4f5f7);
+    --lib-cta-fg: var(--ds-cta-fg, #0e0f12);
+    --lib-accent: var(--ds-accent, #38bdf8);
+    --lib-grid-dot: var(--ds-grid-dot, rgba(255, 255, 255, 0.065));
 }
 
-/* --- 1. Global Typography & Ultra-Slim Scrollbars --- */
+/* --- 1. Global Typography (Scrollbar centralized in tokens.css) --- */
 body {
-    font-family: var(--lib-font-sans) !important;
+    font-family: var(--lib-font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-}
-
-*::-webkit-scrollbar {
-    width: 6px !important;
-    height: 6px !important;
-}
-
-html.theme-dark *::-webkit-scrollbar-thumb,
-html.studio-theme-dark *::-webkit-scrollbar-thumb {
-    background-color: rgba(255, 255, 255, 0.16) !important;
-    border: 1px solid transparent !important;
-    border-radius: 999px !important;
-}
-
-html.theme-dark *::-webkit-scrollbar-thumb:hover,
-html.studio-theme-dark *::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(255, 255, 255, 0.28) !important;
 }
 
 /* --- 2. Outer Studio Shell (`index.html` — LibTV Slim Rail & Full-Bleed Stage) --- */
@@ -196,22 +179,22 @@ html.studio-theme-dark .app-shell > .sidebar .side-pill.active {
     box-shadow: none !important;
 }
 
-/* --- 3. Smart Infinite Canvas (`smart-canvas.html` — Atelier Neutral Graphite Header, Nodes & Composer) --- */
+/* --- 3. Smart Infinite Canvas (`smart-canvas.html` — Unified Obsidian Tokens, Nodes & Composer) --- */
 html.theme-dark .shell,
 html.studio-theme-dark .shell {
-    --page: #1e1f23 !important;
-    --grid: rgba(255, 255, 255, 0.075) !important;
-    --panel: rgba(26, 26, 29, 0.96) !important;
-    --card: #191a1d !important;
-    --text: #ececee !important;
-    --muted: #a1a1a8 !important;
-    --faint: #6e6e75 !important;
-    --line: rgba(255, 255, 255, 0.085) !important;
-    --soft: #222327 !important;
-    --shadow: rgba(0, 0, 0, 0.48) !important;
-    --strong: #f2f2f3 !important;
-    --strong-text: #111113 !important;
-    background-color: #1e1f23 !important;
+    --page: var(--ds-bg, #0e0f12);
+    --grid: var(--ds-grid-dot, rgba(255, 255, 255, 0.065));
+    --panel: var(--ds-surface-panel, rgba(22, 24, 29, 0.94));
+    --card: var(--ds-surface, #16181d);
+    --text: var(--ds-text, #f4f5f7);
+    --muted: var(--ds-text-muted, #9aa0ae);
+    --faint: var(--ds-text-faint, #717786);
+    --line: var(--ds-border, rgba(255, 255, 255, 0.10));
+    --soft: var(--ds-surface-elevated, #1e2128);
+    --shadow: var(--ds-shadow, rgba(0, 0, 0, 0.46));
+    --strong: var(--ds-cta-bg, #f4f5f7);
+    --strong-text: var(--ds-cta-fg, #0e0f12);
+    background-color: var(--ds-bg, #0e0f12);
 }
 
 html.theme-dark .shell::before,
@@ -767,19 +750,19 @@ html.studio-theme-dark .composer-card .input-thumb.input-self {
 }
 
 .composer-card .input-thumb-label {
-    left: 2px !important;
-    top: 2px !important;
-    transform: none !important;
-    height: 14px !important;
-    padding: 0 4px !important;
-    border-radius: 4px !important;
-    font-size: 8.5px !important;
-    font-weight: 700 !important;
-    background: rgba(12, 13, 17, 0.74) !important;
-    border: 1px solid rgba(255, 255, 255, 0.14) !important;
-    backdrop-filter: blur(6px) !important;
-    color: #f8fafc !important;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28) !important;
+    left: 2px;
+    top: 2px;
+    transform: none;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    background: rgba(12, 13, 17, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(6px);
+    color: #f8fafc;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 .composer-card .input-thumb-remove {
@@ -1100,75 +1083,80 @@ html.studio-theme-dark .composer-card .size-ratio-card.active {
 }
 
 .composer-card .run-btn:not(.cascade-run-btn) {
-    width: 32px !important;
-    min-width: 32px !important;
-    height: 32px !important;
-    padding: 0 !important;
-    border-radius: 50% !important;
-    gap: 0 !important;
+    width: auto;
+    min-width: 74px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--ds-radius-pill, 999px);
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 650;
 }
 
 .composer-card .run-btn:not(.cascade-run-btn) .run-btn-label {
-    display: none !important;
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+    white-space: nowrap;
 }
 
 .composer-card .run-btn:not(.cascade-run-btn) i,
 .composer-card .run-btn:not(.cascade-run-btn) svg {
-    width: 15px !important;
-    height: 15px !important;
-    stroke-width: 2.3 !important;
+    width: 14px;
+    height: 14px;
+    stroke-width: 2.3;
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .run-btn:not(.cascade-run-btn) {
-    background: #141519 !important;
-    color: #ffffff !important;
-    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18) !important;
+    background: #141519;
+    color: #ffffff;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18);
 }
 
 html:not(.theme-dark):not(.studio-theme-dark) .composer-card .run-btn:not(.cascade-run-btn):hover:not(:disabled) {
-    background: #09090b !important;
-    box-shadow: 0 6px 16px rgba(15, 23, 42, 0.24) !important;
+    background: #09090b;
+    box-shadow: 0 6px 16px rgba(15, 23, 42, 0.24);
 }
 
 html.theme-dark .composer-card .run-btn:not(.cascade-run-btn),
 html.studio-theme-dark .composer-card .run-btn:not(.cascade-run-btn) {
-    background: #ffffff !important;
-    color: #111113 !important;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34) !important;
+    background: #ffffff;
+    color: #111113;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34);
 }
 
 html.theme-dark .composer-card .run-btn:not(.cascade-run-btn):hover:not(:disabled),
 html.studio-theme-dark .composer-card .run-btn:not(.cascade-run-btn):hover:not(:disabled) {
-    background: #f4f4f5 !important;
-    box-shadow: 0 6px 18px rgba(255, 255, 255, 0.16) !important;
+    background: #f4f4f5;
+    box-shadow: 0 6px 18px rgba(255, 255, 255, 0.16);
 }
 
 .composer-card .run-btn:not(.cascade-run-btn):disabled {
-    opacity: 0.42 !important;
-    cursor: not-allowed !important;
+    opacity: 0.42;
+    cursor: not-allowed;
 }
 
 .composer-card .cascade-run-btn {
-    height: 32px !important;
-    min-width: 72px !important;
-    padding: 0 9px !important;
-    border-radius: 999px !important;
-    font-size: 11px !important;
-    font-weight: 550 !important;
+    height: 32px;
+    min-width: 72px;
+    padding: 0 9px;
+    border-radius: var(--ds-radius-pill, 999px);
+    font-size: 11px;
+    font-weight: 550;
 }
 
 html.theme-dark .composer-card .cascade-run-btn,
 html.studio-theme-dark .composer-card .cascade-run-btn {
-    background: rgba(255, 255, 255, 0.06) !important;
-    border: 1px solid rgba(255, 255, 255, 0.1) !important;
-    color: #e4e4e7 !important;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #e4e4e7;
 }
 
 html.theme-dark .composer-card .cascade-run-btn:hover:not(:disabled),
 html.studio-theme-dark .composer-card .cascade-run-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.11) !important;
-    border-color: rgba(255, 255, 255, 0.2) !important;
-    color: #ffffff !important;
+    background: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.2);
+    color: #ffffff;
 }
 
 .composer-icon-btn.is-copied {
@@ -1180,24 +1168,24 @@ html.studio-theme-dark .composer-card .cascade-run-btn:hover:not(:disabled) {
 /* --- 4. Project Workspace (`canvas-list.html` — Shell Alignment, Styling Owned by canvas-list.css) --- */
 html.theme-dark .workspace,
 html.studio-theme-dark .workspace {
-    background: #000000;
+    background: var(--ds-bg, #0e0f12);
 }
 
 html.theme-dark .ws-sidebar,
 html.studio-theme-dark .ws-sidebar {
-    background: #0e0f12;
-    border-right: 1px solid rgba(255, 255, 255, 0.07);
+    background: var(--ds-bg-rail, #0e0f12);
+    border-right: 1px solid var(--ds-border, rgba(255, 255, 255, 0.10));
 }
 
-/* --- 5. Studio Inner Pages Unified LibTV Polish (`gpt-chat`, `zimage`, `enhance`, `klein`, `angle`, `online`, `asset-manager`, `api-settings`, `comfyui-settings`) --- */
+/* --- 5. Studio Inner Pages Unified Polish (`gpt-chat`, `zimage`, `enhance`, `klein`, `angle`, `online`, `asset-manager`, `api-settings`, `comfyui-settings`) --- */
 html.theme-dark,
 html.studio-theme-dark,
 html.theme-dark body:not(.shell-body):not(.ws-body),
 html.studio-theme-dark body:not(.shell-body):not(.ws-body),
 body.theme-dark:not(.ws-body),
 body.studio-theme-dark:not(.ws-body) {
-    background-color: #0e0f12 !important;
-    color: #f3f4f6 !important;
+    background-color: var(--ds-bg, #0e0f12);
+    color: var(--ds-text, #f4f5f7);
 }
 
 /* Generator & Tool Cards */
@@ -1367,10 +1355,10 @@ html.studio-theme-dark .page .content-head,
 html.studio-theme-dark .page .graph-card,
 html.studio-theme-dark .page .editor-card,
 html.studio-theme-dark .page .section-card {
-    background: #16171c !important;
-    border-color: rgba(255, 255, 255, 0.08) !important;
-    border-radius: 16px !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 12px 32px rgba(0, 0, 0, 0.32) !important;
+    background: var(--ds-surface, #16181d);
+    border-color: var(--ds-border, rgba(255, 255, 255, 0.10));
+    border-radius: var(--ds-radius-lg, 14px);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 12px 32px rgba(0, 0, 0, 0.32);
 }
 
 /* Lightbox Overlay Across All Pages */
@@ -1378,10 +1366,10 @@ html.theme-dark #lightbox,
 html.studio-theme-dark #lightbox,
 html.theme-dark .gallery-lightbox,
 html.studio-theme-dark .gallery-lightbox {
-    background: rgba(10, 11, 14, 0.94) !important;
+    background: rgba(10, 11, 14, 0.94);
 }
 
-/* --- 6. API Settings Quick Connect Wizard & Enhanced Model Picker (LibTV Studio Style) --- */
+/* --- 6. API Settings Quick Connect Wizard & Enhanced Model Picker --- */
 .dx-os-banner {
     display: none !important;
 }
@@ -1399,9 +1387,9 @@ html.studio-theme-dark .gallery-lightbox {
 html.theme-dark .qc-card,
 html.studio-theme-dark .qc-card,
 body.studio-theme-dark .qc-card {
-    background: #16171c !important;
-    border-color: rgba(255, 255, 255, 0.085) !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 16px 38px rgba(0, 0, 0, 0.34) !important;
+    background: var(--ds-surface, #16181d);
+    border-color: var(--ds-border, rgba(255, 255, 255, 0.10));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 16px 38px rgba(0, 0, 0, 0.34);
 }
 
 .qc-head {
@@ -1461,8 +1449,8 @@ body.studio-theme-dark .qc-card {
 html.theme-dark .qc-tabs,
 html.studio-theme-dark .qc-tabs,
 body.studio-theme-dark .qc-tabs {
-    background: #121317 !important;
-    border-color: rgba(255, 255, 255, 0.075) !important;
+    background: #121317;
+    border-color: rgba(255, 255, 255, 0.08);
 }
 
 .qc-tab {
@@ -1489,9 +1477,9 @@ body.studio-theme-dark .qc-tabs {
 html.theme-dark .qc-tab.active,
 html.studio-theme-dark .qc-tab.active,
 body.studio-theme-dark .qc-tab.active {
-    background: #22232b !important;
-    color: #ffffff !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07) !important;
+    background: var(--ds-surface-elevated, #1e2128);
+    color: #ffffff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .qc-collapse-btn {
@@ -1783,9 +1771,9 @@ body.studio-theme-dark .qc-official-card.active {
 }
 
 .qc-official-badge {
-    font-size: 9.5px;
-    font-weight: 900;
-    letter-spacing: 0.06em;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
     padding: 2px 6px;
     border-radius: 5px;
     background: rgba(128, 128, 140, 0.14);
@@ -1793,7 +1781,7 @@ body.studio-theme-dark .qc-official-card.active {
 }
 
 .qc-official-configured {
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 800;
     padding: 2px 6px;
     border-radius: 999px;
@@ -1973,7 +1961,7 @@ body.studio-theme-dark .picker-row-cats {
     height: 22px;
     padding: 0 7px;
     border-radius: 5px;
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 800;
     color: var(--lib-text-muted);
     transition: all 0.12s ease;

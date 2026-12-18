@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="/static/images/logo.png" type="image/png">
-    <title>Flux Modern Gallery | Unified Console</title>
+    <title>Z-Image 生成 · 本地无限画布</title>
     <script>
         (function(){
             try {
@@ -25,50 +25,16 @@
     <script src="/static/js/history-bulk-manager.js?v=2026.12.18.1.1794902553"></script>
     <style>
         :root {
-            --bg-base: #f8f8f8;
-            --text-main: #1a1a1a;
+            --bg-base: var(--ds-bg, #f4f5f7);
+            --text-main: var(--ds-text, #1a1a1a);
             --max-w: 1280px;
             --easing: cubic-bezier(0.4, 0, 0.2, 1);
-            --accent: #000000;
-        }
-
-        /* --- 极简悬浮浅灰滚动条 (无底色/左移) --- */
-        *::-webkit-scrollbar {
-            width: 10px !important;
-            height: 10px !important;
-            background: transparent !important;
-        }
-
-        *::-webkit-scrollbar-track {
-            background: transparent !important;
-            border: none !important;
-        }
-
-        *::-webkit-scrollbar-thumb {
-            background-color: #d8d8d8 !important;
-            border: 3px solid transparent !important;
-            border-right-width: 5px !important;
-            /* 增加右侧间距，使滚动条向左位移 */
-            background-clip: padding-box !important;
-            border-radius: 10px !important;
-        }
-
-        *::-webkit-scrollbar-thumb:hover {
-            background-color: #c0c0c0 !important;
-        }
-
-        *::-webkit-scrollbar-corner {
-            background: transparent !important;
-        }
-
-        * {
-            scrollbar-width: thin !important;
-            scrollbar-color: #d8d8d8 transparent !important;
+            --accent: var(--ds-accent, #0284c7);
         }
 
         body {
             background-color: var(--bg-base);
-            font-family: "Inter", -apple-system, "PingFang SC", sans-serif;
+            font-family: var(--ds-font-sans, "Inter", -apple-system, "PingFang SC", sans-serif);
             color: var(--text-main);
             -webkit-font-smoothing: antialiased;
         }
@@ -175,8 +141,9 @@
             display: none;
         }
     </style>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.18.1.1795232862">
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.18.1.1797329550">
+    <link rel="stylesheet" href="/static/css/tokens.css?v=2026.12.18.1.1797599865">
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.18.1.1797599912">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.18.1.1797599955">
 </head>
 
 <body class="antialiased">

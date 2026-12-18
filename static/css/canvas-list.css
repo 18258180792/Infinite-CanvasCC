@@ -42,27 +42,27 @@
 
 .theme-dark,
 html.studio-theme-dark {
-    --page: #000000;
-    --sidebar: #0e0f12;
-    --grid: rgba(255, 255, 255, .055);
-    --panel: rgba(14, 15, 18, .92);
-    --panel-solid: #0e0f12;
-    --card: #121316;
-    --card-solid: #121316;
-    --card-hover: #181a1f;
+    --page: var(--ds-bg, #0e0f12);
+    --sidebar: var(--ds-bg-rail, #0e0f12);
+    --grid: var(--ds-grid-dot, rgba(255, 255, 255, .055));
+    --panel: var(--ds-surface-panel, rgba(22, 24, 29, .92));
+    --panel-solid: var(--ds-surface, #16181d);
+    --card: var(--ds-surface, #16181d);
+    --card-solid: var(--ds-surface, #16181d);
+    --card-hover: var(--ds-surface-elevated, #1e2128);
     --soft: #17191e;
     --soft-2: #1f2229;
     --line: rgba(255, 255, 255, .07);
     --line-2: rgba(255, 255, 255, .15);
-    --text: #f4f5f7;
-    --muted: #989ea9;
-    --faint: #6b7280;
+    --text: var(--ds-text, #f4f5f7);
+    --muted: var(--ds-text-muted, #9aa0ae);
+    --faint: var(--ds-text-faint, #717786);
     --shadow: rgba(0, 0, 0, .42);
     --shadow-strong: rgba(0, 0, 0, .64);
     --strong: #f4f5f7;
-    --strong-text: #0b0c0e;
-    --accent: #38bdf8;
-    --accent-soft: rgba(56, 189, 248, .12);
+    --strong-text: #0e0f12;
+    --accent: var(--ds-accent, #38bdf8);
+    --accent-soft: var(--ds-accent-soft, rgba(56, 189, 248, .14));
     --accent-line: rgba(56, 189, 248, .28);
     --danger-soft: rgba(220, 38, 38, .16);
     --pill-bg: #111216;
@@ -94,8 +94,8 @@ html.theme-dark,
 html.studio-theme-dark,
 html.theme-dark body.ws-body,
 html.studio-theme-dark body.ws-body {
-    background: #000000 !important;
-    color: #f4f5f7 !important;
+    background: var(--ds-bg, #0e0f12);
+    color: var(--ds-text, #f4f5f7);
 }
 
 /* ===== Workspace shell (two pane) ===== */
@@ -110,7 +110,7 @@ html.studio-theme-dark body.ws-body {
 
 html.theme-dark .workspace,
 html.studio-theme-dark .workspace {
-    background: #000000 !important;
+    background: var(--ds-bg, #0e0f12);
 }
 
 html[data-studio-scale="off"].studio-scale-managed .workspace {
@@ -648,7 +648,7 @@ body.ws-body .ws-project-name-input {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px 24px 8px;
+    padding: 12px 24px 4px;
     z-index: 6;
 }
 
@@ -1162,9 +1162,12 @@ body.ws-body .ws-search-input {
     line-height: 1.35;
     font-weight: 700;
     color: var(--text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    word-break: break-word;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
 }
 
 .ws-grid-meta {
@@ -1298,11 +1301,15 @@ body.ws-body .ws-card-title-input {
 
 .ws-list-row .ws-card-title {
     font-size: 13.5px;
+    line-height: 1.35;
     font-weight: 650;
     color: var(--text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    word-break: break-word;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
 }
 
 .ws-list-tag {
@@ -1537,9 +1544,12 @@ html.studio-theme-dark .ws-board {
     line-height: 1.35;
     font-weight: 700;
     color: var(--text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    word-break: break-word;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     padding: 0 2px;
 }
 
@@ -1935,3 +1945,16 @@ html[data-studio-scale="off"].studio-scale-managed .ws-sidebar {
     width: 248px;
     max-height: none;
 }
+
+/* Local icon & utility classes replacing Tailwind CDN on canvas-list */
+.hidden { display: none !important; }
+.w-3 { width: 0.75rem; }
+.h-3 { height: 0.75rem; }
+.w-3\.5 { width: 0.875rem; }
+.h-3\.5 { height: 0.875rem; }
+.w-4 { width: 1rem; }
+.h-4 { height: 1rem; }
+.w-6 { width: 1.5rem; }
+.h-6 { height: 1.5rem; }
+.w-7 { width: 1.75rem; }
+.h-7 { height: 1.75rem; }
