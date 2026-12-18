@@ -98,11 +98,48 @@ class QuietAccessLogFilter(logging.Filter):
 
 logging.getLogger("uvicorn.access").addFilter(QuietAccessLogFilter())
 
+LOCAL_CORS_ORIGIN_REGEX = (
+    r"^https?://(localhost|127\.0\.0\.1|\[::1\]|"
+    r"10(?:\.\d{1,3}){3}|"
+    r"192\.168(?:\.\d{1,3}){2}|"
+    r"172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|"
+    r"[a-zA-Z0-9-]+\.local):3000$"
+)
+
+def _build_local_cors_origins(port: int = 3000) -> List[str]:
+    hosts = ["127.0.0.1", "localhost", "[::1]"]
+    try:
+        hostname = socket.gethostname()
+        if hostname:
+            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+                addr = info[4][0]
+                if addr and not addr.startswith("127.") and addr not in hosts:
+                    hosts.append(addr)
+    except OSError:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("10.255.255.255", 1))
+            addr = probe.getsockname()[0]
+            if addr and not addr.startswith("127.") and addr not in hosts:
+                hosts.append(addr)
+        finally:
+            probe.close()
+    except OSError:
+        pass
+    origins: List[str] = []
+    for host in hosts:
+        origins.append(f"http://{host}:{port}")
+        origins.append(f"https://{host}:{port}")
+    return origins
+
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_build_local_cors_origins(3000),
+    allow_origin_regex=LOCAL_CORS_ORIGIN_REGEX,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -9962,10 +9999,88 @@ def ensure_same_origin_request(request: Request):
     if expected and actual != expected:
         raise HTTPException(status_code=403, detail="只允许从当前页面导入本地图片")
 
+def _local_import_excluded_dirs() -> List[str]:
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(BASE_DIR, "API"),
+        os.path.join(BASE_DIR, ".git"),
+        DATA_DIR,
+        os.path.join(home, ".ssh"),
+        os.path.join(home, ".gnupg"),
+        os.path.join(home, ".aws"),
+    ]
+    roots: List[str] = []
+    for item in candidates:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        real = os.path.realpath(os.path.abspath(text))
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+def allowed_local_import_dirs() -> List[str]:
+    home = os.path.expanduser("~")
+    candidates = [
+        ASSETS_DIR,
+        OUTPUT_DIR,
+        OUTPUT_INPUT_DIR,
+        OUTPUT_OUTPUT_DIR,
+        LOCAL_UPLOAD_DIR,
+        ASSET_LIBRARY_DIR,
+        os.path.join(home, "Downloads"),
+        os.path.join(home, "Desktop"),
+        os.path.join(home, "Documents"),
+        os.path.join(home, "Pictures"),
+        os.path.join(home, "Movies"),
+    ]
+    extra = str(os.getenv("LOCAL_IMAGE_IMPORT_ALLOWED_DIRS") or "").strip()
+    if extra:
+        for part in extra.split(os.pathsep):
+            cleaned = str(part or "").strip()
+            if cleaned:
+                candidates.append(cleaned)
+    roots: List[str] = []
+    for item in candidates:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        real = os.path.realpath(os.path.abspath(os.path.expanduser(text)))
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+def _path_is_within_dir(target_real: str, root_real: str) -> bool:
+    try:
+        return os.path.commonpath([root_real, target_real]) == root_real
+    except ValueError:
+        return False
+
+def _assert_local_import_path_allowed(path: str) -> str:
+    text = str(path or "").strip()
+    if not text or "\x00" in text:
+        raise HTTPException(status_code=403, detail="本地图片路径不合法")
+    parts = [seg for seg in re.split(r"[\\/]+", text) if seg]
+    if ".." in parts:
+        raise HTTPException(status_code=403, detail="禁止包含上级目录跳转（..）的路径")
+    real_path = os.path.realpath(os.path.abspath(text))
+    for blocked in _local_import_excluded_dirs():
+        if _path_is_within_dir(real_path, blocked):
+            raise HTTPException(status_code=403, detail="本地图片路径位于受保护目录内，禁止导入")
+    allowed = allowed_local_import_dirs()
+    if not any(_path_is_within_dir(real_path, root) for root in allowed):
+        raise HTTPException(status_code=403, detail="本地图片路径不在允许的导入目录内")
+    return real_path
+
 def normalize_local_image_path(value):
     text = str(value or "").strip().strip('"').strip("'")
     if not text:
         raise HTTPException(status_code=400, detail="本地图片路径为空")
+    if "\x00" in text:
+        raise HTTPException(status_code=403, detail="本地图片路径不合法")
+    raw_parts = [seg for seg in re.split(r"[\\/]+", text) if seg]
+    if ".." in raw_parts:
+        raise HTTPException(status_code=403, detail="禁止包含上级目录跳转（..）的路径")
     if text.lower().startswith("file:"):
         parsed = urllib.parse.urlparse(text)
         if parsed.scheme.lower() != "file":
@@ -9982,12 +10097,13 @@ def normalize_local_image_path(value):
     if re.match(r"^/[a-zA-Z]:[\\/]", path):
         path = path[1:]
     if re.match(r"^[a-zA-Z]:[\\/]", path):
-        return os.path.abspath(path)
+        return _assert_local_import_path_allowed(path)
     if path.startswith("/") and os.name != "nt":
-        return os.path.abspath(path)
+        return _assert_local_import_path_allowed(path)
     raise HTTPException(status_code=400, detail="只支持本机绝对图片路径")
 
 def import_local_image_file(path):
+    path = _assert_local_import_path_allowed(path)
     ext = os.path.splitext(path)[1].lower()
     if ext not in LOCAL_IMAGE_IMPORT_EXTS:
         raise HTTPException(status_code=400, detail="仅支持 PNG、JPG、JPEG、WEBP、GIF 图片")
