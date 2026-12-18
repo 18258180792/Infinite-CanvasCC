@@ -219,12 +219,12 @@ class AuditFixes20261218Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.isfile(only_hist_png))
 
     # 5. /api/generate workflow path traversal rejected
-    def test_generate_rejects_workflow_path_traversal(self):
+    async def test_generate_rejects_workflow_path_traversal(self):
         with patch.object(main, "collect_required_comfy_media", return_value=[]), \
              patch.object(main, "reserve_best_backend", return_value="127.0.0.1:8188"):
             for bad in ("../etc/passwd", "/tmp/evil.json", "not_json.txt", ""):
                 req = main.GenerateRequest(workflow_json=bad, params={}, client_id="c1")
-                res = main.generate(req)
+                res = await main.generate(req)
                 self.assertEqual(res.get("images"), [], f"expected empty images for {bad}")
                 self.assertIn("非法工作流路径", res.get("error", ""), f"failed for {bad}")
 

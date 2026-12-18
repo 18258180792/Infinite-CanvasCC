@@ -41,13 +41,17 @@ class GrsaiAndSoonStudioVideoTests(unittest.IsolatedAsyncioTestCase):
         self.output = self.assets / "output"
         self.preview = self.root / "previews"
         self.canvases = self.root / "canvases"
+        self.history_file = self.root / "history.json"
         self.output.mkdir(parents=True)
         self.canvases.mkdir()
+        self.history_file.write_text("[]", encoding="utf-8")
         self.patches = [
             patch.object(main, "ASSETS_DIR", str(self.assets)),
             patch.object(main, "OUTPUT_OUTPUT_DIR", str(self.output)),
             patch.object(main, "MEDIA_PREVIEW_DIR", str(self.preview)),
             patch.object(main, "CANVAS_DIR", str(self.canvases)),
+            patch.object(main, "HISTORY_FILE", str(self.history_file)),
+            patch.object(main, "_HISTORY_MEM_CACHE", {"path": "", "mtime_ns": None, "size": None, "items": None}),
             patch.object(main.asyncio, "sleep", side_effect=fast_sleep),
         ]
         for p in self.patches:

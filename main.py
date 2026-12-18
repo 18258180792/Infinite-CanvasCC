@@ -30,6 +30,7 @@ import requests
 import zipfile
 import mimetypes
 import tempfile
+import weakref
 import math
 import shlex
 import functools
@@ -275,6 +276,7 @@ GITHUB_UPDATE_NOTES_URL = GITHUB_RAW_ROOT + "/static/update-notes.json"
 async def startup_event():
     global GLOBAL_LOOP
     GLOBAL_LOOP = asyncio.get_running_loop()
+    configure_file_logging()
     sync_static_html_versions()
     # 启动时整理资产库：给所有图片分组（含默认角色/场景）建好文件夹，并把根目录里的旧素材归整进去。
     try:
@@ -296,6 +298,11 @@ async def startup_event():
         await asyncio.to_thread(slim_existing_history_file)
     except Exception as exc:
         print(f"历史记录瘦身整理失败: {exc}")
+    # 启动时清理历史记录中已不存在的本地文件引用，避免前端反复 404
+    try:
+        await asyncio.to_thread(prune_missing_history_references)
+    except Exception as exc:
+        print(f"历史记录无效文件引用清理失败: {exc}")
     # 把画布中已下载到本地缓存的临时远程图片链接落盘为永久本地资源，防止过期失效或拖慢对话中转
     try:
         await asyncio.to_thread(migrate_cached_remote_canvas_urls)
@@ -377,8 +384,7 @@ RUNNINGHUB_THUMBNAIL_EXTS = (".jpg",)
 STORAGE_SETTINGS_FILE = os.path.join(DATA_DIR, "storage_settings.json")
 NODE_CLIPBOARD_PATH = os.path.join(DATA_DIR, "node_clipboard.json")
 
-# 持久化应用日志：控制台适合实时看，文件日志用于重启后追查具体请求和上游错误。
-os.makedirs(LOG_DIR, exist_ok=True)
+# 持久化应用日志：仅在服务运行时挂载文件日志，避免 import/测试污染生产日志。
 _request_id = contextvars.ContextVar("request_id", default="-")
 
 class _RequestIdLogFilter(logging.Filter):
@@ -392,13 +398,47 @@ APP_LOGGER.setLevel(logging.INFO)
 APP_LOGGER.propagate = True
 _root_logger = logging.getLogger()
 _root_logger.setLevel(logging.INFO)
-if not any(isinstance(handler, logging.handlers.RotatingFileHandler) for handler in _root_logger.handlers):
-    _root_file_handler = logging.handlers.RotatingFileHandler(
-        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
-    )
-    _root_file_handler.addFilter(_RequestIdLogFilter())
-    _root_file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s [%(request_id)s] %(message)s"))
-    _root_logger.addHandler(_root_file_handler)
+_FILE_LOG_LOCK = Lock()
+
+def _is_running_under_tests() -> bool:
+    if os.getenv("INFINITE_CANVAS_TEST_MODE") == "1":
+        return True
+    if "unittest" in sys.modules or "pytest" in sys.modules:
+        return True
+    return any("unittest" in str(arg) or "pytest" in str(arg) for arg in sys.argv[:2])
+
+def configure_file_logging(log_file: Optional[str] = None) -> str:
+    if log_file:
+        target = os.path.abspath(log_file)
+    elif _is_running_under_tests():
+        target = os.path.abspath(os.path.join(tempfile.gettempdir(), "infinite-canvas-test-logs", "infinite-canvas.log"))
+    else:
+        target = os.path.abspath(LOG_FILE)
+
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with _FILE_LOG_LOCK:
+        for existing in list(_root_logger.handlers):
+            if isinstance(existing, logging.handlers.RotatingFileHandler):
+                existing_target = os.path.abspath(getattr(existing, "baseFilename", "") or "")
+                if existing_target == target:
+                    return target
+                if getattr(existing, "_ic_managed_log_handler", False):
+                    _root_logger.removeHandler(existing)
+                    try:
+                        existing.close()
+                    except Exception:
+                        pass
+        handler = logging.handlers.RotatingFileHandler(
+            target, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+        handler._ic_managed_log_handler = True
+        handler.addFilter(_RequestIdLogFilter())
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s [%(request_id)s] %(message)s"))
+        _root_logger.addHandler(handler)
+    return target
 
 class _RequestLogAdapter(logging.LoggerAdapter):
     def process(self, msg, kwargs):
@@ -457,6 +497,7 @@ class _TeeStream:
         return getattr(self._stream, name)
 
 def install_console_log_capture():
+    os.makedirs(LOG_DIR, exist_ok=True)
     console_log = os.path.join(LOG_DIR, "console.log")
     if not isinstance(sys.stdout, _TeeStream):
         sys.stdout = _TeeStream(sys.stdout, console_log)
@@ -498,8 +539,7 @@ def save_storage_settings(payload):
     for path in dirs.values():
         os.makedirs(path, exist_ok=True)
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(STORAGE_SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(dirs, f, ensure_ascii=False, indent=2)
+    _atomic_write_json(STORAGE_SETTINGS_FILE, dirs, indent=2)
     apply_storage_settings(dirs)
     return {"dirs": dirs}
 
@@ -517,8 +557,30 @@ QUEUE_LOCK = Lock()
 HISTORY_LOCK = Lock()
 GLOBAL_CONFIG_LOCK = Lock()
 CONVERSATION_LOCK = Lock()
+class _WeakCanvasLock:
+    """支持 WeakValueDictionary 自动回收且持有期间不会被淘汰的画布锁包装器。"""
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self):
+        self._lock = Lock()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._lock.__exit__(exc_type, exc_val, exc_tb)
+
+    def acquire(self, *args, **kwargs):
+        return self._lock.acquire(*args, **kwargs)
+
+    def release(self):
+        return self._lock.release()
+
+    def locked(self):
+        return self._lock.locked()
+
 CANVAS_LOCK = Lock()
-_CANVAS_MUTATE_LOCKS: Dict[str, Lock] = {}
+_CANVAS_MUTATE_LOCKS: "weakref.WeakValueDictionary[str, _WeakCanvasLock]" = weakref.WeakValueDictionary()
 _CANVAS_MUTATE_LOCKS_GUARD = Lock()
 ASSET_LIBRARY_LOCK = Lock()
 PROMPT_LIBRARY_LOCK = Lock()
@@ -529,14 +591,12 @@ RUNNINGHUB_WORKFLOW_LOCK = Lock()
 NEXT_TASK_ID = 1
 UPDATE_LOCK = Lock()
 
-def _get_canvas_lock(canvas_id: str) -> Lock:
+def _get_canvas_lock(canvas_id: str) -> _WeakCanvasLock:
     cid = str(canvas_id or "").strip() or "_default"
     with _CANVAS_MUTATE_LOCKS_GUARD:
         lock = _CANVAS_MUTATE_LOCKS.get(cid)
         if lock is None:
-            if len(_CANVAS_MUTATE_LOCKS) > 512:
-                _CANVAS_MUTATE_LOCKS.clear()
-            lock = Lock()
+            lock = _WeakCanvasLock()
             _CANVAS_MUTATE_LOCKS[cid] = lock
         return lock
 
@@ -2040,9 +2100,7 @@ def mutate_static_runninghub_provider(mutator):
     changed = mutator(provider)
     if changed is False:
         return False
-    with open(STATIC_RUNNINGHUB_API_PROVIDERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(raw, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    _atomic_write_json(STATIC_RUNNINGHUB_API_PROVIDERS_FILE, raw, indent=2)
     return True
 
 def sync_runninghub_provider_workflows_to_static_template(provider):
@@ -4614,6 +4672,106 @@ def slim_existing_history_file():
             LOG.info("history_file_slimmed entries=%d before_bytes=%d after_bytes=%d", len(slimmed), before_bytes, after_bytes)
             return before_bytes, after_bytes
         return before_bytes, before_bytes
+
+
+def _is_local_history_media_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    clean = value.strip().split("?", 1)[0].split("#", 1)[0]
+    return clean.startswith(("/assets/", "/output/", "/api/storage-files/"))
+
+
+def _is_missing_local_media_ref(value: Any) -> bool:
+    if not _is_local_history_media_url(value):
+        return False
+    try:
+        resolved = output_file_from_url(value)
+    except HTTPException:
+        return True
+    except Exception:
+        return False
+    return not (resolved and os.path.exists(resolved))
+
+
+def prune_missing_history_references() -> Dict[str, int]:
+    """清理 history.json 中指向已删除/不存在本地文件的死链引用。"""
+    list_keys = ("images", "videos", "audios", "texts", "files", "outputs")
+    scalar_keys = ("image_url", "thumbnail")
+    with HISTORY_LOCK:
+        if not os.path.exists(HISTORY_FILE):
+            return {"removed_refs": 0, "removed_entries": 0}
+        items = _read_history_unlocked(HISTORY_FILE)
+        pruned: List[dict] = []
+        removed_refs = 0
+        removed_entries = 0
+        for raw_entry in items:
+            if not isinstance(raw_entry, dict):
+                continue
+            entry = dict(raw_entry)
+            had_local_ref = False
+            kept_any_media = False
+
+            for key in list_keys:
+                vals = entry.get(key)
+                if not isinstance(vals, list):
+                    continue
+                new_vals = []
+                for val in vals:
+                    is_local = _is_local_history_media_url(val)
+                    if is_local:
+                        had_local_ref = True
+                    if is_local and _is_missing_local_media_ref(val):
+                        removed_refs += 1
+                        continue
+                    new_vals.append(val)
+                    if isinstance(val, str) and val.strip():
+                        kept_any_media = True
+                entry[key] = new_vals
+
+            sub_items = entry.get("items")
+            if isinstance(sub_items, list):
+                new_sub = []
+                for sub in sub_items:
+                    if isinstance(sub, dict):
+                        url = sub.get("url")
+                        is_local = _is_local_history_media_url(url)
+                        if is_local:
+                            had_local_ref = True
+                        if is_local and _is_missing_local_media_ref(url):
+                            removed_refs += 1
+                            continue
+                        if isinstance(url, str) and url.strip():
+                            kept_any_media = True
+                    new_sub.append(sub)
+                entry["items"] = new_sub
+
+            for skey in scalar_keys:
+                sval = entry.get(skey)
+                if _is_local_history_media_url(sval):
+                    had_local_ref = True
+                    if _is_missing_local_media_ref(sval):
+                        removed_refs += 1
+                        entry[skey] = ""
+                        continue
+                if isinstance(sval, str) and sval.strip():
+                    kept_any_media = True
+
+            if had_local_ref and not kept_any_media:
+                removed_entries += 1
+                continue
+            pruned.append(entry)
+
+        if removed_refs > 0 or removed_entries > 0:
+            _HISTORY_MEM_CACHE["path"] = HISTORY_FILE
+            _HISTORY_MEM_CACHE["items"] = pruned
+            _write_history_file_atomic(HISTORY_FILE, pruned)
+            LOG.info(
+                "history_missing_refs_pruned removed_refs=%d removed_entries=%d remaining=%d",
+                removed_refs,
+                removed_entries,
+                len(pruned),
+            )
+        return {"removed_refs": removed_refs, "removed_entries": removed_entries}
 
 
 def save_to_history(record, sync_flush: bool = False):
@@ -10468,8 +10626,7 @@ def _read_local_upload_classification(filename):
 
 def _write_local_upload_classification(filename, classification):
     path = _local_upload_classification_path(filename)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(normalize_asset_classification(classification), f, ensure_ascii=False, indent=2)
+    _atomic_write_json(path, normalize_asset_classification(classification), indent=2)
 
 def asset_classification_prompt(extra_prompt=""):
     base = load_asset_classification_prompt()
@@ -31703,7 +31860,7 @@ async def ms_generate(req: MsGenerateRequest):
 # --- 本地 ComfyUI 生图 ---
 
 @app.post("/api/generate")
-def generate(req: GenerateRequest):
+async def generate(req: GenerateRequest):
     global NEXT_TASK_ID
     current_task = None
     target_backend = None
@@ -31717,109 +31874,110 @@ def generate(req: GenerateRequest):
     try:
         required_images = collect_required_comfy_media(req.params)
 
-        target_backend = reserve_best_backend(required_images)
+        target_backend = await asyncio.to_thread(reserve_best_backend, required_images)
 
-        for image_name in required_images:
-            need_sync = False
-            try:
-                check_url = f"http://{target_backend}/view?filename={urllib.parse.quote(image_name)}&type=input"
-                resp = requests.get(check_url, stream=True, timeout=0.5)
-                resp.close()
-                if resp.status_code != 200:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
+            for image_name in required_images:
+                need_sync = False
+                try:
+                    check_url = f"http://{target_backend}/view?filename={urllib.parse.quote(image_name)}&type=input"
+                    async with client.stream("GET", check_url, timeout=0.5) as resp:
+                        if resp.status_code != 200:
+                            need_sync = True
+                except Exception:
                     need_sync = True
-            except:
-                need_sync = True
 
-            if need_sync:
-                image_content = None
-                image_type = "image/png"
-                for addr in COMFYUI_INSTANCES:
-                    if addr == target_backend: continue
-                    try:
-                        src_url = f"http://{addr}/view?filename={urllib.parse.quote(image_name)}&type=input"
-                        r = requests.get(src_url, timeout=5)
-                        if r.status_code == 200:
-                            image_content = r.content
-                            image_type = r.headers.get("Content-Type", "image/png")
+                if need_sync:
+                    image_content = None
+                    image_type = "image/png"
+                    for addr in COMFYUI_INSTANCES:
+                        if addr == target_backend:
+                            continue
+                        try:
+                            src_url = f"http://{addr}/view?filename={urllib.parse.quote(image_name)}&type=input"
+                            r = await client.get(src_url, timeout=5.0)
+                            if r.status_code == 200:
+                                image_content = r.content
+                                image_type = r.headers.get("Content-Type", "image/png")
+                                break
+                        except Exception:
+                            continue
+
+                    if image_content:
+                        try:
+                            files = {'image': (image_name, image_content, image_type)}
+                            await client.post(f"http://{target_backend}/upload/image", files=files, timeout=10.0)
+                        except Exception as e:
+                            print(f"Sync upload failed: {e}")
+
+            wf_name = str(req.workflow_json or "").strip()
+            workflow_root = os.path.realpath(WORKFLOW_DIR)
+            workflow_path = os.path.realpath(os.path.join(workflow_root, wf_name))
+            if not wf_name or os.path.isabs(wf_name) or os.path.commonpath([workflow_root, workflow_path]) != workflow_root or not workflow_path.lower().endswith(".json"):
+                raise HTTPException(status_code=400, detail=f"非法工作流路径: {req.workflow_json}")
+            if not os.path.exists(workflow_path) and wf_name == "Z-Image.json":
+                workflow_path = WORKFLOW_PATH
+            if not os.path.exists(workflow_path):
+                raise Exception(f"Workflow file not found: {req.workflow_json}")
+
+            with open(workflow_path, 'r', encoding='utf-8') as f:
+                workflow = json.load(f)
+
+            seed = random.randint(1, 4294967295)
+
+            if "23" in workflow and req.prompt:
+                workflow["23"]["inputs"]["text"] = req.prompt
+            if "144" in workflow:
+                workflow["144"]["inputs"]["width"] = req.width
+                workflow["144"]["inputs"]["height"] = req.height
+            if "22" in workflow:
+                workflow["22"]["inputs"]["seed"] = seed
+            if "158" in workflow:
+                workflow["158"]["inputs"]["noise_seed"] = seed
+            for node_id in ["146", "181"]:
+                if node_id in workflow and "inputs" in workflow[node_id] and "seed" in workflow[node_id]["inputs"]:
+                    workflow[node_id]["inputs"]["seed"] = seed
+            if "184" in workflow and "inputs" in workflow["184"] and "seed" in workflow["184"]["inputs"]:
+                workflow["184"]["inputs"]["seed"] = seed
+            if "172" in workflow and "inputs" in workflow["172"] and "seed" in workflow["172"]["inputs"]:
+                workflow["172"]["inputs"]["seed"] = seed
+            if "14" in workflow and "inputs" in workflow["14"] and "seed" in workflow["14"]["inputs"]:
+                workflow["14"]["inputs"]["seed"] = seed
+
+            for node_id, node_inputs in req.params.items():
+                if node_id in workflow:
+                    if "inputs" not in workflow[node_id]:
+                        workflow[node_id]["inputs"] = {}
+                    for input_name, value in node_inputs.items():
+                        if value is None:
+                            workflow[node_id]["inputs"].pop(input_name, None)
+                            continue
+                        workflow[node_id]["inputs"][input_name] = value
+                elif isinstance(node_inputs, dict) and node_inputs.get("class_type") and isinstance(node_inputs.get("inputs"), dict):
+                    workflow[str(node_id)] = {
+                        "class_type": str(node_inputs.get("class_type")),
+                        "inputs": node_inputs.get("inputs") or {},
+                        "_meta": node_inputs.get("_meta") if isinstance(node_inputs.get("_meta"), dict) else {"title": str(node_inputs.get("class_type"))},
+                    }
+
+            p = {"prompt": workflow, "client_id": CLIENT_ID}
+            post_resp = await client.post(f"http://{target_backend}/prompt", json=p, timeout=10.0)
+            if post_resp.status_code >= 400:
+                raise Exception(comfy_prompt_error_message(post_resp.status_code, post_resp.text))
+            prompt_id = post_resp.json()['prompt_id']
+
+            history_data = None
+            for i in range(COMFYUI_HISTORY_TIMEOUT):
+                try:
+                    hist_resp = await client.get(f"http://{target_backend}/history/{prompt_id}", timeout=5.0)
+                    if hist_resp.status_code == 200:
+                        res = hist_resp.json()
+                        if isinstance(res, dict) and prompt_id in res:
+                            history_data = res[prompt_id]
                             break
-                    except: continue
-
-                if image_content:
-                    try:
-                        files = {'image': (image_name, image_content, image_type)}
-                        requests.post(f"http://{target_backend}/upload/image", files=files, timeout=10)
-                    except Exception as e:
-                        print(f"Sync upload failed: {e}")
-
-        wf_name = str(req.workflow_json or "").strip()
-        workflow_root = os.path.realpath(WORKFLOW_DIR)
-        workflow_path = os.path.realpath(os.path.join(workflow_root, wf_name))
-        if not wf_name or os.path.isabs(wf_name) or os.path.commonpath([workflow_root, workflow_path]) != workflow_root or not workflow_path.lower().endswith(".json"):
-            raise HTTPException(status_code=400, detail=f"非法工作流路径: {req.workflow_json}")
-        if not os.path.exists(workflow_path) and wf_name == "Z-Image.json":
-            workflow_path = WORKFLOW_PATH
-        if not os.path.exists(workflow_path):
-            raise Exception(f"Workflow file not found: {req.workflow_json}")
-
-        with open(workflow_path, 'r', encoding='utf-8') as f:
-            workflow = json.load(f)
-
-        seed = random.randint(1, 4294967295)
-
-        if "23" in workflow and req.prompt:
-            workflow["23"]["inputs"]["text"] = req.prompt
-        if "144" in workflow:
-            workflow["144"]["inputs"]["width"] = req.width
-            workflow["144"]["inputs"]["height"] = req.height
-        if "22" in workflow:
-            workflow["22"]["inputs"]["seed"] = seed
-        if "158" in workflow:
-            workflow["158"]["inputs"]["noise_seed"] = seed
-        for node_id in ["146", "181"]:
-            if node_id in workflow and "inputs" in workflow[node_id] and "seed" in workflow[node_id]["inputs"]:
-                workflow[node_id]["inputs"]["seed"] = seed
-        if "184" in workflow and "inputs" in workflow["184"] and "seed" in workflow["184"]["inputs"]:
-            workflow["184"]["inputs"]["seed"] = seed
-        if "172" in workflow and "inputs" in workflow["172"] and "seed" in workflow["172"]["inputs"]:
-            workflow["172"]["inputs"]["seed"] = seed
-        if "14" in workflow and "inputs" in workflow["14"] and "seed" in workflow["14"]["inputs"]:
-            workflow["14"]["inputs"]["seed"] = seed
-
-        for node_id, node_inputs in req.params.items():
-            if node_id in workflow:
-                if "inputs" not in workflow[node_id]:
-                    workflow[node_id]["inputs"] = {}
-                for input_name, value in node_inputs.items():
-                    if value is None:
-                        workflow[node_id]["inputs"].pop(input_name, None)
-                        continue
-                    workflow[node_id]["inputs"][input_name] = value
-            elif isinstance(node_inputs, dict) and node_inputs.get("class_type") and isinstance(node_inputs.get("inputs"), dict):
-                workflow[str(node_id)] = {
-                    "class_type": str(node_inputs.get("class_type")),
-                    "inputs": node_inputs.get("inputs") or {},
-                    "_meta": node_inputs.get("_meta") if isinstance(node_inputs.get("_meta"), dict) else {"title": str(node_inputs.get("class_type"))},
-                }
-
-        p = {"prompt": workflow, "client_id": CLIENT_ID}
-        data = json.dumps(p).encode('utf-8')
-        try:
-            post_req = urllib.request.Request(f"http://{target_backend}/prompt", data=data)
-            prompt_id = json.loads(urllib.request.urlopen(post_req, timeout=10).read())['prompt_id']
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode('utf-8')
-            raise Exception(comfy_prompt_error_message(e.code, error_body))
-
-        history_data = None
-        for i in range(COMFYUI_HISTORY_TIMEOUT):
-            try:
-                res = get_comfy_history(target_backend, prompt_id)
-                if prompt_id in res:
-                    history_data = res[prompt_id]
-                    break
-            except Exception:
-                pass
-            time.sleep(1)
+                except Exception:
+                    pass
+                await asyncio.sleep(1)
 
         if not history_data:
             raise Exception("ComfyUI 渲染超时")
@@ -31859,9 +32017,9 @@ def generate(req: GenerateRequest):
             for node_id, class_type, output_key, item, kind in file_candidates:
                 if kind == "image" and has_primary_image and comfy_class_is_preview(class_type):
                     continue  # 跳过冗余的预览/对比图
-                local_path = download_comfy_output(target_backend, item, prefix=prefix)
+                local_path = await asyncio.to_thread(download_comfy_output, target_backend, item, prefix=prefix)
                 if kind == "image" and req.convert_to_jpg:
-                    local_path = convert_output_to_jpg(local_path)
+                    local_path = await asyncio.to_thread(convert_output_to_jpg, local_path)
                 name = os.path.basename(str(item.get("filename") or "")) or os.path.basename(str(local_path).split("?", 1)[0])
                 entry = {
                     "url": local_path,
@@ -31888,7 +32046,7 @@ def generate(req: GenerateRequest):
             for node_id, class_type, text, name in text_candidates:
                 if comfy_class_is_debug_text(class_type):
                     continue
-                local_path = save_comfy_text_output(text, prefix=prefix, name=name)
+                local_path = await asyncio.to_thread(save_comfy_text_output, text, prefix=prefix, name=name)
                 entry = {
                     "url": local_path,
                     "kind": "text",
@@ -31919,9 +32077,8 @@ def generate(req: GenerateRequest):
             "backend": target_backend,
             "params": req.params
         }
-        save_to_history(result)
-        if GLOBAL_LOOP:
-            asyncio.run_coroutine_threadsafe(manager.broadcast_new_image(result), GLOBAL_LOOP)
+        await asyncio.to_thread(save_to_history, result)
+        await manager.broadcast_new_image(result)
         return result
 
     except Exception as e:
@@ -32518,8 +32675,7 @@ def upload_workflow(payload: WorkflowUploadRequest):
     os.makedirs(custom_dir, exist_ok=True)
     stored_name = f"{CUSTOM_WORKFLOW_FOLDER}/{name}"
     path = workflow_path_from_name(stored_name)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload.workflow, f, ensure_ascii=False, indent=2)
+    _atomic_write_json(path, payload.workflow, indent=2)
     return {"name": stored_name}
 
 @app.put("/api/workflows/{name:path}/config")
@@ -32530,8 +32686,7 @@ def save_workflow_config(name: str, payload: WorkflowConfig):
     if not os.path.exists(workflow_path):
         raise HTTPException(status_code=404, detail="Workflow not found")
     cfg_path = workflow_config_path(name)
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(payload.dict(), f, ensure_ascii=False, indent=2)
+    _atomic_write_json(cfg_path, payload.dict(), indent=2)
     return {"config": payload.dict()}
 
 @app.delete("/api/workflows/{name:path}")
@@ -32550,7 +32705,7 @@ def delete_workflow(name: str):
     return {"ok": True}
 
 @app.post("/api/workflows/{name:path}/run")
-def run_workflow(name: str, payload: WorkflowRunRequest):
+async def run_workflow(name: str, payload: WorkflowRunRequest):
     if not WORKFLOW_NAME_RE.match(name):
         raise HTTPException(status_code=400, detail="Invalid workflow name")
     if not os.path.exists(workflow_path_from_name(name)):
@@ -32589,10 +32744,11 @@ def run_workflow(name: str, payload: WorkflowRunRequest):
         type="workflow-test",
         client_id=payload.client_id or str(uuid.uuid4()),
     )
-    return generate(req)
+    return await generate(req)
 
 if __name__ == "__main__":
     import uvicorn
+    configure_file_logging()
     install_console_log_capture()
     # 关闭服务端协议级 WebSocket ping：部分客户端（如 PS UXP 面板）不会自动回 pong，
     # 默认 20s ping/20s 超时会把这些连接每隔一会儿就踢掉造成"频繁断连"。
