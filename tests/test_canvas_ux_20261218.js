@@ -106,23 +106,60 @@ test('composer sits under #shell outside #world, uses compact defaults, and scal
     const sUi80 = ctx.computeComposerVisualScale(440 * 0.95, { uiScale: 0.8 });
     assert.ok(sUi80 < s95, `uiScale 0.8 (${sUi80}) should be smaller than uiScale 1.0 (${s95})`);
 
-    // Left-dock safe inset, right-edge clamp, and bottom flip-to-top using visual rect
+    // Strict LibTV-style below-node anchoring: never clamp to viewport edges and never flip above node
     ctx.viewport = { x: 0, y: 0, scale: 0.45 };
     ctx.positionComposerForNode({ id: 'n-left', x: -100, y: 1400, w: 300, h: 200 });
     const sLeft = Number(composerEl.dataset.composerScale);
-    const visWLeft = 460 * sLeft;
+    const gapLeft = Math.round(Math.max(8, Math.min(14, 12 * sLeft)));
+    const anchorLeftX = (-100 + 300 / 2) * 0.45;
+    const anchorLeftBottom = (1400 + 200) * 0.45;
     const leftVal = parseInt(composerStyle.left, 10);
     const topVal = parseInt(composerStyle.top, 10);
-    const visualLeft = leftVal + 460 / 2 - visWLeft / 2;
-    assert.ok(visualLeft >= 83, `visualLeft (${visualLeft}) must clear left dock`);
-    assert.ok(topVal < 1400 * 0.45, `bottom overflow should flip above node, got top=${topVal}`);
+    assert.equal(leftVal, Math.round(anchorLeftX - 460 / 2), 'left-edge node composer must stay centered on node without dock clamping');
+    assert.ok(leftVal < 0, `expected negative left when node is near left edge, got ${leftVal}`);
+    assert.equal(topVal, Math.round(anchorLeftBottom + gapLeft), 'bottom-edge node composer must stay strictly below node without flipping');
+    assert.ok(topVal > anchorLeftBottom, `expected top (${topVal}) > node bottom (${anchorLeftBottom})`);
 
     ctx.positionComposerForNode({ id: 'n-right', x: 2900, y: 200, w: 300, h: 200 });
     const sRight = Number(composerEl.dataset.composerScale);
     const visWRight = 460 * sRight;
+    const anchorRightX = (2900 + 300 / 2) * 0.45;
     const rightVal = parseInt(composerStyle.left, 10);
     const visualRight = rightVal + 460 / 2 + visWRight / 2;
-    assert.ok(visualRight <= 1280 - 15, `visualRight (${visualRight}) must stay inside right viewport`);
+    assert.equal(rightVal, Math.round(anchorRightX - 460 / 2), 'right-edge node composer must not clamp to viewport right edge');
+    assert.ok(visualRight > 1280, `visualRight (${visualRight}) should extend off-screen with its node`);
+
+    // Panning far off-screen moves composer 1:1 with its node across image, video, empty, and group node sizes
+    const panNodes = [
+        { id: 'img-node', x: 320, y: 240, w: 440, h: 440 },
+        { id: 'video-node', x: 640, y: 180, w: 480, h: 270 },
+        { id: 'empty-node', x: 120, y: 420, w: 280, h: 200 },
+        { id: 'group-node', x: 960, y: 310, w: 720, h: 520 },
+    ];
+    for (const pNode of panNodes) {
+        ctx.viewport = { x: 120, y: 90, scale: 0.72 };
+        ctx.positionComposerForNode(pNode);
+        const beforeLeft = parseInt(composerStyle.left, 10);
+        const beforeTop = parseInt(composerStyle.top, 10);
+        const sPan = Number(composerEl.dataset.composerScale);
+        const gapPan = Math.round(Math.max(8, Math.min(14, 12 * sPan)));
+        const beforeAnchorX = ctx.viewport.x + (pNode.x + pNode.w / 2) * ctx.viewport.scale;
+        const beforeAnchorBottom = ctx.viewport.y + (pNode.y + pNode.h) * ctx.viewport.scale;
+        assert.ok(Math.abs((beforeLeft + 460 / 2) - beforeAnchorX) <= 1);
+        assert.equal(beforeTop - Math.round(beforeAnchorBottom), gapPan);
+
+        ctx.viewport = { x: 120 - 1600, y: 90 - 1200, scale: 0.72 };
+        ctx.positionComposerForNode(pNode);
+        const afterLeft = parseInt(composerStyle.left, 10);
+        const afterTop = parseInt(composerStyle.top, 10);
+        assert.ok(Math.abs((afterLeft - beforeLeft) - (-1600)) <= 1, `pan X delta mismatch for ${pNode.id}`);
+        assert.ok(Math.abs((afterTop - beforeTop) - (-1200)) <= 1, `pan Y delta mismatch for ${pNode.id}`);
+        assert.ok(afterLeft < -400 && afterTop < -400, `composer for ${pNode.id} must leave viewport when panned away`);
+    }
+
+    // CSS stacking order: .composer (z-index:7) sits above #smartTitle (z-index:6) and below HUD chrome (>=8)
+    assert.match(smartCanvasCss, /\.smart-title\s*\{[^}]*z-index:6\b/);
+    assert.match(smartCanvasCss, /\.composer\s*\{[^}]*z-index:7\b/);
 });
 
 test('classifyCanvasWheelEvent distinguishes trackpad pinch, two-finger pan, gesture latch, and mouse wheel', () => {

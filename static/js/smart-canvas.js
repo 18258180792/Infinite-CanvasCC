@@ -17649,10 +17649,20 @@ function setPromptExpanded(expanded){
     persistActiveSmartSettings();
     scheduleSave();
 }
-// 展开后若底部或位置超出视口，重新按屏幕坐标贴紧节点并钳制在可见区域内。
+// 仅在用户主动点击「展开文案」且展开后卡片底部超出视口时，将画布连同节点与卡片一起轻柔上移，
+// 始终保持卡片固定在节点正下方，不脱离节点做视口钳制。
 function keepComposerInView(){
-    const node = activeComposerNode();
-    if(node) positionComposerForNode(node);
+    if(!composer || !shell || typeof shell.getBoundingClientRect !== 'function' || typeof composer.getBoundingClientRect !== 'function') return;
+    const shellRect = shell.getBoundingClientRect();
+    const rect = composer.getBoundingClientRect();
+    const margin = 24;
+    const overflow = rect.bottom - (shellRect.bottom - margin);
+    if(overflow <= 0) return;
+    const room = Math.max(0, rect.top - (shellRect.top + 80));
+    const shift = Math.min(overflow, room);
+    if(shift <= 0) return;
+    viewport.y -= shift;
+    applyViewport();
 }
 function togglePromptExpanded(){
     setPromptExpanded(!settings?.promptExpanded);
@@ -17662,7 +17672,6 @@ function positionComposerForNode(node){
     const rect = nodeRect(node);
     const scale = safeScale(viewport?.scale || 1);
     const sw = shell?.clientWidth || window.innerWidth || 1280;
-    const sh = shell?.clientHeight || window.innerHeight || 800;
     const leftSafe = typeof smartLeftDockSafeLeftInset === 'function' ? smartLeftDockSafeLeftInset(shell?.getBoundingClientRect?.()) : 92;
     const availW = Math.max(260, sw - leftSafe - 16);
     const cardW = Math.min(composerCardWidth(), Math.max(COMPOSER_W_MIN, availW));
@@ -17681,22 +17690,13 @@ function positionComposerForNode(node){
     }
     if(composer.dataset) composer.dataset.composerScale = String(cScale);
     composer.classList?.toggle?.('composer-scaled', cScale < 0.995);
-    const visualW = cardW * cScale;
-    const rawH = Math.max(120, composer.offsetHeight || 192);
-    const visualH = Math.max(100, Math.min(sh - 84, rawH * cScale));
+    // 参照 LibTV 节点弹出卡片逻辑：严格固定在节点正下方（画布空间锚定），
+    // 不做视口边缘吸附/钳制，也不翻转到节点上方；移动画布到其他区域时卡片随节点留在原位、自然移出视口。
     const anchorScreenX = viewport.x + (rect.x + rect.width / 2) * scale;
-    const anchorScreenTop = viewport.y + rect.y * scale;
     const anchorScreenBottom = viewport.y + (rect.y + rect.height) * scale;
     const gap = Math.round(Math.max(8, Math.min(14, 12 * cScale)));
-    const minCenterX = leftSafe + visualW / 2;
-    const maxCenterX = Math.max(minCenterX, sw - 16 - visualW / 2);
-    const centerX = Math.max(minCenterX, Math.min(maxCenterX, anchorScreenX));
-    const left = centerX - cardW / 2;
-    let top = anchorScreenBottom + gap;
-    if(top + visualH > sh - 16 && anchorScreenTop - gap - visualH >= 68){
-        top = anchorScreenTop - gap - visualH;
-    }
-    top = Math.max(68, Math.min(sh - visualH - 16, top));
+    const left = anchorScreenX - cardW / 2;
+    const top = anchorScreenBottom + gap;
     composer.style.left = `${Math.round(left)}px`;
     composer.style.top = `${Math.round(top)}px`;
 }
