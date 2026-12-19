@@ -471,6 +471,44 @@ class CloudVideoUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_override_trust_env, [False, True])
         self.assertEqual(res_override["url"], "https://cdn.r2.example.dev/via_proxy_fallback.mp4")
 
+    def test_probe_local_video_dimensions_iso_bmff_normal_and_rotated(self):
+        import struct
+        import tempfile
+
+        def make_mp4(width: int, height: int, rotate_90: bool = False) -> bytes:
+            if rotate_90:
+                matrix = struct.pack(">9i", 0, 1 << 16, 0, -(1 << 16), 0, 0, 0, 0, 1 << 30)
+            else:
+                matrix = struct.pack(">9i", 1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30)
+            tkhd_body = (
+                b"\x00" + b"\x00\x00\x03"  # version 0 + flags
+                + b"\x00" * 36
+                + matrix
+                + struct.pack(">II", width << 16, height << 16)
+            )
+            tkhd = struct.pack(">I4s", 8 + len(tkhd_body), b"tkhd") + tkhd_body
+            trak = struct.pack(">I4s", 8 + len(tkhd), b"trak") + tkhd
+            moov = struct.pack(">I4s", 8 + len(trak), b"moov") + trak
+            ftyp = struct.pack(">I4s", 16, b"ftyp") + b"isom\x00\x00\x02\x00"
+            return ftyp + moov
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            normal_path = os.path.join(tmpdir, "normal.mp4")
+            rotated_path = os.path.join(tmpdir, "rotated.mp4")
+            with open(normal_path, "wb") as fp:
+                fp.write(make_mp4(1280, 720, rotate_90=False))
+            with open(rotated_path, "wb") as fp:
+                fp.write(make_mp4(1280, 720, rotate_90=True))
+
+            with patch("main.shutil.which", return_value=None):
+                self.assertEqual(main._probe_local_video_dimensions(normal_path), (1280, 720))
+                self.assertEqual(main._probe_local_video_dimensions(rotated_path), (720, 1280))
+
+        sample_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "input", "ai_ref_d76672db9bac.mp4")
+        if os.path.isfile(sample_path):
+            w, h = main._probe_local_video_dimensions(sample_path)
+            self.assertEqual((w, h), (720, 1280))
+
 
 if __name__ == "__main__":
     unittest.main()

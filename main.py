@@ -265,7 +265,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.19.1"
+APP_VERSION = "2026.12.19.2"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -17640,6 +17640,144 @@ async def upload_image(files: List[UploadFile] = File(...)):
 
     return {"files": uploaded_files}
 
+def _parse_iso_bmff_video_dimensions(path: str) -> Tuple[int, int]:
+    """Pure-Python ISO BMFF (MP4/MOV/M4V) tkhd parser with rotation swap."""
+    import struct
+
+    def _iter_boxes(fp, start: int, end: int):
+        pos = start
+        while pos + 8 <= end:
+            fp.seek(pos)
+            header = fp.read(8)
+            if len(header) < 8:
+                return
+            size, box_type = struct.unpack(">I4s", header)
+            header_size = 8
+            if size == 1:
+                if pos + 16 > end:
+                    return
+                ext = fp.read(8)
+                if len(ext) < 8:
+                    return
+                size = struct.unpack(">Q", ext)[0]
+                header_size = 16
+            elif size == 0:
+                size = end - pos
+            if size < header_size or pos + size > end:
+                return
+            yield box_type, pos + header_size, pos + size
+            pos += size
+
+    def _read_tkhd(fp, body_start: int, body_end: int) -> Tuple[int, int]:
+        body_len = body_end - body_start
+        if body_len < 84:
+            return 0, 0
+        fp.seek(body_start)
+        version = struct.unpack(">B", fp.read(1))[0]
+        if version == 0:
+            if body_len < 84:
+                return 0, 0
+            fp.seek(body_start + 40)
+            matrix_bytes = fp.read(36)
+            width_raw, height_raw = struct.unpack(">II", fp.read(8))
+        elif version == 1:
+            if body_len < 96:
+                return 0, 0
+            fp.seek(body_start + 52)
+            matrix_bytes = fp.read(36)
+            width_raw, height_raw = struct.unpack(">II", fp.read(8))
+        else:
+            return 0, 0
+        w = int(round(width_raw / 65536.0))
+        h = int(round(height_raw / 65536.0))
+        if w <= 0 or h <= 0 or len(matrix_bytes) < 36:
+            return 0, 0
+        a, b, _u, c, d = struct.unpack(">iiiii", matrix_bytes[:20])
+        if abs(a) == 0 and abs(d) == 0 and abs(b) > 0 and abs(c) > 0:
+            w, h = h, w
+        return w, h
+
+    def _walk(fp, start: int, end: int) -> Tuple[int, int]:
+        for box_type, body_start, body_end in _iter_boxes(fp, start, end):
+            if box_type in (b"moov", b"trak"):
+                w, h = _walk(fp, body_start, body_end)
+                if w > 0 and h > 0:
+                    return w, h
+            elif box_type == b"tkhd":
+                w, h = _read_tkhd(fp, body_start, body_end)
+                if w > 0 and h > 0:
+                    return w, h
+        return 0, 0
+
+    try:
+        file_size = os.path.getsize(path)
+        if file_size < 16:
+            return 0, 0
+        with open(path, "rb") as fp:
+            return _walk(fp, 0, file_size)
+    except Exception:
+        return 0, 0
+
+
+def _probe_local_video_dimensions(path: str) -> Tuple[int, int]:
+    """Probe display pixel (width, height) for a local video file."""
+    if not path or not os.path.isfile(path):
+        return 0, 0
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+                    "-of", "json", path,
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout)
+                streams = data.get("streams") or []
+                if streams:
+                    st = streams[0] or {}
+                    w = int(st.get("width") or 0)
+                    h = int(st.get("height") or 0)
+                    rot = 0
+                    try:
+                        rot = int(round(float((st.get("tags") or {}).get("rotate") or 0)))
+                    except (TypeError, ValueError):
+                        rot = 0
+                    for sd in st.get("side_data_list") or []:
+                        if isinstance(sd, dict) and sd.get("rotation") is not None:
+                            try:
+                                rot = int(round(float(sd["rotation"])))
+                            except (TypeError, ValueError):
+                                pass
+                    if w > 0 and h > 0:
+                        if abs(rot) % 180 == 90:
+                            return h, w
+                        return w, h
+        except Exception:
+            pass
+    w, h = _parse_iso_bmff_video_dimensions(path)
+    if w > 0 and h > 0:
+        return w, h
+    if sys.platform == "darwin" and shutil.which("mdls"):
+        try:
+            proc = subprocess.run(
+                ["mdls", "-raw", "-name", "kMDItemPixelWidth", "-name", "kMDItemPixelHeight", path],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parts = [p.strip() for p in proc.stdout.replace("\x00", "\n").splitlines() if p.strip()]
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    w, h = int(parts[0]), int(parts[1])
+                    if w > 0 and h > 0:
+                        return w, h
+        except Exception:
+            pass
+    return 0, 0
+
+
 @app.post("/api/ai/upload")
 async def upload_ai_reference(files: List[UploadFile] = File(...)):
     uploaded = []
@@ -17693,7 +17831,13 @@ async def upload_ai_reference(files: List[UploadFile] = File(...)):
         except Exception:
             dedup_hit = None
         if dedup_hit and dedup_hit.get("rel_url"):
-            uploaded.append({"url": dedup_hit["rel_url"], "name": file.filename or os.path.basename(dedup_hit["abs_path"]), "kind": kind, "mime": content_type, "deduplicated": True})
+            entry = {"url": dedup_hit["rel_url"], "name": file.filename or os.path.basename(dedup_hit["abs_path"]), "kind": kind, "mime": content_type, "deduplicated": True}
+            if kind == "video":
+                vw, vh = await asyncio.to_thread(_probe_local_video_dimensions, dedup_hit.get("abs_path") or "")
+                if vw > 0 and vh > 0:
+                    entry["natural_w"] = vw
+                    entry["natural_h"] = vh
+            uploaded.append(entry)
             continue
         filename = f"ai_ref_{digest[:12]}{ext}"
         path = output_path_for(filename, "input")
@@ -17714,7 +17858,13 @@ async def upload_ai_reference(files: List[UploadFile] = File(...)):
             storage_db.record_media_blob(_studio_db_path(), digest, "input", rel_url, path, len(content))
         except Exception:
             pass
-        uploaded.append({"url": rel_url, "name": file.filename or filename, "kind": kind, "mime": content_type})
+        entry = {"url": rel_url, "name": file.filename or filename, "kind": kind, "mime": content_type}
+        if kind == "video":
+            vw, vh = await asyncio.to_thread(_probe_local_video_dimensions, path)
+            if vw > 0 and vh > 0:
+                entry["natural_w"] = vw
+                entry["natural_h"] = vh
+        uploaded.append(entry)
     return {"files": uploaded}
 
 class Base64UploadRequest(BaseModel):

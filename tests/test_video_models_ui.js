@@ -648,3 +648,71 @@ test('api-settings.html and api-settings.js align SoonStudio endpoints, account 
     const chatSelect = ctx.modelProtocolSelectHtml('chat', 0, 'gpt-5.4', soonProvider);
     assert.match(chatSelect, /value="soonstudio-responses"/);
 });
+
+test('renderVideoSizePickerControl unifies video resolution and aspect ratio picker across models', () => {
+    // Kling 4.0: 720P / 1080P / 4K + aspect cards; clears unsupported 480p
+    const klingCtx = createHarness({
+        videoProvider: 'soonstudio',
+        videoModel: 'klingai:kling-video@4.0',
+        videoResolution: '480p',
+        videoAspect: '9:16',
+    });
+    const klingHtml = klingCtx.renderVideoSizePickerControl();
+    assert.equal(klingCtx.settings.videoResolution, '');
+    assert.match(klingHtml, /video-size-picker-control/);
+    assert.match(klingHtml, /尺寸选择/);
+    assert.match(klingHtml, /9:16 · 自动/);
+    assert.match(klingHtml, /data-smart-param="videoResolution" data-smart-value="4k"/);
+    assert.match(klingHtml, /data-smart-param="videoAspect" data-smart-value="9:16"/);
+    assert.match(klingHtml, /size-ratio-card active[^>]*data-smart-param="videoAspect" data-smart-value="9:16"/);
+    assert.doesNotMatch(klingHtml, /data-smart-value="480p"/);
+
+    // Seedance 2.5 Flash: 480P / 720P
+    const sdCtx = createHarness({
+        videoProvider: 'soonstudio',
+        videoModel: 'bytedance/seedance-2.5-flash',
+        videoResolution: '1080p',
+        videoAspect: '16:9',
+    });
+    const sdHtml = sdCtx.renderVideoSizePickerControl();
+    assert.equal(sdCtx.settings.videoResolution, '');
+    assert.match(sdHtml, /data-smart-param="videoResolution" data-smart-value="480p"/);
+    assert.match(sdHtml, /data-smart-param="videoResolution" data-smart-value="720p"/);
+    assert.doesNotMatch(sdHtml, /data-smart-value="1080p"/);
+
+    // HappyWan: auto / 480P / 720P / 1080P
+    const hwCtx = createHarness({
+        videoProvider: 'grsai',
+        videoModel: 'happywan',
+        videoResolution: '1080p',
+        videoAspect: '1:1',
+    });
+    const hwHtml = hwCtx.renderVideoSizePickerControl();
+    assert.match(hwHtml, /1:1 · 1080P/);
+    assert.match(hwHtml, /size-res-btn active[^>]*data-smart-param="videoResolution" data-smart-value="1080p"/);
+
+    // MiniMax-H3: 480P / 768P / 1080P
+    const mmCtx = createHarness({
+        videoProvider: 'grsai',
+        videoModel: 'minimax-h3',
+        videoResolution: '768p',
+        videoAspect: '3:4',
+    });
+    const mmHtml = mmCtx.renderVideoSizePickerControl();
+    assert.match(mmHtml, /3:4 · 768P/);
+    assert.match(mmHtml, /data-smart-param="videoResolution" data-smart-value="768p"/);
+
+    // Higgsfield: neither resolution nor aspect -> returns empty string
+    const hfCtx = createHarness({
+        videoProvider: 'soonstudio',
+        videoModel: 'higgsfield-soul-video',
+        videoResolution: '720p',
+        videoAspect: '16:9',
+    });
+    hfCtx.providers.find(p => p.id === 'soonstudio').model_protocols = { 'higgsfield-soul-video': 'higgsfield' };
+    assert.equal(hfCtx.renderVideoSizePickerControl(), '');
+
+    // Ensure renderApiVideoParams and renderVolcengineVideoParams wire unified picker
+    assert.match(smartCanvasSrc, /function renderApiVideoParams\(\)[\s\S]*?renderVideoSizePickerControl\(\)/);
+    assert.match(smartCanvasSrc, /function renderVolcengineVideoParams\(\)[\s\S]*?renderVideoSizePickerControl\('volcengine', settings\.videoModel\)/);
+});

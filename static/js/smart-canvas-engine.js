@@ -1261,6 +1261,7 @@
                     title: rawTitle,
                     stageCount,
                     nodeCount: comp.length,
+                    nodeIds: comp.map(n => n.id),
                     ...laneBox,
                     stages: cleanStages
                 });

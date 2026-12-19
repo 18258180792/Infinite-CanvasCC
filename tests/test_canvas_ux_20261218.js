@@ -162,31 +162,56 @@ test('composer sits under #shell outside #world, uses compact defaults, and scal
     assert.match(smartCanvasCss, /\.composer\s*\{[^}]*z-index:7\b/);
 });
 
-test('classifyCanvasWheelEvent distinguishes trackpad pinch, two-finger pan, gesture latch, and mouse wheel', () => {
+test('classifyCanvasWheelEvent uses deterministic mouse mode by default and explicit trackpad mode when toggled', () => {
     const ctx = vm.createContext({});
-    vm.runInContext(extractDecl(smartCanvasJs, 'function classifyCanvasWheelEvent('), ctx);
+    vm.runInContext(
+        extractDecl(smartCanvasJs, 'const SMART_WHEEL_MODE_KEY =') + '\n' +
+        extractDecl(smartCanvasJs, 'function resolveInitialSmartWheelMode(') + '\n' +
+        extractDecl(smartCanvasJs, 'function classifyCanvasWheelEvent('),
+        ctx
+    );
 
-    const pinch = ctx.classifyCanvasWheelEvent({ ctrlKey: true, deltaX: 0, deltaY: -12, deltaMode: 0 }, { now: 1000 });
-    assert.equal(pinch.action, 'zoom');
-    assert.equal(pinch.isPinch, true);
+    assert.equal(vm.runInContext('SMART_WHEEL_MODE_KEY', ctx), 'smart_canvas_wheel_mode_v1');
+    assert.equal(ctx.resolveInitialSmartWheelMode({ getItem: () => null }), 'mouse');
+    assert.equal(ctx.resolveInitialSmartWheelMode({ getItem: () => 'mouse' }), 'mouse');
+    assert.equal(ctx.resolveInitialSmartWheelMode({ getItem: () => 'trackpad' }), 'trackpad');
+    assert.match(smartCanvasHtml, /id="smartWheelModeToggleBtn"[^>]*data-dock-action="wheel-mode"/);
 
-    const twoFingerPan = ctx.classifyCanvasWheelEvent({ deltaX: 18, deltaY: 24, deltaMode: 0 }, { now: 1000 });
+    // Pinch zooms in both modes
+    const pinchMouse = ctx.classifyCanvasWheelEvent({ ctrlKey: true, deltaX: 0, deltaY: -12, deltaMode: 0 }, { wheelMode: 'mouse' });
+    assert.equal(pinchMouse.action, 'zoom');
+    assert.equal(pinchMouse.isPinch, true);
+    const pinchTrackpad = ctx.classifyCanvasWheelEvent({ metaKey: true, deltaX: 0, deltaY: 16, deltaMode: 0 }, { wheelMode: 'trackpad' });
+    assert.equal(pinchTrackpad.action, 'zoom');
+    assert.equal(pinchTrackpad.isPinch, true);
+
+    // Default mouse mode ALWAYS zooms for vertical wheel deltas (small, fractional, or discrete)
+    for (const dy of [12, -24, 66.67, 120]) {
+        const res = ctx.classifyCanvasWheelEvent({ deltaX: 0, deltaY: dy, deltaMode: 0 }, { wheelMode: 'mouse', lastTrackpadPanAt: Date.now() });
+        assert.equal(res.action, 'zoom', `mouse mode must zoom for deltaY=${dy}`);
+        assert.equal(res.isPinch, false);
+    }
+    // Slight diagonal mouse wheel still zooms in mouse mode
+    const diagMouse = ctx.classifyCanvasWheelEvent({ deltaX: 4, deltaY: 50, deltaMode: 0 }, { wheelMode: 'mouse' });
+    assert.equal(diagMouse.action, 'zoom');
+    // Pure horizontal tilt wheel pans horizontally
+    const horizMouse = ctx.classifyCanvasWheelEvent({ deltaX: 30, deltaY: 0, deltaMode: 0 }, { wheelMode: 'mouse' });
+    assert.equal(horizMouse.action, 'pan');
+    assert.equal(horizMouse.dx, 30);
+
+    // Explicit trackpad mode pans for two-finger scrolls including discrete-looking vertical deltas
+    const twoFingerPan = ctx.classifyCanvasWheelEvent({ deltaX: 18, deltaY: 24, deltaMode: 0 }, { wheelMode: 'trackpad' });
     assert.equal(twoFingerPan.action, 'pan');
     assert.equal(twoFingerPan.dx, 18);
     assert.equal(twoFingerPan.dy, 24);
     assert.equal(twoFingerPan.isTrackpad, true);
 
-    // Even vertical discrete-looking delta during active trackpad pan stays pan
-    const latchedPan = ctx.classifyCanvasWheelEvent({ deltaX: 0, deltaY: 120, deltaMode: 0 }, { now: 1200, lastTrackpadPanAt: 1050 });
-    assert.equal(latchedPan.action, 'pan');
+    const trackpadVertical = ctx.classifyCanvasWheelEvent({ deltaX: 0, deltaY: 120, deltaMode: 0, wheelDeltaY: -120 }, { wheelMode: 'trackpad' });
+    assert.equal(trackpadVertical.action, 'pan');
+    assert.equal(trackpadVertical.dy, 120);
 
-    // Discrete mouse wheel step zooms
-    const mouseWheel = ctx.classifyCanvasWheelEvent({ deltaX: 0, deltaY: 120, deltaMode: 0, wheelDeltaY: -120 }, { now: 2000, lastTrackpadPanAt: 100 });
-    assert.equal(mouseWheel.action, 'zoom');
-    assert.equal(mouseWheel.isPinch, false);
-
-    // Line-mode mouse wheel zooms
-    const lineWheel = ctx.classifyCanvasWheelEvent({ deltaX: 0, deltaY: -3, deltaMode: 1 }, { now: 2000 });
+    // Line-mode mouse wheel zooms in both modes
+    const lineWheel = ctx.classifyCanvasWheelEvent({ deltaX: 0, deltaY: -3, deltaMode: 1 }, { wheelMode: 'mouse' });
     assert.equal(lineWheel.action, 'zoom');
 });
 
@@ -407,7 +432,7 @@ test('default drag mode restores pan via v2 storage key and aligns HTML/CSS/shor
     assert.match(smartCanvasHtml, /id="smartDragModeToggleBtn"[^>]*class="smart-left-dock-btn active"[^>]*aria-pressed="true"/);
     assert.ok(smartCanvasHtml.includes('<span class="smart-left-dock-label">平移</span>'));
     assert.ok(smartCanvasCss.includes('.shell[data-drag-mode="pan"] .image-node:not(.selected)'));
-    assert.ok(smartCanvasJs.includes('默认拖动画布（空白 / 未选中节点 / 双指）'));
+    assert.ok(smartCanvasJs.includes('默认拖动画布（空白 / 未选中节点）'));
 });
 
 test('resolveSmartCanvasPanMousedown pans on unselected nodes/thumbs and composer blank area, moves only selected nodes, and suppresses click after pan', () => {
@@ -495,6 +520,31 @@ test('resolveSmartCanvasPanMousedown pans on unselected nodes/thumbs and compose
         null
     );
 
+    // Lane header (.smart-iter-lane-header) yields plain left-click to whole-group drag, but Space/middle still force-pan
+    const laneHeader = makeMockElement({ classes: ['smart-iter-lane-header'] });
+    assert.equal(
+        ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: laneHeader }, { dragMode: 'pan' }),
+        null
+    );
+    assert.deepEqual(
+        { ...ctx.resolveSmartCanvasPanMousedown({ button: 1, detail: 1, target: laneHeader }, { dragMode: 'pan' }) },
+        { fromNode: false, fromComposer: false }
+    );
+    assert.deepEqual(
+        { ...ctx.resolveSmartCanvasPanMousedown({ button: 0, detail: 1, target: laneHeader }, { dragMode: 'pan', isSpaceKeyDown: true }) },
+        { fromNode: false, fromComposer: false }
+    );
+
+    // Passive video fallback (<video data-video-fallback="1">) stays draggable/pannable, while active player controls stay interactive
+    const videoNode = makeMockElement({ classes: ['image-node'], dataset: { id: 'v1' } });
+    const fallbackVideo = makeMockElement({ attrs: { tagName: 'video' }, dataset: { videoFallback: '1' }, parent: videoNode });
+    const activeVideo = makeMockElement({ attrs: { tagName: 'video' }, dataset: { inlineVideoActive: '1' }, parent: videoNode });
+    assert.equal(
+        smartCanvasJs.includes('video[data-inline-video-active="1"],.smart-video-play'),
+        true
+    );
+    assert.ok(fallbackVideo.dataset.videoFallback === '1' && activeVideo.dataset.inlineVideoActive === '1');
+
     // window.onmouseup suppresses both node & image clicks after panning, and suppresses shell click from composer
     const mouseupStart = smartCanvasJs.indexOf('window.onmouseup = e => {');
     const mouseupEnd = smartCanvasJs.indexOf('\nfunction classifyCanvasWheelEvent(', mouseupStart);
@@ -545,10 +595,11 @@ test('resolveSmartCanvasPanMousedown pans on unselected nodes/thumbs and compose
     assert.ok(mouseupCtx.suppressShellClickUntil > Date.now() - 50, 'composer click without pan must keep selection');
 });
 
-test('canElementConsumeCanvasWheel enables trackpad pan and pinch zoom over groups and composer while preserving inner scroll when scrollable', () => {
+test('canElementConsumeCanvasWheel locks composer and overflowing scrollers at boundaries while allowing canvas wheel over groups', () => {
     const ctx = vm.createContext({});
     vm.runInContext(
         extractDecl(smartCanvasJs, 'const SMART_CANVAS_WHEEL_BLOCK_SELECTOR =') + '\n' +
+        extractDecl(smartCanvasJs, 'function isScrollContainerOverflowing(') + '\n' +
         extractDecl(smartCanvasJs, 'function canScrollContainerInWheelDirection(') + '\n' +
         extractDecl(smartCanvasJs, 'function canElementConsumeCanvasWheel('),
         ctx
@@ -560,21 +611,23 @@ test('canElementConsumeCanvasWheel enables trackpad pan and pinch zoom over grou
     const groupList = makeMockElement({ classes: ['smart-group-list'], parent: groupNode });
     const thumbItem = makeMockElement({ classes: ['thumb-item'], parent: groupList });
 
-    // Hovering composer blank area or smart-group pans canvas
-    assert.equal(ctx.canElementConsumeCanvasWheel(composerHead, { deltaX: 15, deltaY: 20 }), false);
+    // Spec 3A: entire #composer popup card blocks canvas wheel/zoom
+    assert.equal(ctx.canElementConsumeCanvasWheel(composerHead, { deltaX: 15, deltaY: 20 }), true);
+    assert.equal(ctx.canElementConsumeCanvasWheel(composerHead, { ctrlKey: true, deltaX: 0, deltaY: -30 }), true);
+
+    // Non-scrolling smart-group still yields wheel to canvas
     assert.equal(ctx.canElementConsumeCanvasWheel(groupList, { deltaX: -12, deltaY: 30 }), false);
     assert.equal(ctx.canElementConsumeCanvasWheel(thumbItem, { deltaX: 0, deltaY: 24 }), false);
 
-    // Non-overflowing #promptInput lets canvas pan
+    // #promptInput ALWAYS stops wheel inside the box (even non-overflowing or at top/bottom boundary)
     const compactPrompt = makeMockElement({
         id: 'promptInput',
         classes: ['prompt-input'],
         parent: composer,
         metrics: { clientHeight: 80, scrollHeight: 80, scrollTop: 0 },
     });
-    assert.equal(ctx.canElementConsumeCanvasWheel(compactPrompt, { deltaX: 0, deltaY: 20 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(compactPrompt, { deltaX: 0, deltaY: 20 }), true);
 
-    // Overflowing #promptInput scrolls internally until boundary, then yields to canvas pan
     const overflowingPrompt = makeMockElement({
         id: 'promptInput',
         classes: ['prompt-input'],
@@ -582,13 +635,21 @@ test('canElementConsumeCanvasWheel enables trackpad pan and pinch zoom over grou
         metrics: { clientHeight: 80, scrollHeight: 240, scrollTop: 0 },
     });
     assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: 24 }), true);
-    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: -24 }), false);
-    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 30, deltaY: 0 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: -24 }), true);
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 30, deltaY: 0 }), true);
     overflowingPrompt.scrollTop = 160;
-    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: 24 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: 24 }), true);
     assert.equal(ctx.canElementConsumeCanvasWheel(overflowingPrompt, { deltaX: 0, deltaY: -24 }), true);
 
-    // Overflowing thumb grid behaves identically
+    // Standalone prompt node text locks wheel even outside #composer
+    const promptNodeText = makeMockElement({
+        classes: ['prompt-node-text'],
+        parent: groupNode,
+        metrics: { clientHeight: 120, scrollHeight: 260, scrollTop: 0 },
+    });
+    assert.equal(ctx.canElementConsumeCanvasWheel(promptNodeText, { deltaX: 0, deltaY: -24 }), true);
+
+    // Overflowing thumb grid locks wheel even at top/bottom boundary so it never leaks to canvas
     const thumbGrid = makeMockElement({
         classes: ['thumb-grid'],
         dataset: { thumbScroll: '1' },
@@ -597,7 +658,7 @@ test('canElementConsumeCanvasWheel enables trackpad pan and pinch zoom over grou
     });
     const gridItem = makeMockElement({ classes: ['thumb-item'], parent: thumbGrid });
     assert.equal(ctx.canElementConsumeCanvasWheel(gridItem, { deltaX: 0, deltaY: 18 }), true);
-    assert.equal(ctx.canElementConsumeCanvasWheel(gridItem, { deltaX: 0, deltaY: -18 }), false);
+    assert.equal(ctx.canElementConsumeCanvasWheel(gridItem, { deltaX: 0, deltaY: -18 }), true);
 
     // Thumb grid with overflow-x: hidden must ignore subpixel scrollWidth > clientWidth
     const hiddenXCtx = vm.createContext({
@@ -605,6 +666,7 @@ test('canElementConsumeCanvasWheel enables trackpad pan and pinch zoom over grou
     });
     vm.runInContext(
         extractDecl(smartCanvasJs, 'const SMART_CANVAS_WHEEL_BLOCK_SELECTOR =') + '\n' +
+        extractDecl(smartCanvasJs, 'function isScrollContainerOverflowing(') + '\n' +
         extractDecl(smartCanvasJs, 'function canScrollContainerInWheelDirection(') + '\n' +
         extractDecl(smartCanvasJs, 'function canElementConsumeCanvasWheel('),
         hiddenXCtx
@@ -619,20 +681,53 @@ test('canElementConsumeCanvasWheel enables trackpad pan and pinch zoom over grou
     assert.equal(hiddenXCtx.canElementConsumeCanvasWheel(nonScrollingGridItem, { deltaX: 25, deltaY: 35 }), false);
     assert.equal(hiddenXCtx.canElementConsumeCanvasWheel(nonScrollingGridItem, { deltaX: 25, deltaY: 0 }), false);
 
-    // Pinch zoom (ctrlKey / metaKey) NEVER gets swallowed by composer, groups, or scrollable nodes
-    for (const target of [overflowingPrompt, composerHead, groupList, gridItem]) {
+    // Pinch zoom (ctrlKey / metaKey) over non-blocking groups/nodes still reaches canvas
+    for (const target of [groupList, gridItem]) {
         assert.equal(ctx.canElementConsumeCanvasWheel(target, { ctrlKey: true, deltaX: 0, deltaY: -30 }), false);
         assert.equal(ctx.canElementConsumeCanvasWheel(target, { metaKey: true, deltaX: 0, deltaY: 30 }), false);
     }
 
-    // Blocking modals/popovers/sidebars still intercept wheel (both pan & pinch)
-    for (const selClass of ['asset-panel', 'shortcut-modal', 'smart-popover', 'mention-picker', 'sa-panel', 'sa-outline-panel']) {
+    // Blocking modals/popovers/sidebars/composer still intercept wheel (both pan & pinch)
+    for (const selClass of ['composer', 'asset-panel', 'shortcut-modal', 'smart-popover', 'mention-picker', 'sa-panel', 'sa-outline-panel']) {
         const panel = makeMockElement({ classes: [selClass] });
         assert.equal(ctx.canElementConsumeCanvasWheel(panel, { deltaX: 0, deltaY: 24 }), true);
         assert.equal(ctx.canElementConsumeCanvasWheel(panel, { ctrlKey: true, deltaX: 0, deltaY: -24 }), true);
     }
 
-    // Verify inner wheel listeners only stopPropagation when container can scroll
-    assert.ok(smartCanvasJs.includes('if(canScrollContainerInWheelDirection(scroller, e)) e.stopPropagation();'));
-    assert.ok(smartCanvasJs.includes('if(canScrollContainerInWheelDirection(el, e)){'));
+    // Verify inner wheel listeners stop propagation cleanly at boundaries
+    assert.ok(smartCanvasJs.includes('if(isScrollContainerOverflowing(scroller)) e.stopPropagation();'));
+    assert.ok(smartCanvasJs.includes('el.addEventListener(\'wheel\', e => {\n        e.stopPropagation();'));
+});
+
+test('lineage focus darkens unrelated nodes opaquely and swimlane headers expose draggable lane node ids', () => {
+    assert.doesNotMatch(smartCanvasCss, /\.world\.has-lineage-focus \.image-node[^{]*\{[^}]*opacity:\.58/);
+    assert.match(smartCanvasCss, /\.world\.has-lineage-focus \.image-node:not\(\.selected\):not\(\.is-lineage-ancestor\):not\(\.is-lineage-descendant\):not\(\.is-lineage-member\)\s*\{\s*opacity:1;\s*filter:brightness\(\.64\)/);
+    assert.match(smartCanvasCss, /\.theme-dark \.world\.has-lineage-focus \.image-node:not\(\.selected\):not\(\.is-lineage-ancestor\):not\(\.is-lineage-descendant\):not\(\.is-lineage-member\)\s*\{\s*opacity:1;\s*filter:brightness\(\.44\)/);
+    assert.match(smartCanvasCss, /\.smart-iter-lane-header\s*\{[^}]*pointer-events:auto;[^}]*cursor:grab;/);
+    assert.match(smartCanvasJs, /el\.classList\.toggle\('is-lineage-member',\s*isMember\)/);
+    assert.match(smartCanvasJs, /data-lane-node-ids="\$\{laneNodeIdsAttr\}"/);
+    const engineSrc = fs.readFileSync(path.join(ROOT, 'static/js/smart-canvas-engine.js'), 'utf8');
+    assert.ok(engineSrc.includes('nodeIds: comp.map(n => n.id)'));
+});
+
+test('computePreviewMediaFitSize fits portrait and landscape videos inside stage without clipping', () => {
+    const ctx = vm.createContext({});
+    vm.runInContext(extractDecl(smartCanvasJs, 'function computePreviewMediaFitSize('), ctx);
+
+    const p1 = ctx.computePreviewMediaFitSize(720, 1280, 1032, 590, true);
+    assert.ok(p1.height <= 590 && p1.width <= 1032, `720x1280 overflowed 1032x590: ${JSON.stringify(p1)}`);
+    assert.ok(Math.abs(p1.width / p1.height - 720 / 1280) < 0.01);
+
+    const p2 = ctx.computePreviewMediaFitSize(1080, 1920, 1400, 804, true);
+    assert.ok(p2.height <= 804 && p2.width <= 1400, `1080x1920 overflowed 1400x804: ${JSON.stringify(p2)}`);
+    assert.ok(Math.abs(p2.width / p2.height - 1080 / 1920) < 0.01);
+
+    const l1 = ctx.computePreviewMediaFitSize(1920, 1080, 900, 600, true);
+    assert.ok(l1.width <= 900 && l1.height <= 600, `1920x1080 overflowed 900x600: ${JSON.stringify(l1)}`);
+    assert.ok(Math.abs(l1.width / l1.height - 1920 / 1080) < 0.01);
+
+    assert.equal(ctx.computePreviewMediaFitSize(0, 1280, 900, 600, true), null);
+
+    assert.match(smartCanvasCss, /\.preview-stage img,\.preview-stage video\s*\{[^}]*max-width:100%;[^}]*max-height:100%;[^}]*object-fit:contain;/);
+    assert.match(smartCanvasCss, /\.media-video-card video,\.media-video-card img\[data-preview-kind="video"\]\s*\{[^}]*object-fit:contain;/);
 });
