@@ -33,6 +33,10 @@ function smartHarness(extra={}){
         nodes: [],
         smartTaskWsSnapshots: new Map(),
         smartTaskWsWakeups: new Map(),
+        smartTaskWsMeta: new Map(),
+        SMART_TASK_TERMINAL_STATUSES: new Set(['succeeded', 'failed', 'cancelled', 'jimeng_pending']),
+        smartWsConnected: false,
+        lastSmartTaskSoftRecheckAt: 0,
         activeSmartTaskPolls: new Map(),
         selectedImage: {nodeId:'', index:-1},
         MEDIA_GROUP_MAX_VISIBLE_ROWS: 3,
@@ -72,10 +76,16 @@ function smartHarness(extra={}){
         'function nodeBodyHtml(',
         'function smartRecoverableImageTask(',
         'function imageTaskRecoverBodyHtml(',
+        'function isSmartWsConnected(',
+        'function smartTaskFallbackPollMs(',
+        'function triggerActiveSmartTaskFallbackCheck(',
+        'function setSmartWsConnectedState(',
+        'function waitForSmartTaskWsEvent(',
         'function findSmartPendingTaskById(',
         'function syncSmartPendingTaskProgress(',
         'function handleCanvasTaskUpdatedMessage(',
         'async function pollSmartCanvasTask(',
+        'async function waitSmartComfyTaskResult(',
     ];
     for(const decl of decls){
         vm.runInContext(extractDecl(smartSrc, decl), context);
@@ -310,4 +320,126 @@ test('failed temporary branch node recorded with recordDeletedNodeIds is not res
     const ids = [...merged.map(n => n.id)];
     assert.deepEqual(ids, ['n-src']);
     assert.ok(canvas.deleted_node_ids['n-fail-branch'] > 0);
+});
+
+test('pollSmartCanvasTask resolves via WebSocket push with zero HTTP fetches when WS is connected', async () => {
+    const node = {
+        id: 'n-ws-1',
+        type: 'smart-image',
+        pending: 1,
+        images: [],
+        pendingTasks: [{taskId: 'canvas_img_ws1', kind: 'image', providerId: 'soonstudio'}],
+    };
+    let fetchCount = 0;
+    const {context} = smartHarness({
+        nodes: [node],
+        smartWsConnected: true,
+        SMART_TASK_WS_FALLBACK_MS: 5000,
+        fetch: async () => {
+            fetchCount += 1;
+            return {ok: true, status: 200, json: async () => ({id: 'canvas_img_ws1', status: 'running'})};
+        },
+    });
+    const pending = context.pollSmartCanvasTask('canvas_img_ws1');
+    setTimeout(() => {
+        context.handleCanvasTaskUpdatedMessage({
+            task_id: 'canvas_img_ws1',
+            task: {id: 'canvas_img_ws1', status: 'running', stage: 'polling', upstream_task_id: 'up-ws-1', ws_seq: 1, updated_at: 100},
+        });
+    }, 15);
+    setTimeout(() => {
+        context.handleCanvasTaskUpdatedMessage({
+            task_id: 'canvas_img_ws1',
+            task: {id: 'canvas_img_ws1', status: 'succeeded', stage: 'succeeded', ws_seq: 2, updated_at: 200, result: {images: ['/assets/output/ws1.png']}},
+        });
+    }, 40);
+    const out = await pending;
+    assert.deepEqual([...out.images], ['/assets/output/ws1.png']);
+    assert.equal(fetchCount, 0);
+    assert.equal(node.pendingTasks[0].recoverTaskId, 'up-ws-1');
+    // Stale late non-terminal update after terminal must be ignored
+    const acceptedLate = context.handleCanvasTaskUpdatedMessage({
+        task_id: 'canvas_img_ws1',
+        task: {id: 'canvas_img_ws1', status: 'running', stage: 'submitting', ws_seq: 1, updated_at: 50},
+    });
+    assert.equal(acceptedLate, false);
+});
+
+test('pollSmartCanvasTask wakes immediately on WS reconnect and on truncated WS payload', async () => {
+    let fetchCalls = 0;
+    const {context} = smartHarness({
+        smartWsConnected: true,
+        SMART_TASK_WS_FALLBACK_MS: 10000,
+        fetch: async () => {
+            fetchCalls += 1;
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    id: 'canvas_img_trunc',
+                    status: 'succeeded',
+                    result: {images: ['/assets/output/full.png']},
+                }),
+            };
+        },
+    });
+    const pendingTrunc = context.pollSmartCanvasTask('canvas_img_trunc');
+    setTimeout(() => {
+        context.handleCanvasTaskUpdatedMessage({
+            task_id: 'canvas_img_trunc',
+            task: {id: 'canvas_img_trunc', status: 'succeeded', ws_result_truncated: true, ws_seq: 10, updated_at: 300},
+        });
+    }, 15);
+    const outTrunc = await pendingTrunc;
+    assert.deepEqual([...outTrunc.images], ['/assets/output/full.png']);
+    assert.equal(fetchCalls, 1);
+
+    // Reconnect wake-up triggers immediate fallback HTTP check
+    let reconnectFetches = 0;
+    const {context: ctx2} = smartHarness({
+        smartWsConnected: true,
+        SMART_TASK_WS_FALLBACK_MS: 10000,
+        fetch: async () => {
+            reconnectFetches += 1;
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    id: 'canvas_img_reconn',
+                    status: 'succeeded',
+                    result: {images: ['/assets/output/reconn.png']},
+                }),
+            };
+        },
+    });
+    const pendingReconn = ctx2.pollSmartCanvasTask('canvas_img_reconn');
+    setTimeout(() => {
+        ctx2.setSmartWsConnectedState(true, true);
+    }, 20);
+    const outReconn = await pendingReconn;
+    assert.deepEqual([...outReconn.images], ['/assets/output/reconn.png']);
+    assert.equal(reconnectFetches, 1);
+});
+
+test('waitSmartComfyTaskResult resolves via WebSocket push with zero HTTP fetches when WS is connected', async () => {
+    let fetchCount = 0;
+    const {context} = smartHarness({
+        smartWsConnected: true,
+        SMART_TASK_WS_FALLBACK_MS: 10000,
+        resultMediaUrls: obj => (obj?.images || []),
+        fetch: async () => {
+            fetchCount += 1;
+            return {ok: true, status: 200, json: async () => ({id: 'canvas_comfy_1', status: 'running'})};
+        },
+    });
+    const pending = context.waitSmartComfyTaskResult('canvas_comfy_1');
+    setTimeout(() => {
+        context.handleCanvasTaskUpdatedMessage({
+            task_id: 'canvas_comfy_1',
+            task: {id: 'canvas_comfy_1', status: 'succeeded', ws_seq: 1, result: {images: ['/assets/output/comfy.png']}},
+        });
+    }, 20);
+    const out = await pending;
+    assert.deepEqual([...out.images], ['/assets/output/comfy.png']);
+    assert.equal(fetchCount, 0);
 });

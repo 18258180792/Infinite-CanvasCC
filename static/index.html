@@ -23,12 +23,12 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.19.2.1794902612"></script>
-    <script src="/static/js/theme.js?v=2026.12.19.2.1795234217"></script>
-    <script src="/static/js/i18n.js?v=2026.12.19.2.1797340602"></script>
-    <link rel="stylesheet" href="/static/css/tokens.css?v=2026.12.19.2.1797599865">
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.31.1.1794902612"></script>
+    <script src="/static/js/theme.js?v=2026.12.31.1.1795234217"></script>
+    <script src="/static/js/i18n.js?v=2026.12.31.1.1797340602"></script>
+    <link rel="stylesheet" href="/static/css/tokens.css?v=2026.12.31.1.1797599865">
     <style>
-        @import url('/static/vendor/css/fonts.css?v=2026.12.19.2.1794902588');
+        @import url('/static/vendor/css/fonts.css?v=2026.12.31.1.1794902588');
 
         /* 本地 Tailwind 工具类兜底：CDN 慢/未就绪时也能立刻给图标尺寸，避免首屏左侧栏空白 */
         .w-1\.5 { width: 0.375rem; }
@@ -1436,7 +1436,7 @@
             max-width: 42px;
         }
     </style>
-    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.19.2.1797606828">
+    <link rel="stylesheet" href="/static/css/studio-unified.css?v=2026.12.31.1.1797606828">
 </head>
 
 <body>
@@ -1615,13 +1615,13 @@
         </script>
 
         <main class="stage">
-            <iframe id="frame-online" data-src="/static/online.html?v=2026.12.19.2.1797652917" class="active" scrolling="yes"></iframe>
-            <iframe id="frame-midjourney" data-src="/static/midjourney.html?v=2026.12.19.2.1797652917" scrolling="yes"></iframe>
-            <iframe id="frame-gpt-chat" data-src="/static/gpt-chat.html?v=2026.12.19.2.1797652917" scrolling="yes"></iframe>
-            <iframe id="frame-asset-manager" data-src="/static/asset-manager.html?v=2026.12.19.2.1797652917" scrolling="yes"></iframe>
-            <iframe id="frame-api-settings" data-src="/static/api-settings.html?v=2026.12.19.2.1797652917" scrolling="yes"></iframe>
-            <iframe id="frame-comfyui-settings" data-src="/static/comfyui-settings.html?v=2026.12.19.2.1797652917" scrolling="yes"></iframe>
-            <iframe id="frame-canvas" data-src="/static/canvas-list.html?v=2026.12.19.2.1797652917" scrolling="yes"></iframe>
+            <iframe id="frame-online" data-src="/static/online.html?v=2026.12.31.1.1797652917" class="active" scrolling="yes"></iframe>
+            <iframe id="frame-midjourney" data-src="/static/midjourney.html?v=2026.12.31.1.1797652917" scrolling="yes"></iframe>
+            <iframe id="frame-gpt-chat" data-src="/static/gpt-chat.html?v=2026.12.31.1.1797652917" scrolling="yes"></iframe>
+            <iframe id="frame-asset-manager" data-src="/static/asset-manager.html?v=2026.12.31.1.1797652917" scrolling="yes"></iframe>
+            <iframe id="frame-api-settings" data-src="/static/api-settings.html?v=2026.12.31.1.1797652917" scrolling="yes"></iframe>
+            <iframe id="frame-comfyui-settings" data-src="/static/comfyui-settings.html?v=2026.12.31.1.1797652917" scrolling="yes"></iframe>
+            <iframe id="frame-canvas" data-src="/static/canvas-list.html?v=2026.12.31.1.1797652917" scrolling="yes"></iframe>
 
         </main>
     </div>
@@ -1862,28 +1862,110 @@
         const host = window.location.host;
         if (host) {
             const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
-            const ws = new WebSocket(`${protocol}://${host}/ws/stats?client_id=${CID}`);
-            ws.onmessage = (event) => {
-                const data = JSON.parse(event.data);
-                if (data.type === 'stats') {
-                    const ov = document.getElementById('online-val');
-                    if (ov) ov.innerText = data.online_count;
-                } else if (data.type === 'cloud_status') {
-                    const iframe = document.querySelector('iframe.active');
-                    if (iframe && iframe.contentWindow) {
-                        iframe.contentWindow.postMessage(data, '*');
-                    }
-                } else if (data.type === 'canvas_updated') {
-                    const iframe = document.querySelector('iframe.active');
-                    if (iframe && iframe.contentWindow) {
-                        iframe.contentWindow.postMessage(data, '*');
-                    }
-                } else if (data.type === 'asset_library_updated' || data.type === 'canvas_task_updated' || data.type === 'node_clipboard_updated') {
-                    document.querySelectorAll('iframe').forEach(iframe => {
-                        if (iframe && iframe.contentWindow) iframe.contentWindow.postMessage(data, '*');
-                    });
-                }
+            let ws = null;
+            let wsRetryTimer = null;
+            let wsPingTimer = null;
+            let wsRetryDelay = 1500;
+            let studioWsConnected = false;
+            let studioWsConnectedOnce = false;
+
+            const notifyFramesWsState = (connected, reconnected = false) => {
+                const payload = { type: 'studio-ws-state', connected: Boolean(connected), reconnected: Boolean(reconnected) };
+                document.querySelectorAll('iframe').forEach(iframe => {
+                    try {
+                        if (iframe && iframe.contentWindow) iframe.contentWindow.postMessage(payload, '*');
+                    } catch (e) {}
+                });
             };
+
+            window.addEventListener('message', (event) => {
+                if (event.origin && event.origin !== location.origin) return;
+                if (event.data?.type === 'studio-ws-state-query') {
+                    try {
+                        event.source?.postMessage({ type: 'studio-ws-state', connected: studioWsConnected, reconnected: false }, '*');
+                    } catch (e) {}
+                }
+            });
+
+            const clearWsTimers = () => {
+                if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
+                if (wsRetryTimer) { clearTimeout(wsRetryTimer); wsRetryTimer = null; }
+            };
+
+            const scheduleWsReconnect = () => {
+                if (wsRetryTimer) return;
+                const delay = wsRetryDelay;
+                wsRetryDelay = Math.min(5000, Math.round(wsRetryDelay * 1.5));
+                wsRetryTimer = setTimeout(() => {
+                    wsRetryTimer = null;
+                    connectStudioStatsSocket();
+                }, delay);
+            };
+
+            const connectStudioStatsSocket = () => {
+                clearWsTimers();
+                try {
+                    ws = new WebSocket(`${protocol}://${host}/ws/stats?client_id=${CID}`);
+                } catch (e) {
+                    studioWsConnected = false;
+                    notifyFramesWsState(false, false);
+                    scheduleWsReconnect();
+                    return;
+                }
+                ws.onopen = () => {
+                    const reconnected = studioWsConnectedOnce;
+                    studioWsConnectedOnce = true;
+                    studioWsConnected = true;
+                    wsRetryDelay = 1500;
+                    notifyFramesWsState(true, reconnected);
+                    wsPingTimer = setInterval(() => {
+                        try {
+                            if (ws && ws.readyState === WebSocket.OPEN) ws.send('ping');
+                        } catch (e) {}
+                    }, 25000);
+                };
+                ws.onmessage = (event) => {
+                    try {
+                        const data = JSON.parse(event.data);
+                        if (data.type === 'pong') return;
+                        if (data.type === 'stats') {
+                            const ov = document.getElementById('online-val');
+                            if (ov) ov.innerText = data.online_count;
+                        } else if (data.type === 'cloud_status') {
+                            const iframe = document.querySelector('iframe.active');
+                            if (iframe && iframe.contentWindow) {
+                                iframe.contentWindow.postMessage(data, '*');
+                            }
+                        } else if (data.type === 'canvas_updated') {
+                            const iframe = document.querySelector('iframe.active');
+                            if (iframe && iframe.contentWindow) {
+                                iframe.contentWindow.postMessage(data, '*');
+                            }
+                        } else if (data.type === 'asset_library_updated' || data.type === 'canvas_task_updated' || data.type === 'node_clipboard_updated') {
+                            document.querySelectorAll('iframe').forEach(iframe => {
+                                if (iframe && iframe.contentWindow) iframe.contentWindow.postMessage(data, '*');
+                            });
+                        }
+                    } catch (e) {}
+                };
+                ws.onclose = () => {
+                    if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
+                    if (studioWsConnected) {
+                        studioWsConnected = false;
+                        notifyFramesWsState(false, false);
+                    }
+                    scheduleWsReconnect();
+                };
+                ws.onerror = () => {
+                    try { ws?.close(); } catch (e) {}
+                };
+            };
+
+            window.addEventListener('beforeunload', () => {
+                clearWsTimers();
+                try { ws?.close(); } catch (e) {}
+            });
+            connectStudioStatsSocket();
             setInterval(syncStatus, 2000);
         }
 

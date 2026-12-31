@@ -694,6 +694,50 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("n2", loaded3.get("deleted_node_ids") or {})
                     self.assertEqual([n["id"] for n in loaded3["nodes"]], ["n1"])
 
+    async def test_ws_task_snapshot_sanitizes_large_data_uri_and_comfy_task_broadcasts_ws(self):
+        big_b64 = "data:image/png;base64," + ("A" * 70000)
+        snap = main._build_ws_canvas_task_snapshot({
+            "id": "canvas_img_big",
+            "status": "succeeded",
+            "result": {"images": ["/assets/output/ok.png", big_b64]},
+        })
+        self.assertTrue(snap.get("ws_result_truncated"))
+        self.assertGreater(int(snap.get("ws_seq") or 0), 0)
+        self.assertEqual(snap["result"]["images"][0], "/assets/output/ok.png")
+        self.assertEqual(snap["result"]["images"][1], "")
+
+        small_snap = main._build_ws_canvas_task_snapshot({
+            "id": "canvas_img_small",
+            "status": "succeeded",
+            "result": {"images": ["/assets/output/ok2.png"]},
+        })
+        self.assertFalse(small_snap.get("ws_result_truncated", False))
+        self.assertGreater(int(small_snap["ws_seq"]), int(snap["ws_seq"]))
+
+        broadcasts = []
+
+        async def capture_broadcast(payload):
+            broadcasts.append((payload.get("task_id"), (payload.get("task") or {}).get("status")))
+
+        task_store = {}
+        handles = {}
+        payload = main.GenerateRequest(workflow_json="demo.json")
+        with (
+            patch.object(main, "CANVAS_TASKS", task_store),
+            patch.object(main, "_CANVAS_TASK_HANDLES", handles),
+            patch.object(main, "generate", return_value={"images": ["/assets/output/comfy_ok.png"]}),
+            patch.object(main.manager, "broadcast_canvas_task_updated", side_effect=capture_broadcast),
+        ):
+            created = await main.create_canvas_comfy_task(payload)
+            tid = created["task_id"]
+            bg = handles.get(tid)
+            self.assertIsNotNone(bg)
+            await bg
+            self.assertNotIn(tid, handles)
+
+        statuses = [st for t, st in broadcasts if t == tid]
+        self.assertEqual(statuses, ["queued", "running", "succeeded"])
+
 
 if __name__ == "__main__":
     unittest.main()

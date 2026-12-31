@@ -7274,23 +7274,58 @@ function startCanvasMetaPoll(){
     }, 8000);
 }
 function connectAssetLibrarySyncSocket(){
-    if(window.parent && window.parent !== window) return;
+    if(window.parent && window.parent !== window){
+        try {
+            window.parent.postMessage({ type: 'studio-ws-state-query' }, location.origin || '*');
+        } catch(e) {}
+        return;
+    }
     const host = window.location.host;
     if(!host) return;
     const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
     const clientId = smartClientId;
     let socket;
     let retryTimer = null;
+    let pingTimer = null;
+    let retryDelay = 1500;
+    let connectedOnce = false;
+    const clearSocketTimers = () => {
+        if(pingTimer){ clearInterval(pingTimer); pingTimer = null; }
+        if(retryTimer){ clearTimeout(retryTimer); retryTimer = null; }
+    };
+    const scheduleReconnect = () => {
+        if(retryTimer) return;
+        const delay = retryDelay;
+        retryDelay = Math.min(5000, Math.round(retryDelay * 1.5));
+        retryTimer = setTimeout(() => {
+            retryTimer = null;
+            connect();
+        }, delay);
+    };
     const connect = () => {
+        clearSocketTimers();
         try {
             socket = new WebSocket(`${protocol}://${host}/ws/stats?client_id=${clientId}`);
         } catch(e) {
-            retryTimer = setTimeout(connect, 3000);
+            setSmartWsConnectedState(false, false);
+            scheduleReconnect();
             return;
         }
+        socket.onopen = () => {
+            const reconnected = connectedOnce;
+            connectedOnce = true;
+            retryDelay = 1500;
+            setSmartWsConnectedState(true, reconnected);
+            pingTimer = setInterval(() => {
+                try {
+                    if(socket && socket.readyState === WebSocket.OPEN) socket.send('ping');
+                } catch(e) {}
+            }, 25000);
+        };
         socket.onmessage = event => {
             try {
                 const data = JSON.parse(event.data);
+                if(data?.type === 'pong') return;
                 if(data?.type === 'asset_library_updated') handleAssetLibraryUpdatedMessage(data);
                 if(data?.type === 'canvas_updated') handleCanvasUpdatedMessage(data);
                 if(data?.type === 'canvas_task_updated') handleCanvasTaskUpdatedMessage(data);
@@ -7298,7 +7333,9 @@ function connectAssetLibrarySyncSocket(){
             } catch(e) {}
         };
         socket.onclose = () => {
-            retryTimer = setTimeout(connect, 3000);
+            if(pingTimer){ clearInterval(pingTimer); pingTimer = null; }
+            setSmartWsConnectedState(false, false);
+            scheduleReconnect();
         };
         socket.onerror = () => {
             try { socket.close(); } catch(e) {}
@@ -7306,7 +7343,7 @@ function connectAssetLibrarySyncSocket(){
     };
     window.addEventListener('beforeunload', () => {
         flushCanvasSaveKeepalive();
-        clearTimeout(retryTimer);
+        clearSocketTimers();
         try { socket?.close(); } catch(e) {}
     });
     window.addEventListener('pagehide', () => {
@@ -20626,17 +20663,52 @@ async function createSmartComfyTask(payload){
     if(!res.ok) throw new Error(await smartResponseErrorMessage(res, tr('smart.errRunFailed')));
     return res.json();
 }
-async function waitSmartComfyTaskResult(taskId){
+async function waitSmartComfyTaskResult(taskId, options={}){
     if(!taskId) throw new Error(tr('smart.errRunFailed'));
-    while(true){
-        const res = await fetch(`/api/canvas-comfy-tasks/${encodeURIComponent(taskId)}`);
-        if(!res.ok) throw new Error(await smartResponseErrorMessage(res, tr('smart.errRunFailed')));
-        const data = await res.json();
+    const resolveComfyPayload = data => {
+        if(!data) return undefined;
         const readyResult = data?.result || data?.outputs || data?.images || data?.videos || data?.audios || data?.texts;
         if(readyResult && resultMediaUrls(readyResult).length) return data.result || data;
         if(data.status === 'succeeded') return data.result || {};
+        if(data.status === 'cancelled') throw new CanvasTaskCancelledSignal(data.error || '任务已取消');
         if(data.status === 'failed') throw new Error(data.error || tr('smart.errRunFailed'));
-        await sleep(1600);
+        return undefined;
+    };
+    const deadline = Date.now() + 45 * 60 * 1000;
+    let firstCycle = true;
+    try {
+        while(Date.now() < deadline){
+            const cachedWs = smartTaskWsSnapshots.get(taskId);
+            if(cachedWs){
+                smartTaskWsSnapshots.delete(taskId);
+                if(!cachedWs.ws_result_truncated){
+                    const wsOut = resolveComfyPayload(cachedWs);
+                    if(wsOut !== undefined) return wsOut;
+                }
+            }
+            const wsConnected = isSmartWsConnected();
+            const shouldWaitWsFirst = !(firstCycle && (!wsConnected || options.immediateCheck));
+            firstCycle = false;
+            if(shouldWaitWsFirst){
+                const waitMs = smartTaskFallbackPollMs(wsConnected, 1600);
+                const wakeMsg = await waitForSmartTaskWsEvent(taskId, waitMs);
+                if(wakeMsg && !wakeMsg.__recheck){
+                    if(!wakeMsg.ws_result_truncated){
+                        const pushedOut = resolveComfyPayload(wakeMsg);
+                        if(pushedOut !== undefined) return pushedOut;
+                        continue;
+                    }
+                }
+            }
+            const res = await fetch(`/api/canvas-comfy-tasks/${encodeURIComponent(taskId)}`);
+            if(!res.ok) throw new Error(await smartResponseErrorMessage(res, tr('smart.errRunFailed')));
+            const data = await res.json();
+            const out = resolveComfyPayload(data);
+            if(out !== undefined) return out;
+        }
+        throw new Error(tr('smart.errRunTimeout'));
+    } finally {
+        smartTaskWsWakeups.delete(taskId);
     }
 }
 async function runQueuedSmartComfyGenerate(payload){
@@ -22596,6 +22668,59 @@ function resumeJimengPendingNodes(){
 }
 const smartTaskWsSnapshots = new Map();
 const smartTaskWsWakeups = new Map();
+const smartTaskWsMeta = new Map();
+const SMART_TASK_TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'jimeng_pending']);
+let smartWsConnected = false;
+function isSmartWsConnected(){
+    return typeof smartWsConnected === 'boolean' && smartWsConnected;
+}
+function smartTaskFallbackPollMs(wsConnected=isSmartWsConnected(), disconnectedMs=1500){
+    const customWsMs = typeof SMART_TASK_WS_FALLBACK_MS === 'number' && SMART_TASK_WS_FALLBACK_MS > 0 ? SMART_TASK_WS_FALLBACK_MS : 10000;
+    const customPollMs = typeof SMART_TASK_DISCONNECTED_POLL_MS === 'number' && SMART_TASK_DISCONNECTED_POLL_MS > 0 ? SMART_TASK_DISCONNECTED_POLL_MS : disconnectedMs;
+    return wsConnected ? customWsMs : customPollMs;
+}
+let lastSmartTaskSoftRecheckAt = 0;
+function triggerActiveSmartTaskFallbackCheck(reason='recheck'){
+    if(!(smartTaskWsWakeups instanceof Map) || smartTaskWsWakeups.size === 0) return 0;
+    const isSoftTrigger = reason === 'visibility' || reason === 'window_focus' || reason === 'canvas_focus';
+    if(isSoftTrigger){
+        const now = Date.now();
+        if(now - lastSmartTaskSoftRecheckAt < 1000) return 0;
+        lastSmartTaskSoftRecheckAt = now;
+    }
+    let woken = 0;
+    for(const [taskId, wake] of Array.from(smartTaskWsWakeups.entries())){
+        if(typeof wake === 'function'){
+            woken += 1;
+            wake({ __recheck: true, reason, task_id: taskId });
+        }
+    }
+    return woken;
+}
+function setSmartWsConnectedState(connected, reconnected=false){
+    const prev = smartWsConnected;
+    smartWsConnected = Boolean(connected);
+    if(smartWsConnected && (reconnected || !prev)){
+        triggerActiveSmartTaskFallbackCheck(reconnected ? 'ws_reconnected' : 'ws_connected');
+    } else if(!smartWsConnected && prev){
+        triggerActiveSmartTaskFallbackCheck('ws_disconnected');
+    }
+}
+function waitForSmartTaskWsEvent(taskId, timeoutMs){
+    return new Promise(resolve => {
+        const timer = setTimeout(() => {
+            if(smartTaskWsWakeups.get(taskId) === onWake) smartTaskWsWakeups.delete(taskId);
+            resolve(null);
+        }, Math.max(50, Number(timeoutMs || 1500)));
+        const onWake = pushedTask => {
+            clearTimeout(timer);
+            if(smartTaskWsWakeups.get(taskId) === onWake) smartTaskWsWakeups.delete(taskId);
+            if(pushedTask && !pushedTask.__recheck) smartTaskWsSnapshots.delete(taskId);
+            resolve(pushedTask || null);
+        };
+        smartTaskWsWakeups.set(taskId, onWake);
+    });
+}
 function findSmartPendingTaskById(localTaskId){
     const target = String(localTaskId || '').trim();
     if(!target || !Array.isArray(nodes)) return null;
@@ -22639,22 +22764,75 @@ function syncSmartPendingTaskProgress(localTaskId, taskSnap){
 }
 function handleCanvasTaskUpdatedMessage(data={}){
     const taskId = String(data?.task_id || data?.task?.id || '').trim();
-    if(!taskId || !data?.task) return;
-    smartTaskWsSnapshots.set(taskId, data.task);
+    const incoming = data?.task;
+    if(!taskId || !incoming || typeof incoming !== 'object') return false;
+    const terminalSet = (typeof SMART_TASK_TERMINAL_STATUSES !== 'undefined' && SMART_TASK_TERMINAL_STATUSES)
+        ? SMART_TASK_TERMINAL_STATUSES
+        : new Set(['succeeded', 'failed', 'cancelled', 'jimeng_pending']);
+    const metaStore = (typeof smartTaskWsMeta !== 'undefined' && smartTaskWsMeta instanceof Map) ? smartTaskWsMeta : null;
+    const nextStatus = String(incoming.status || '').trim().toLowerCase();
+    const nextUpdatedAt = Number(incoming.updated_at || 0);
+    const nextSeq = Number(incoming.ws_seq || 0);
+    const nextIsTerminal = terminalSet.has(nextStatus);
+    if(metaStore){
+        const prev = metaStore.get(taskId);
+        if(prev){
+            if(prev.terminal && !nextIsTerminal) return false;
+            if(prev.terminal && nextIsTerminal && prev.status === nextStatus && nextSeq && prev.seq && nextSeq <= prev.seq) return false;
+            if(!nextIsTerminal){
+                if(nextSeq && prev.seq && nextSeq < prev.seq) return false;
+                if(!nextSeq && nextUpdatedAt && prev.updatedAt && nextUpdatedAt < prev.updatedAt) return false;
+            }
+        }
+        metaStore.set(taskId, {
+            status: nextStatus,
+            terminal: prev ? (prev.terminal || nextIsTerminal) : nextIsTerminal,
+            updatedAt: Math.max(nextUpdatedAt, prev?.updatedAt || 0),
+            seq: Math.max(nextSeq, prev?.seq || 0),
+        });
+        if(metaStore.size > 400){
+            const oldestMeta = metaStore.keys().next().value;
+            if(oldestMeta) metaStore.delete(oldestMeta);
+        }
+    }
+    smartTaskWsSnapshots.set(taskId, incoming);
     if(smartTaskWsSnapshots.size > 200){
         const oldestKey = smartTaskWsSnapshots.keys().next().value;
         if(oldestKey) smartTaskWsSnapshots.delete(oldestKey);
     }
-    syncSmartPendingTaskProgress(taskId, data.task);
+    syncSmartPendingTaskProgress(taskId, incoming);
     const wake = smartTaskWsWakeups.get(taskId);
-    if(typeof wake === 'function') wake(data.task);
+    if(typeof wake === 'function'){
+        if(incoming.ws_result_truncated && nextIsTerminal){
+            wake({ __recheck: true, reason: 'ws_truncated', task_id: taskId });
+        } else {
+            wake(incoming);
+        }
+    }
+    return true;
 }
-async function pollSmartCanvasTask(taskId){
+async function pollSmartCanvasTask(taskId, options={}){
     if(!taskId) throw new Error(tr('smart.errRunFailed'));
     if(activeSmartTaskPolls.has(taskId)) return activeSmartTaskPolls.get(taskId);
     const isVideoTask = String(taskId || '').startsWith('canvas_vid_') || findSmartPendingTaskById(taskId)?.task?.kind === 'video';
     const pollEndpoint = String(taskId || '').startsWith('canvas_vid_') ? '/api/canvas-video-tasks/' : '/api/canvas-image-tasks/';
     const maxConsecutive = isVideoTask ? 20 : 5;
+    const wsConnectedFn = () => (typeof isSmartWsConnected === 'function' ? isSmartWsConnected() : false);
+    const fallbackDelayFn = connected => (typeof smartTaskFallbackPollMs === 'function' ? smartTaskFallbackPollMs(connected, 1500) : (connected ? 10000 : 1500));
+    const waitWsFn = (id, ms) => (typeof waitForSmartTaskWsEvent === 'function'
+        ? waitForSmartTaskWsEvent(id, ms)
+        : new Promise(resolve => {
+            const timer = setTimeout(() => {
+                smartTaskWsWakeups.delete(id);
+                resolve(null);
+            }, ms);
+            smartTaskWsWakeups.set(id, pushedTask => {
+                clearTimeout(timer);
+                smartTaskWsWakeups.delete(id);
+                if(pushedTask && !pushedTask.__recheck) smartTaskWsSnapshots.delete(id);
+                resolve(pushedTask || null);
+            });
+        }));
     const resolveTaskPayload = task => {
         if(!task) return undefined;
         if(task.status === 'succeeded') return task.result || {};
@@ -22674,31 +22852,31 @@ async function pollSmartCanvasTask(taskId){
     };
     const promise = (async () => {
         let consecutiveErrors = 0;
-        for(let i = 0; i < 2400; i++){
+        const deadline = Date.now() + 45 * 60 * 1000;
+        let firstCycle = true;
+        for(let i = 0; i < 4000 && Date.now() < deadline; i++){
             const cachedWs = smartTaskWsSnapshots.get(taskId);
             if(cachedWs){
                 smartTaskWsSnapshots.delete(taskId);
                 syncSmartPendingTaskProgress(taskId, cachedWs);
-                const wsOut = resolveTaskPayload(cachedWs);
-                if(wsOut !== undefined) return wsOut;
+                if(!cachedWs.ws_result_truncated){
+                    const wsOut = resolveTaskPayload(cachedWs);
+                    if(wsOut !== undefined) return wsOut;
+                }
             }
-            if(i > 0){
-                const wsPushed = await new Promise(resolve => {
-                    const timer = setTimeout(() => {
-                        smartTaskWsWakeups.delete(taskId);
-                        resolve(null);
-                    }, 1200);
-                    smartTaskWsWakeups.set(taskId, pushedTask => {
-                        clearTimeout(timer);
-                        smartTaskWsWakeups.delete(taskId);
-                        smartTaskWsSnapshots.delete(taskId);
-                        resolve(pushedTask || null);
-                    });
-                });
-                if(wsPushed){
+            const wsLive = wsConnectedFn();
+            const shouldWaitWsFirst = !(firstCycle && (!wsLive || options.immediateCheck));
+            firstCycle = false;
+            if(shouldWaitWsFirst){
+                const waitMs = fallbackDelayFn(wsLive);
+                const wsPushed = await waitWsFn(taskId, waitMs);
+                if(wsPushed && !wsPushed.__recheck){
                     syncSmartPendingTaskProgress(taskId, wsPushed);
-                    const pushedOut = resolveTaskPayload(wsPushed);
-                    if(pushedOut !== undefined) return pushedOut;
+                    if(!wsPushed.ws_result_truncated){
+                        const pushedOut = resolveTaskPayload(wsPushed);
+                        if(pushedOut !== undefined) return pushedOut;
+                        continue;
+                    }
                 }
             }
             let resStatus = 0;
@@ -22801,7 +22979,7 @@ function finalizeSmartPendingTask(node, taskId, images, kind='image'){
         delete node.h;
     }
 }
-async function resumeSmartPendingNode(node, logContext={}){
+async function resumeSmartPendingNode(node, logContext={}, options={}){
     const tasks = smartPendingTasks(node);
     if(!node || !tasks.length) return;
     const logTaskFailure = (message, task) => {
@@ -22821,7 +22999,7 @@ async function resumeSmartPendingNode(node, logContext={}){
     await Promise.all(tasks.map(async task => {
         if(task.failed && task.recoverTaskId) return;
         try {
-            const result = await pollSmartCanvasTask(task.taskId);
+            const result = await pollSmartCanvasTask(task.taskId, options);
             const live = liveSmartNode(node);
             if(!live || !nodes.some(n => n.id === live.id)) return;
             const mediaItems = result?.videos?.length
@@ -22905,7 +23083,7 @@ async function resumeSmartPendingNode(node, logContext={}){
 }
 function resumeSmartPendingTasks(){
     nodes.filter(node => smartPendingTasks(node).length).forEach(node => {
-        resumeSmartPendingNode(node);
+        resumeSmartPendingNode(node, {}, { immediateCheck: true });
     });
 }
 function updateSelectionBox(event){
@@ -25818,6 +25996,7 @@ try {
         }
         if(event.data?.type === 'asset_library_updated') handleAssetLibraryUpdatedMessage(event.data);
         if(event.data?.type === 'canvas_updated') handleCanvasUpdatedMessage(event.data);
+        if(event.data?.type === 'canvas_task_updated') handleCanvasTaskUpdatedMessage(event.data);
         if(event.data?.type === 'node_clipboard_updated') handleNodeClipboardUpdatedMessage(event.data);
     };
 } catch(e) {}
@@ -25845,19 +26024,27 @@ window.addEventListener('storage', event => {
 window.addEventListener('focus', () => {
     if(Date.now() - lastConfigRefreshAt > 1200) refreshSmartConfigFromSettings();
     syncNodeClipboardFromServer();
+    triggerActiveSmartTaskFallbackCheck('window_focus');
 });
 document.addEventListener('visibilitychange', () => {
-    if(!document.hidden) syncNodeClipboardFromServer();
+    if(!document.hidden){
+        syncNodeClipboardFromServer();
+        triggerActiveSmartTaskFallbackCheck('visibility');
+    }
 });
 window.addEventListener('message', event => {
     if(event.origin && event.origin !== location.origin) return;
     if(event.data?.type === 'studio-theme') applyTheme(event.data.theme || 'light');
+    if(event.data?.type === 'studio-ws-state') setSmartWsConnectedState(event.data.connected, event.data.reconnected);
     if(event.data?.type === 'providers-changed' || event.data?.type === 'workflows-changed' || event.data?.type === 'comfy-instances-changed') refreshSmartConfigFromSettings();
     if(event.data?.type === 'asset_library_updated') handleAssetLibraryUpdatedMessage(event.data);
     if(event.data?.type === 'canvas_updated') handleCanvasUpdatedMessage(event.data);
     if(event.data?.type === 'canvas_task_updated') handleCanvasTaskUpdatedMessage(event.data);
     if(event.data?.type === 'node_clipboard_updated') handleNodeClipboardUpdatedMessage(event.data);
-    if(event.data?.type === 'canvas-focus') syncNodeClipboardFromServer();
+    if(event.data?.type === 'canvas-focus'){
+        syncNodeClipboardFromServer();
+        triggerActiveSmartTaskFallbackCheck('canvas_focus');
+    }
     if(event.data?.type === 'studio-lang' && window.StudioI18n) {
         window.StudioI18n.set(event.data.lang || 'zh');
     }

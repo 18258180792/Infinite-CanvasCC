@@ -265,7 +265,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.19.2"
+APP_VERSION = "2026.12.31.1"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -22118,15 +22118,63 @@ async def query_image_task(payload: ImageTaskQueryRequest):
         "raw": raw,
     }
 
+_WS_CANVAS_TASK_SEQ = 0
+_WS_MAX_INLINE_DATA_URI_LEN = 65536
+
+
+def _sanitize_ws_task_value(value: Any, state: Dict[str, bool], depth: int = 0) -> Any:
+    if depth > 6:
+        return value
+    if isinstance(value, str):
+        if value.startswith("data:") and len(value) > _WS_MAX_INLINE_DATA_URI_LEN:
+            state["truncated"] = True
+            return ""
+        return value
+    if isinstance(value, list):
+        return [_sanitize_ws_task_value(item, state, depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_ws_task_value(v, state, depth + 1) for k, v in value.items()}
+    return value
+
+
+def _build_ws_canvas_task_snapshot(task: Dict[str, Any]) -> Dict[str, Any]:
+    global _WS_CANVAS_TASK_SEQ
+    state = {"truncated": False}
+    snap = _sanitize_ws_task_value(dict(task or {}), state)
+    _WS_CANVAS_TASK_SEQ += 1
+    snap["ws_seq"] = _WS_CANVAS_TASK_SEQ
+    if state["truncated"]:
+        snap["ws_result_truncated"] = True
+    return snap
+
+
 async def _notify_canvas_task_ws(task_id: str):
     with CANVAS_TASK_LOCK:
-        snap = dict(CANVAS_TASKS.get(task_id) or {})
-    if not snap:
+        raw = dict(CANVAS_TASKS.get(task_id) or {})
+    if not raw:
         return
     try:
+        snap = _build_ws_canvas_task_snapshot(raw)
         await manager.broadcast_canvas_task_updated({"task_id": task_id, "task": snap})
     except Exception:
         pass
+
+
+def _schedule_notify_canvas_task_ws(task_id: str):
+    if not task_id:
+        return
+    try:
+        running = asyncio.get_running_loop()
+        running.create_task(_notify_canvas_task_ws(task_id))
+        return
+    except RuntimeError:
+        pass
+    loop = GLOBAL_LOOP
+    if loop and not loop.is_closed():
+        try:
+            asyncio.run_coroutine_threadsafe(_notify_canvas_task_ws(task_id), loop)
+        except Exception:
+            pass
 
 @app.post("/api/video-task-query")
 async def query_video_task(payload: ImageTaskQueryRequest):
@@ -22624,6 +22672,7 @@ async def create_canvas_image_task(payload: OnlineImageRequest, request: Request
         _prune_canvas_tasks_locked()
         CANVAS_TASKS[task_id] = task_entry
         _persist_canvas_task(task_entry)
+    await _notify_canvas_task_ws(task_id)
     bg_task = asyncio.create_task(run_canvas_image_task(task_id, payload))
     with CANVAS_TASK_LOCK:
         _CANVAS_TASK_HANDLES[task_id] = bg_task
@@ -22797,6 +22846,7 @@ async def create_canvas_video_task(payload: CanvasVideoRequest, request: Request
         _prune_canvas_tasks_locked()
         CANVAS_TASKS[task_id] = task_entry
         _persist_canvas_task(task_entry)
+    await _notify_canvas_task_ws(task_id)
     bg_task = asyncio.create_task(run_canvas_video_task(task_id, payload))
     with CANVAS_TASK_LOCK:
         _CANVAS_TASK_HANDLES[task_id] = bg_task
@@ -22849,11 +22899,16 @@ async def list_canvas_tasks_endpoint(canvas_id: str = "", limit: int = 50):
     return {"tasks": items}
 
 async def run_canvas_comfy_task(task_id: str, payload: GenerateRequest):
+    current_task = asyncio.current_task()
     with CANVAS_TASK_LOCK:
         if task_id in CANVAS_TASKS:
+            if (CANVAS_TASKS.get(task_id) or {}).get("status") == "cancelled":
+                return
             CANVAS_TASKS[task_id]["status"] = "running"
+            CANVAS_TASKS[task_id]["stage"] = "running"
             CANVAS_TASKS[task_id]["updated_at"] = time.time()
             _persist_canvas_task(CANVAS_TASKS[task_id])
+    await _notify_canvas_task_ws(task_id)
     try:
         result = await asyncio.to_thread(generate, payload)
         if isinstance(result, dict) and result.get("error"):
@@ -22865,14 +22920,33 @@ async def run_canvas_comfy_task(task_id: str, payload: GenerateRequest):
             )
             raise RuntimeError(str(result.get("error") or "ComfyUI 生成失败"))
         with CANVAS_TASK_LOCK:
+            if (CANVAS_TASKS.get(task_id) or {}).get("status") == "cancelled":
+                return
             CANVAS_TASKS[task_id].update({
                 "status": "succeeded",
+                "stage": "succeeded",
                 "result": result,
                 "error": "",
                 "updated_at": time.time(),
             })
             _persist_canvas_task(CANVAS_TASKS[task_id])
         await _notify_canvas_task_ws(task_id)
+    except asyncio.CancelledError:
+        with CANVAS_TASK_LOCK:
+            if task_id in CANVAS_TASKS:
+                CANVAS_TASKS[task_id].update({
+                    "status": "cancelled",
+                    "stage": "cancelled",
+                    "error": "任务已取消",
+                    "recoverable": False,
+                    "updated_at": time.time(),
+                })
+                _persist_canvas_task(CANVAS_TASKS[task_id])
+        try:
+            await asyncio.shield(_notify_canvas_task_ws(task_id))
+        except Exception:
+            pass
+        raise
     except Exception as exc:
         detail = getattr(exc, "detail", None) or str(exc)
         status_code = getattr(exc, "status_code", 500)
@@ -22884,16 +22958,22 @@ async def run_canvas_comfy_task(task_id: str, payload: GenerateRequest):
             str(detail)[:2000],
         )
         with CANVAS_TASK_LOCK:
+            if (CANVAS_TASKS.get(task_id) or {}).get("status") == "cancelled":
+                return
             CANVAS_TASKS[task_id]["request_id"] = _request_id.get()
-        with CANVAS_TASK_LOCK:
             CANVAS_TASKS[task_id].update({
                 "status": "failed",
+                "stage": "failed",
                 "error": str(detail),
                 "status_code": status_code,
                 "updated_at": time.time(),
             })
             _persist_canvas_task(CANVAS_TASKS[task_id])
         await _notify_canvas_task_ws(task_id)
+    finally:
+        with CANVAS_TASK_LOCK:
+            if _CANVAS_TASK_HANDLES.get(task_id) is current_task:
+                _CANVAS_TASK_HANDLES.pop(task_id, None)
 
 @app.post("/api/canvas-comfy-tasks")
 async def create_canvas_comfy_task(payload: GenerateRequest):
@@ -22902,6 +22982,7 @@ async def create_canvas_comfy_task(payload: GenerateRequest):
         "id": task_id,
         "type": "comfy",
         "status": "queued",
+        "stage": "queued",
         "created_at": time.time(),
         "updated_at": time.time(),
         "result": None,
@@ -22909,9 +22990,13 @@ async def create_canvas_comfy_task(payload: GenerateRequest):
         "workflow_json": payload.workflow_json,
     }
     with CANVAS_TASK_LOCK:
+        _prune_canvas_tasks_locked()
         CANVAS_TASKS[task_id] = task_entry
         _persist_canvas_task(task_entry)
-    asyncio.create_task(run_canvas_comfy_task(task_id, payload))
+    await _notify_canvas_task_ws(task_id)
+    bg_task = asyncio.create_task(run_canvas_comfy_task(task_id, payload))
+    with CANVAS_TASK_LOCK:
+        _CANVAS_TASK_HANDLES[task_id] = bg_task
     return {"task_id": task_id, "status": "queued"}
 
 @app.get("/api/canvas-comfy-tasks/{task_id}")
