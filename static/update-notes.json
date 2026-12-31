@@ -1,18 +1,18 @@
 {
-  "version": "2026.12.31.1",
-  "updated_at": "2026-12-31T17:45:00+08:00",
+  "version": "2026.12.31.2",
+  "updated_at": "2026-12-31T17:55:00+08:00",
   "items": [
     {
       "type": "feat",
-      "text": "画布任务升级为「WebSocket 实时推送为主 + 低频轮询 / 重连兜底」：生图、生视频与 ComfyUI 异步任务全链路实时广播 queued/running/succeeded/failed/cancelled 进度与结果；WebSocket 正常时前端自动降频至 10 秒安全兜底，断线自动切回高频轮询并在重连或切回页面时立即补查，大幅减少局域网多人并发轮询开销。"
+      "text": "画布 WebP 缩略图与浏览器强缓存全面升级：不可变媒体目录（/assets/output、/assets/uploads、/assets/library 等）的原图与 WebP 预览图升级为 1 年强缓存（Cache-Control: public, max-age=31536000, immutable）+ ETag/304；带 ?v= 版本号的 JS/CSS 同步启用强缓存，HTML 保持实时协商，局域网二次打开画布秒开且大幅节省带宽。"
     },
     {
       "type": "fix",
-      "text": "修复主壳层（index.html）WebSocket 断线不重连与 iframe 状态不同步问题：新增指数退避自动重连、25 秒 ping/pong 心跳保活以及父子窗口连接状态同步；后端广播快照自动过滤超大内联 Base64 并附带递增序号，前端增加终态锁与防乱序保护，避免旧消息覆盖或已删卡片复活。"
+      "text": "修复画布缩略图预热宽度错配问题：预热接口默认按节点渲染尺寸精准预热（单图节点 768px、多图节点 512px WebP），首屏命中率大幅提升；画布节点图与素材目录卡片统一启用懒加载（loading=lazy）与 WebP 缩略图。"
     },
     {
       "type": "feat",
-      "text": "ComfyUI 异步画布任务补齐句柄管理、取消通知与全生命周期 WebSocket 推送，与在线生图/生视频任务体验一致。"
+      "text": "包含 2026.12.31.1 全部升级：生图/生视频/ComfyUI 异步任务 WebSocket 实时推送为主 + 低频轮询/断线重连兜底。"
     }
   ]
 }

@@ -145,6 +145,28 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_IMMUTABLE_MEDIA_PREFIXES = (
+    "/assets/output/",
+    "/assets/uploads/",
+    "/assets/library/",
+    "/assets/remote-cache/",
+    "/api/storage-files/",
+)
+_CACHEABLE_MEDIA_EXTS = (
+    ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif", ".svg", ".bmp",
+    ".mp4", ".webm", ".mov", ".m4v", ".mp3", ".wav", ".m4a", ".ogg",
+)
+
+
+def _is_immutable_media_url(raw_url: str) -> bool:
+    text = str(raw_url or "").strip()
+    if not text:
+        return False
+    parsed = urllib.parse.urlsplit(text)
+    path = parsed.path or text
+    return any(path.startswith(prefix) for prefix in _IMMUTABLE_MEDIA_PREFIXES)
+
+
 @app.middleware("http")
 async def request_logging_middleware(request: Request, call_next):
     incoming_id = request.headers.get("X-Request-ID", "")
@@ -157,8 +179,24 @@ async def request_logging_middleware(request: Request, call_next):
         elapsed_ms = (time.perf_counter() - started) * 1000
         LOG.info("request method=%s path=%s status=%s duration_ms=%.1f", request.method, request.url.path, response.status_code, elapsed_ms)
         response.headers["X-Request-ID"] = request_id
-        if request.url.path.startswith("/static/") and request.url.path.lower().endswith((".html", ".js", ".css")):
-            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        path = request.url.path
+        lower_path = path.lower()
+        if path.startswith("/static/"):
+            if lower_path.endswith(".html"):
+                response.headers["Cache-Control"] = "no-cache, must-revalidate"
+            elif lower_path.endswith((".js", ".css")):
+                if request.query_params.get("v"):
+                    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                else:
+                    response.headers["Cache-Control"] = "no-cache, must-revalidate"
+            elif response.status_code in (200, 206) and lower_path.endswith(_CACHEABLE_MEDIA_EXTS) and "cache-control" not in response.headers:
+                response.headers["Cache-Control"] = "public, max-age=86400, stale-while-revalidate=604800"
+        elif response.status_code in (200, 206) and "cache-control" not in response.headers:
+            if (path.startswith("/assets/") or path.startswith("/output/") or path.startswith("/api/storage-files/")) and lower_path.endswith(_CACHEABLE_MEDIA_EXTS):
+                if _is_immutable_media_url(path):
+                    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                else:
+                    response.headers["Cache-Control"] = "public, max-age=86400, stale-while-revalidate=604800"
         return response
     finally:
         _request_id.reset(token)
@@ -265,7 +303,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 GLOBAL_LOOP = None
-APP_VERSION = "2026.12.31.1"
+APP_VERSION = "2026.12.31.2"
 GITHUB_REPO_URL = "https://github.com/18258180792/Infinite-CanvasCC"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/18258180792/Infinite-CanvasCC/main/VERSION"
 GITHUB_TREE_URL = "https://api.github.com/repos/18258180792/Infinite-CanvasCC/git/trees/main?recursive=1"
@@ -9518,10 +9556,15 @@ def _get_preview_build_lock(target_key: str) -> Lock:
         return lock
 
 
-def _preview_file_response(request: Optional[Request], file_path: str, media_type: str):
+def _preview_file_response(request: Optional[Request], file_path: str, media_type: str, immutable: bool = False):
     etag = f'"{os.path.basename(file_path)}"'
+    cache_control = (
+        "public, max-age=31536000, immutable"
+        if immutable
+        else "public, max-age=86400, stale-while-revalidate=604800"
+    )
     headers = {
-        "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+        "Cache-Control": cache_control,
         "ETag": etag,
     }
     if request is not None and request.headers.get("if-none-match") == etag:
@@ -9593,12 +9636,14 @@ async def media_preview(url: str, w: int = 512, request: Request = None):
             raise HTTPException(status_code=404, detail="媒体文件不存在")
         remote_url = str(url or "").strip()
 
+    is_immutable = bool(remote_url or _is_immutable_media_url(url))
+
     if path and os.path.isfile(path):
         lower_path = path.lower()
         if lower_path.endswith(".svg"):
-            return _preview_file_response(request, path, "image/svg+xml")
+            return _preview_file_response(request, path, "image/svg+xml", immutable=is_immutable)
         if lower_path.endswith(".gif") and _is_animated_gif_file(path):
-            return _preview_file_response(request, path, "image/gif")
+            return _preview_file_response(request, path, "image/gif", immutable=is_immutable)
 
     width = _quantize_preview_width(w)
     if remote_url:
@@ -9620,9 +9665,9 @@ async def media_preview(url: str, w: int = 512, request: Request = None):
         webp_path, png_path = media_preview_cache_paths(path, width)
 
     if os.path.exists(webp_path):
-        return _preview_file_response(request, webp_path, "image/webp")
+        return _preview_file_response(request, webp_path, "image/webp", immutable=is_immutable)
     if os.path.exists(png_path):
-        return _preview_file_response(request, png_path, "image/png")
+        return _preview_file_response(request, png_path, "image/png", immutable=is_immutable)
 
     def _build_preview():
         source_path = path
@@ -9632,7 +9677,7 @@ async def media_preview(url: str, w: int = 512, request: Request = None):
 
     try:
         out_path, media_type = await asyncio.to_thread(_build_preview)
-        return _preview_file_response(request, out_path, media_type)
+        return _preview_file_response(request, out_path, media_type, immutable=is_immutable)
     except Exception as exc:
         if remote_url:
             LOG.warning("canvas_remote_preview_failed host=%s error_type=%s",
@@ -9641,9 +9686,9 @@ async def media_preview(url: str, w: int = 512, request: Request = None):
         raise HTTPException(status_code=415, detail=f"无法生成预览图：{exc}") from exc
 
 
-def _prewarm_local_image_paths(paths: List[str], width: int = 512) -> int:
+def _prewarm_local_image_items(items: List[Tuple[str, int]]) -> int:
     generated = 0
-    for p in paths:
+    for p, width in items:
         token = f"{p}|{width}"
         try:
             webp_path, png_path = media_preview_cache_paths(p, width)
@@ -9659,22 +9704,24 @@ def _prewarm_local_image_paths(paths: List[str], width: int = 512) -> int:
     return generated
 
 
+def _prewarm_local_image_paths(paths: List[str], width: int = 512) -> int:
+    return _prewarm_local_image_items([(p, width) for p in paths])
+
+
 @app.post("/api/canvases/{canvas_id}/prewarm-previews")
-async def prewarm_canvas_previews(canvas_id: str, w: int = 512, sync: int = 0):
+async def prewarm_canvas_previews(canvas_id: str, w: int = 0, sync: int = 0):
     canvas = await asyncio.to_thread(load_canvas, canvas_id)
-    width = max(64, min(1024, int(w or 512)))
-    seen_paths: set = set()
-    to_build: List[str] = []
+    explicit_width = _quantize_preview_width(max(64, min(1024, int(w)))) if int(w or 0) > 0 else 0
+    seen_targets: set = set()
+    to_build: List[Tuple[str, int]] = []
     already_cached = 0
     for node in canvas.get("nodes") or []:
         if not isinstance(node, dict):
             continue
-        for img in node.get("images") or []:
-            if not isinstance(img, dict):
-                continue
+        node_images = [img for img in (node.get("images") or []) if isinstance(img, dict) and str(img.get("url") or "").strip()]
+        target_width = explicit_width or (768 if len(node_images) == 1 else 512)
+        for img in node_images:
             url = str(img.get("url") or "").strip()
-            if not url:
-                continue
             p = output_file_from_url(url)
             if not p or not os.path.isfile(p) or is_video_preview_file(p):
                 continue
@@ -9682,33 +9729,34 @@ async def prewarm_canvas_previews(canvas_id: str, w: int = 512, sync: int = 0):
                 continue
             if p.lower().endswith(".gif") and _is_animated_gif_file(p):
                 continue
-            if p in seen_paths:
+            target = (p, target_width)
+            if target in seen_targets:
                 continue
-            seen_paths.add(p)
+            seen_targets.add(target)
             try:
-                webp_path, png_path = media_preview_cache_paths(p, width)
+                webp_path, png_path = media_preview_cache_paths(p, target_width)
             except OSError:
                 continue
             if os.path.isfile(webp_path) or os.path.isfile(png_path):
                 already_cached += 1
                 continue
-            token = f"{p}|{width}"
+            token = f"{p}|{target_width}"
             with _PREVIEW_BUILD_META_LOCK:
                 if token in _PREWARM_IN_FLIGHT:
                     continue
                 if not sync:
                     _PREWARM_IN_FLIGHT.add(token)
-            to_build.append(p)
+            to_build.append(target)
     if not to_build:
         return {"queued": 0, "generated": 0, "already_cached": already_cached}
     if sync:
-        generated = await asyncio.to_thread(_prewarm_local_image_paths, to_build, width)
+        generated = await asyncio.to_thread(_prewarm_local_image_items, to_build)
         return {"queued": len(to_build), "generated": generated, "already_cached": already_cached}
-    _PREVIEW_PREWARM_POOL.submit(_prewarm_local_image_paths, to_build, width)
+    _PREVIEW_PREWARM_POOL.submit(_prewarm_local_image_items, to_build)
     return {"queued": len(to_build), "generated": 0, "already_cached": already_cached}
 
 @app.get("/api/image-jpeg")
-async def image_jpeg(url: str, w: int = 0):
+async def image_jpeg(url: str, w: int = 0, request: Request = None):
     """把任意图片转成 JPEG 返回（带缓存）。给不支持 WebP 等格式显示的客户端（PS UXP）用。
     w>0 时同时缩放到该宽度（缩略图）；w=0 输出原尺寸。"""
     path = output_file_from_url(url)
@@ -9718,8 +9766,9 @@ async def image_jpeg(url: str, w: int = 0):
     stat = os.stat(path)
     key = hashlib.sha1(f"{os.path.abspath(path)}|{stat.st_mtime_ns}|{stat.st_size}|{width}|jpg".encode("utf-8", "ignore")).hexdigest()
     cache_path = os.path.join(MEDIA_PREVIEW_DIR, f"{key}.jpg")
+    is_immutable = _is_immutable_media_url(url)
     if os.path.exists(cache_path):
-        return FileResponse(cache_path, media_type="image/jpeg")
+        return _preview_file_response(request, cache_path, "image/jpeg", immutable=is_immutable)
 
     def _build():
         lock = _get_preview_build_lock(os.path.abspath(cache_path))
@@ -9752,7 +9801,7 @@ async def image_jpeg(url: str, w: int = 0):
 
     try:
         out_path = await asyncio.to_thread(_build)
-        return FileResponse(out_path, media_type="image/jpeg")
+        return _preview_file_response(request, out_path, "image/jpeg", immutable=is_immutable)
     except Exception as exc:
         raise HTTPException(status_code=415, detail=f"无法转换图片：{exc}") from exc
 

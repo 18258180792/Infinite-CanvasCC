@@ -738,6 +738,73 @@ class ProxyPoolAndTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         statuses = [st for t, st in broadcasts if t == tid]
         self.assertEqual(statuses, ["queued", "running", "succeeded"])
 
+    async def test_webp_preview_strong_cache_headers_and_adaptive_prewarm(self):
+        import os
+        import urllib.parse
+        from PIL import Image as PILImage
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_out = os.path.join(tmp, "assets_output")
+            preview_dir = os.path.join(tmp, "previews")
+            canvas_dir = os.path.join(tmp, "canvases")
+            os.makedirs(assets_out, exist_ok=True)
+            os.makedirs(preview_dir, exist_ok=True)
+            os.makedirs(canvas_dir, exist_ok=True)
+            img1 = os.path.join(assets_out, "single_card.png")
+            img2 = os.path.join(assets_out, "multi_a.png")
+            img3 = os.path.join(assets_out, "multi_b.png")
+            for idx, p in enumerate((img1, img2, img3)):
+                PILImage.new("RGB", (1200, 900), (40 + idx * 50, 120, 200)).save(p, format="PNG")
+
+            def fake_resolve(raw_url: str):
+                name = os.path.basename(urllib.parse.urlsplit(str(raw_url or "")).path)
+                cand = os.path.join(assets_out, name)
+                return cand if os.path.isfile(cand) else ""
+
+            fake_canvas = {
+                "id": "c_prewarm_1",
+                "nodes": [
+                    {"id": "n_single", "images": [{"url": "/assets/output/single_card.png"}]},
+                    {"id": "n_multi", "images": [{"url": "/assets/output/multi_a.png"}, {"url": "/assets/output/multi_b.png"}]},
+                ],
+            }
+            transport = httpx.ASGITransport(app=main.app)
+            with (
+                patch.object(main, "MEDIA_PREVIEW_DIR", preview_dir),
+                patch.object(main, "output_file_from_url", side_effect=fake_resolve),
+                patch.object(main, "load_canvas", return_value=fake_canvas),
+            ):
+                async with REAL_ASYNC_CLIENT(transport=transport, base_url="http://testserver") as api:
+                    # 1) Prewarm defaults to 768 for single-image nodes and 512 for multi-image nodes
+                    pw = await api.post("/api/canvases/c_prewarm_1/prewarm-previews?sync=1")
+                    self.assertEqual(pw.status_code, 200)
+                    self.assertEqual(pw.json()["generated"], 3)
+                    single_768_webp, _ = main.media_preview_cache_paths(img1, 768)
+                    multi_512_webp, _ = main.media_preview_cache_paths(img2, 512)
+                    self.assertTrue(os.path.isfile(single_768_webp))
+                    self.assertTrue(os.path.isfile(multi_512_webp))
+
+                    # 2) /api/media-preview serves WebP + immutable strong cache + 304 ETag
+                    r1 = await api.get("/api/media-preview", params={"url": "/assets/output/single_card.png", "w": 768})
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertEqual(r1.headers.get("content-type"), "image/webp")
+                    self.assertIn("immutable", r1.headers.get("cache-control", ""))
+                    self.assertIn("max-age=31536000", r1.headers.get("cache-control", ""))
+                    etag = r1.headers.get("etag")
+                    self.assertTrue(etag)
+                    r304 = await api.get("/api/media-preview", params={"url": "/assets/output/single_card.png", "w": 768}, headers={"if-none-match": etag})
+                    self.assertEqual(r304.status_code, 304)
+
+                    # 3) Versioned static JS gets immutable strong cache; unversioned JS & HTML stay no-cache
+                    r_js_v = await api.get("/static/js/smart-canvas.js?v=2026.12.31.2")
+                    self.assertEqual(r_js_v.status_code, 200)
+                    self.assertIn("immutable", r_js_v.headers.get("cache-control", ""))
+                    r_js_plain = await api.get("/static/js/smart-canvas.js")
+                    self.assertEqual(r_js_plain.status_code, 200)
+                    self.assertIn("no-cache", r_js_plain.headers.get("cache-control", ""))
+                    r_html = await api.get("/static/smart-canvas.html")
+                    self.assertEqual(r_html.status_code, 200)
+                    self.assertIn("no-cache", r_html.headers.get("cache-control", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

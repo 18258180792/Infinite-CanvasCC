@@ -443,3 +443,19 @@ test('waitSmartComfyTaskResult resolves via WebSocket push with zero HTTP fetche
     assert.deepEqual([...out.images], ['/assets/output/comfy.png']);
     assert.equal(fetchCount, 0);
 });
+
+test('smartPreviewImgHtml defaults to lazy WebP preview endpoint while preserving original src', () => {
+    const {context} = smartHarness({
+        window: {location: {origin: 'http://127.0.0.1:3000'}},
+        displayMediaUrl: item => (typeof item === 'string' ? item : item?.url || ''),
+        outputUrlLooksVideo: () => false,
+    });
+    for(const decl of ['function smartOriginalMediaUrl(', 'function smartMediaPreviewUrl(', 'function smartPreviewImgHtml(']){
+        vm.runInContext(extractDecl(smartSrc, decl), context);
+    }
+    const html = context.smartPreviewImgHtml({url: '/assets/output/sample.png'}, 768, 'class="node-img"');
+    assert.ok(html.includes('loading="lazy"'));
+    assert.ok(html.includes('decoding="async"'));
+    assert.ok(html.includes('/api/media-preview?w=768&amp;url=%2Fassets%2Foutput%2Fsample.png'));
+    assert.ok(html.includes('data-original-src="/assets/output/sample.png"'));
+});

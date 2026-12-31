@@ -647,7 +647,11 @@ function smartMediaPreviewUrl(itemOrUrl, size=512){
 function smartPreviewImgHtml(itemOrUrl, size=512, attrs=''){
     const original = smartOriginalMediaUrl(itemOrUrl);
     const preview = smartMediaPreviewUrl(itemOrUrl, size);
-    return `<img decoding="async" src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${attrs ? ` ${attrs}` : ''}>`;
+    const attrText = String(attrs || '').trim();
+    const hasLoading = /\bloading\s*=/.test(attrText);
+    const hasDecoding = /\bdecoding\s*=/.test(attrText);
+    const defaults = `${hasLoading ? '' : 'loading="lazy" '}${hasDecoding ? '' : 'decoding="async" '}`;
+    return `<img ${defaults}src="${escapeHtml(preview)}" data-preview-src="${escapeAttr(preview)}" data-original-src="${escapeAttr(original)}"${attrText ? ` ${attrText}` : ''}>`;
 }
 function loadSmartOriginalImageDimensions(url){
     const src = displayMediaUrl({url:smartOriginalMediaUrl(url)});

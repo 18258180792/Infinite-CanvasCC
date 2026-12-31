@@ -471,7 +471,8 @@ class StorageEngineAndAgentV2Tests(unittest.IsolatedAsyncioTestCase):
             etag = resp1.headers.get("etag")
             cache_ctrl = resp1.headers.get("cache-control", "")
             self.assertTrue(etag)
-            self.assertIn("max-age=3600", cache_ctrl)
+            self.assertIn("max-age=31536000", cache_ctrl)
+            self.assertIn("immutable", cache_ctrl)
 
             req304 = Request({"type": "http", "headers": [(b"if-none-match", etag.encode("latin-1"))]})
             resp304 = await main.media_preview(url="/assets/output/prewarm_sample.jpg", w=512, request=req304)

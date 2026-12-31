@@ -302,7 +302,7 @@ function renderStorageSettingsModal(){
         ? storageSettingsState.items.map(item => `
             <label class="storage-file-card ${storageSettingsState.selected.has(item.id) ? 'selected' : ''}">
                 <input type="checkbox" data-storage-file="${escapeAttr(item.id)}" data-storage-rel="${escapeAttr(item.rel)}" ${storageSettingsState.selected.has(item.id) ? 'checked' : ''}>
-                <img src="${escapeAttr(item.url)}" alt="">
+                <img src="${escapeAttr(assetPreviewUrl(item.url, 256))}" alt="${escapeAttr(item.name || 'asset')}" loading="lazy" decoding="async">
                 <span title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</span>
                 <em>${formatFileSize(item.size)}${item.width ? ` · ${item.width}×${item.height}` : ''}</em>
             </label>
